@@ -1,0 +1,207 @@
+{
+  "log": {
+    "level": "warn",
+    "timestamp": true
+  },
+  "dns": {
+    "servers": [
+      {
+        "tag": "dns-fakeip",
+        "type": "fakeip",
+        "inet4_range": "198.18.0.0/15"
+      },
+      {
+        "tag": "dns-local",
+        "type": "udp",
+        "server": "192.168.0.1",
+        "server_port": 53
+      }
+    ],
+    "rules": [
+      {
+        "domain_suffix": [
+          "discord.com",
+          "discord.gg",
+          "discordapp.com",
+          "discordapp.net",
+          "discord.media",
+          "discord.co",
+          "discord.app",
+          "discord.design",
+          "discord.dev",
+          "discord.gift",
+          "discord.gifts",
+          "discord.new",
+          "discord.store",
+          "discord.tools",
+          "discordcdn.com",
+          "discordmerch.com",
+          "discordpartygames.com",
+          "discordactivities.com",
+          "discord-activities.com",
+          "discordsays.com",
+          "discordsez.com",
+          "discordstatus.com",
+          "dis.gd",
+          "discord-attachments-uploads-prd.storage.googleapis.com",
+          "tenor.com",
+          "spotify.com",
+          "scdn.co",
+          "spotifycdn.com",
+          "telegram.org",
+          "t.me",
+          "telegra.ph",
+          "tdesktop.com",
+          "telesco.pe",
+          "telegram.me",
+          "tg.dev"
+        ],
+        "query_type": [
+          "A"
+        ],
+        "server": "dns-fakeip"
+      },
+      {
+        "domain_suffix": [
+          "discord.com",
+          "discord.gg",
+          "discordapp.com",
+          "discordapp.net",
+          "discord.media",
+          "discord.co",
+          "discord.app",
+          "discord.design",
+          "discord.dev",
+          "discord.gift",
+          "discord.gifts",
+          "discord.new",
+          "discord.store",
+          "discord.tools",
+          "discordcdn.com",
+          "discordmerch.com",
+          "discordpartygames.com",
+          "discordactivities.com",
+          "discord-activities.com",
+          "discordsays.com",
+          "discordsez.com",
+          "discordstatus.com",
+          "dis.gd",
+          "discord-attachments-uploads-prd.storage.googleapis.com",
+          "tenor.com",
+          "spotify.com",
+          "scdn.co",
+          "spotifycdn.com",
+          "telegram.org",
+          "t.me",
+          "telegra.ph",
+          "tdesktop.com",
+          "telesco.pe",
+          "telegram.me",
+          "tg.dev"
+        ],
+        "query_type": [
+          "AAAA"
+        ],
+        "action": "predefined",
+        "rcode": "NOERROR"
+      }
+    ],
+    "final": "dns-local",
+    "independent_cache": true
+  },
+  "inbounds": [
+    {
+      "type": "tun",
+      "tag": "tun-in",
+      "interface_name": "unitymesh-discord",
+      "address": [
+        "172.20.0.1/30"
+      ],
+      "mtu": 1280,
+      "auto_route": true,
+      "strict_route": false,
+      "route_address": [
+        "172.20.0.2/32",
+        "198.18.0.0/15",
+        "104.29.0.0/16",
+        "162.159.128.0/17",
+        "66.22.192.0/18",
+        "138.128.136.0/21",
+        "34.0.192.0/18",
+        "34.1.192.0/18",
+        "35.207.0.0/16",
+        "35.213.128.0/18",
+        "35.214.0.0/16",
+        "35.217.0.0/16",
+        "35.219.0.0/16",
+        "91.108.56.0/22",
+        "91.108.4.0/22",
+        "91.108.8.0/22",
+        "91.108.16.0/22",
+        "91.108.12.0/22",
+        "149.154.160.0/20",
+        "91.105.192.0/23",
+        "91.108.20.0/22",
+        "185.76.151.0/24"
+      ],
+      "stack": "mixed"
+    }
+  ],
+  "outbounds": [
+    {
+      "type": "socks",
+      "tag": "proxy",
+      "server": "127.0.0.1",
+      "server_port": 10812,
+      "udp_fragment": true
+    },
+    {
+      "type": "direct",
+      "tag": "direct"
+    }
+  ],
+  "route": {
+    "auto_detect_interface": true,
+    "default_domain_resolver": "dns-local",
+    "final": "direct",
+    "rules": [
+      {
+        "process_name": [
+          "xray.exe",
+          "sing-box.exe"
+        ],
+        "outbound": "direct"
+      },
+      {
+        "action": "sniff"
+      },
+      {
+        "protocol": "dns",
+        "action": "hijack-dns"
+      },
+      {
+        "process_name": [
+          "Discord.exe",
+          "discord.exe",
+          "DiscordSystemHelper.exe",
+          "DiscordPTB.exe",
+          "DiscordCanary.exe",
+          "Spotify.exe",
+          "spotify.exe",
+          "Telegram.exe",
+          "telegram.exe",
+          "AyuGram.exe",
+          "Kotatogram.exe",
+          "Unigram.exe"
+        ],
+        "outbound": "proxy"
+      },
+      {
+        "process_path_regex": [
+          "(?i)\\\\Discord(PTB|Canary)?\\\\Update\\.exe$"
+        ],
+        "outbound": "proxy"
+      }
+    ]
+  }
+}

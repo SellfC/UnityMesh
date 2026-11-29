@@ -1,0 +1,8 @@
+AIUnlocker-Proxy/
+*.zip
+UnityMeshVPN-OnlineInstall.bat
+*.log
+state.json
+auth.token
+*.runtime.json
+*.rules.json

@@ -1,0 +1,149 @@
+$ErrorActionPreference = 'Continue'
+$base = "C:\Users\Public\Documents\UnityMeshVPN"
+$xrayExe = "$base\bin\xray.exe"
+$sbExe   = "$base\bin\sing-box.exe"
+$utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+
+$isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+if (-not $isAdmin) {
+    Write-Error "uninstall-admin.ps1 must run as Administrator."
+    exit 1
+}
+
+Get-Process -Name "UnityMeshVPN" -ErrorAction SilentlyContinue | ForEach-Object {
+    Stop-Process -Id $_.Id -Force -ErrorAction SilentlyContinue
+    Write-Output "Stopped UnityMeshVPN.exe PID=$($_.Id)"
+}
+
+$task = Get-ScheduledTask -TaskName "UnityMeshVPN" -ErrorAction SilentlyContinue
+if ($task) {
+    Stop-ScheduledTask -TaskName "UnityMeshVPN" -ErrorAction SilentlyContinue
+    Unregister-ScheduledTask -TaskName "UnityMeshVPN" -Confirm:$false -ErrorAction SilentlyContinue
+    Write-Output "Removed Scheduled Task UnityMeshVPN."
+}
+
+Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object {
+    $_.ExecutablePath -eq $xrayExe -or $_.ExecutablePath -eq $sbExe
+} | ForEach-Object {
+    Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue
+    Write-Output "Stopped $($_.Name) PID=$($_.ProcessId)"
+}
+
+$rules = Get-DnsClientNrptRule -ErrorAction SilentlyContinue | Where-Object { $_.Comment -eq "UnityMeshDiscord" }
+if ($rules) {
+    $rules | Remove-DnsClientNrptRule -Force -ErrorAction SilentlyContinue
+    Write-Output "Removed $($rules.Count) UnityMeshDiscord NRPT rule(s)."
+}
+
+# Clean Chromium browser ProxySettings policies set by UnityMeshVPN (preserve unrelated policy values)
+foreach ($pk in @(
+    "HKLM:\SOFTWARE\Policies\Microsoft\Edge",
+    "HKLM:\SOFTWARE\Policies\Google\Chrome",
+    "HKLM:\SOFTWARE\Policies\BraveSoftware\Brave",
+    "HKLM:\SOFTWARE\Policies\Vivaldi",
+    "HKLM:\SOFTWARE\Policies\Chromium"
+)) {
+    $pObj = Get-ItemProperty -Path $pk -Name "ProxySettings" -ErrorAction SilentlyContinue
+    if ($pObj -and ([string]$pObj.ProxySettings -match '127\.0\.0\.1:108\d\d')) {
+        Remove-ItemProperty -Path $pk -Name "ProxySettings" -ErrorAction SilentlyContinue
+        Write-Output "Removed UnityMeshVPN ProxySettings policy: $pk"
+    }
+}
+
+# Clean up Zen Browser user.js, Spotify prefs, browser shortcuts, and app shortcuts across user profiles so apps don't break after uninstall
+try {
+    $wsh = New-Object -ComObject WScript.Shell
+    $scDirs = @(
+        "C:\Users\Public\Desktop",
+        "C:\ProgramData\Microsoft\Windows\Start Menu\Programs"
+    )
+    Get-ChildItem "C:\Users" -Directory -ErrorAction SilentlyContinue | ForEach-Object {
+        $u = $_.FullName
+        $scDirs += "$u\Desktop"
+        $scDirs += "$u\AppData\Roaming\Microsoft\Windows\Start Menu\Programs"
+        $scDirs += "$u\AppData\Roaming\Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar"
+    }
+    foreach ($sd in $scDirs) {
+        if (-not (Test-Path $sd)) { continue }
+        Get-ChildItem -Path $sd -Filter "*.lnk" -Recurse -ErrorAction SilentlyContinue | ForEach-Object {
+            try {
+                $sc = $wsh.CreateShortcut($_.FullName)
+                if ([string]$sc.Arguments -match '--proxy-server="socks5://127\.0\.0\.1:108\d\d"') {
+                    $cleaned = [regex]::Replace([string]$sc.Arguments, '--proxy-server="socks5://127\.0\.0\.1:108\d\d"\s*', '')
+                    $cleaned = [regex]::Replace($cleaned, '--proxy-bypass-list="[^"]*"\s*', '')
+                    $sc.Arguments = $cleaned.Trim()
+                    $sc.Save()
+                    Write-Output "Cleaned proxy flags from shortcut: $($_.FullName)"
+                }
+            } catch {}
+        }
+    }
+} catch {}
+
+Get-ChildItem "C:\Users" -Directory -ErrorAction SilentlyContinue | ForEach-Object {
+    $u = $_.FullName
+    # Zen Browser user.js (only strip UnityMeshVPN proxy lines, preserve user's other tweaks)
+    Get-ChildItem "$u\AppData\Roaming\zen\Profiles\*\user.js" -ErrorAction SilentlyContinue | ForEach-Object {
+        $lines = Get-Content $_.FullName -Encoding UTF8 -ErrorAction SilentlyContinue
+        if ($lines -and ($lines -match 'UnityMeshVPN|network\.proxy\.socks_port.*10808')) {
+            $kept = $lines | Where-Object { $_ -notmatch '^// UnityMeshVPN:' -and $_ -notmatch '^user_pref\("network\.proxy\.' }
+            if (-not $kept -or $kept.Count -eq 0) {
+                Remove-Item $_.FullName -Force -ErrorAction SilentlyContinue
+            } else {
+                [System.IO.File]::WriteAllLines($_.FullName, $kept, $utf8NoBom)
+            }
+            Write-Output "Cleaned UnityMeshVPN proxy lines from Zen user.js: $($_.FullName)"
+        }
+    }
+    # Spotify prefs proxy lines (desktop + Microsoft Store)
+    $spPaths = @("$u\AppData\Roaming\Spotify\prefs")
+    Get-ChildItem "$u\AppData\Local\Packages\SpotifyAB.SpotifyMusic_*\LocalState\Spotify\prefs" -ErrorAction SilentlyContinue | ForEach-Object {
+        $spPaths += $_.FullName
+    }
+    foreach ($spPrefs in $spPaths) {
+        if (Test-Path $spPrefs) {
+            $lines = Get-Content $spPrefs -Encoding UTF8 -ErrorAction SilentlyContinue
+            $filtered = @($lines | Where-Object { $_ -notmatch '^network\.proxy\.(mode|addr|type)=.*(10808|10811)' -and $_ -notmatch '^network\.proxy\.mode=4$' })
+            if ($filtered.Count -ne $lines.Count) {
+                [System.IO.File]::WriteAllLines($spPrefs, $filtered, $utf8NoBom)
+                Write-Output "Cleaned Spotify proxy settings: $spPrefs"
+            }
+        }
+    }
+    # Gecko browsers user.js fenced UnityMeshVPN blocks
+    foreach ($gRoot in @(
+        "$u\AppData\Roaming\Mozilla\Firefox\Profiles",
+        "$u\AppData\Roaming\librewolf\Profiles",
+        "$u\AppData\Roaming\Waterfox\Profiles",
+        "$u\AppData\Roaming\Floorp\Profiles"
+    )) {
+        Get-ChildItem "$gRoot\*\user.js" -ErrorAction SilentlyContinue | ForEach-Object {
+            $rawJs = Get-Content $_.FullName -Raw -Encoding UTF8 -ErrorAction SilentlyContinue
+            if ($rawJs -and $rawJs.Contains("// --- UnityMeshVPN Start ---")) {
+                $cleaned = [regex]::Replace($rawJs, '(?s)\r?\n?// --- UnityMeshVPN Start ---.*?// --- UnityMeshVPN End ---\r?\n?', '')
+                if ([string]::IsNullOrWhiteSpace($cleaned)) {
+                    Remove-Item $_.FullName -Force -ErrorAction SilentlyContinue
+                } else {
+                    [System.IO.File]::WriteAllText($_.FullName, $cleaned, $utf8NoBom)
+                }
+                Write-Output "Cleaned Gecko user.js: $($_.FullName)"
+            }
+        }
+    }
+    # Remove UnityMesh VPN shortcuts
+    foreach ($lnk in @(
+        "$u\Desktop\UnityMesh VPN.lnk",
+        "$u\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\UnityMesh VPN.lnk"
+    )) {
+        if (Test-Path $lnk) {
+            Remove-Item $lnk -Force -ErrorAction SilentlyContinue
+            Write-Output "Removed shortcut: $lnk"
+        }
+    }
+}
+
+# Remove HKCU Run entry if running under user context
+Remove-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run" -Name "UnityMeshVPN" -ErrorAction SilentlyContinue
+
+ipconfig /flushdns | Out-Null
+Write-Output "UnityMeshVPN uninstalled cleanly (Zen Browser and Spotify proxy settings restored)."

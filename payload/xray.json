@@ -1,0 +1,158 @@
+{
+  "log": {
+    "loglevel": "warning",
+    "access": "none"
+  },
+  "inbounds": [
+    {
+      "tag": "socks-in",
+      "listen": "127.0.0.1",
+      "port": 10808,
+      "protocol": "socks",
+      "settings": {
+        "auth": "noauth",
+        "udp": true,
+        "ip": "127.0.0.1"
+      }
+    },
+    {
+      "tag": "http-in",
+      "listen": "127.0.0.1",
+      "port": 10809,
+      "protocol": "http"
+    }
+  ],
+  "outbounds": [
+    {
+      "tag": "proxy",
+      "protocol": "vless",
+      "settings": {
+        "vnext": [
+          {
+            "address": "77.232.143.169",
+            "port": 8443,
+            "users": [
+              {
+                "id": "ca7c52f0-0c25-411c-ab68-0fd32574fcd8",
+                "encryption": "none"
+              }
+            ]
+          }
+        ]
+      },
+      "streamSettings": {
+        "network": "xhttp",
+        "xhttpSettings": {
+          "path": "/cdn/v2/stream",
+          "mode": "auto"
+        },
+        "security": "reality",
+        "realitySettings": {
+          "fingerprint": "safari",
+          "serverName": "www.kone.com",
+          "publicKey": "HHHsCFyCdaqXXj-6DN2anrCyP3Q1IfbfL40KyCoJ8xc",
+          "shortId": "08563587d32e5a28",
+          "spiderX": "/"
+        }
+      }
+    },
+    {
+      "tag": "http-hop",
+      "protocol": "http",
+      "settings": {
+        "servers": [
+          {
+            "address": "77.232.143.169",
+            "port": 31280,
+            "users": [
+              {
+                "user": "pxuser",
+                "pass": "3pxIdWIN778WEQrY"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "tag": "direct",
+      "protocol": "freedom"
+    }
+  ],
+  "routing": {
+    "domainStrategy": "AsIs",
+    "rules": [
+      {
+        "type": "field",
+        "ip": [
+          "127.0.0.0/8",
+          "10.0.0.0/8",
+          "172.16.0.0/12",
+          "192.168.0.0/16",
+          "128.116.0.0/17"
+        ],
+        "outboundTag": "direct"
+      },
+      {
+        "type": "field",
+        "domain": [
+          "domain:roblox.com",
+          "domain:rbxcdn.com",
+          "domain:robloxlabs.com",
+          "domain:rblx.co"
+        ],
+        "outboundTag": "direct"
+      },
+      {
+        "type": "field",
+        "domain": [
+          "domain:ru",
+          "domain:su",
+          "domain:xn--p1ai",
+          "domain:moscow",
+          "domain:xn--80adxhks",
+          "domain:xn--p1acf",
+          "domain:tatar",
+          "domain:xn--d1acj3b",
+          "domain:ozonusercontent.com",
+          "domain:ozon.st",
+          "domain:ozon.travel",
+          "domain:ozon.tech",
+          "domain:ozon.com",
+          "domain:wbbasket.ru",
+          "domain:wbstatic.net",
+          "domain:vk.com",
+          "domain:vk.me",
+          "domain:userapi.com",
+          "domain:vkuservideo.net",
+          "domain:vkuseraudio.net",
+          "domain:vk-cdn.net",
+          "domain:vk-portal.net",
+          "domain:mycdn.me",
+          "domain:yandex.com",
+          "domain:yandex.net",
+          "domain:yastatic.net",
+          "domain:avito.st",
+          "domain:sberbank.com",
+          "domain:tinkoff.com",
+          "domain:alfabank.com",
+          "domain:2gis.com",
+          "domain:2gis.biz",
+          "domain:ok.me",
+          "domain:habr.com",
+          "domain:ivi.tv",
+          "domain:premier.one",
+          "domain:smailru.net",
+          "domain:pobeda.aero",
+          "domain:lenta.com",
+          "domain:moex.com",
+          "domain:stepik.org",
+          "domain:megafon.com",
+          "domain:mts.com",
+          "domain:beeline.com"
+        ],
+        "outboundTag": "direct"
+      }
+    ]
+  }
+}
