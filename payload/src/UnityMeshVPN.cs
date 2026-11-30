@@ -72,6 +72,7 @@ namespace UnityMeshVPNApp
         public string ActiveProfile;
         public string ActiveProfileLabel;
         public int ActivePort;
+        public string PreferredProfile = "auto";
         public List<AppEntry> Apps;
 
         public DaemonStatus()
@@ -578,6 +579,8 @@ namespace UnityMeshVPNApp
         private StackPanel _appsListStack;
         private TextBlock _diagText;
 
+        private WpfButton _profileBtn;
+        private TextBlock _profileBtnText;
         private WpfCheckBox _swBypassRu;
         private WpfCheckBox _swAutostart;
         private WpfCheckBox _swMinToTray;
@@ -1194,7 +1197,52 @@ namespace UnityMeshVPNApp
             settingsCard.Margin = new Thickness(0, 9, 0, 0);
 
             StackPanel settingsStack = new StackPanel();
-            _swBypassRu = CreateSettingSwitchRow(settingsStack, "Сайты РФ напрямую", "Ozon, банки, Госуслуги, .ru и .рф без VPN", _switchTemplate, false);
+
+            Grid profRow = new Grid();
+            profRow.Margin = new Thickness(0, 7, 0, 7);
+            profRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            profRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            StackPanel profTextCol = new StackPanel();
+            profTextCol.VerticalAlignment = VerticalAlignment.Center;
+            profTextCol.Margin = new Thickness(0, 0, 10, 0);
+            TextBlock profTitle = new TextBlock();
+            profTitle.Text = "Канал подключения";
+            profTitle.Foreground = BrushFromHex("#E2E8F0");
+            profTitle.FontSize = 12.2;
+            profTitle.FontWeight = FontWeights.Medium;
+            TextBlock profSub = new TextBlock();
+            profSub.Text = "Авто или закреплённый режим";
+            profSub.Foreground = BrushFromHex("#7C88A1");
+            profSub.FontSize = 10.6;
+            profSub.Margin = new Thickness(0, 1, 0, 0);
+            profTextCol.Children.Add(profTitle);
+            profTextCol.Children.Add(profSub);
+            Grid.SetColumn(profTextCol, 0);
+
+            _profileBtnText = new TextBlock();
+            _profileBtnText.Text = "Авто \u25BE";
+            _profileBtnText.Foreground = BrushFromHex("#CBD5E1");
+            _profileBtnText.FontSize = 11.4;
+            _profileBtnText.FontWeight = FontWeights.SemiBold;
+
+            _profileBtn = new WpfButton();
+            _profileBtn.Template = _flatBtnTemplate;
+            _profileBtn.Content = _profileBtnText;
+            _profileBtn.Background = BrushFromHex("#1D2436");
+            _profileBtn.BorderBrush = BrushFromHex("#2E3852");
+            _profileBtn.BorderThickness = new Thickness(1);
+            _profileBtn.Padding = new Thickness(10, 4, 10, 4);
+            _profileBtn.VerticalAlignment = VerticalAlignment.Center;
+            _profileBtn.Cursor = System.Windows.Input.Cursors.Hand;
+            _profileBtn.Click += ProfileBtn_Click;
+            Grid.SetColumn(_profileBtn, 1);
+
+            profRow.Children.Add(profTextCol);
+            profRow.Children.Add(_profileBtn);
+            settingsStack.Children.Add(profRow);
+
+            _swBypassRu = CreateSettingSwitchRow(settingsStack, "Сайты РФ напрямую", "Ozon, банки, Госуслуги, .ru и .рф без VPN", _switchTemplate, true);
             _swAutostart = CreateSettingSwitchRow(settingsStack, "Автозагрузка с Windows", "Запуск в трей и включение VPN при старте ПК", _switchTemplate, true);
             _swMinToTray = CreateSettingSwitchRow(settingsStack, "Сворачивать в трей при закрытии", "Оставлять иконку рядом с часами вместо выхода", _switchTemplate, true);
 
@@ -1290,6 +1338,56 @@ namespace UnityMeshVPNApp
             g.Children.Add(cb);
             parent.Children.Add(g);
             return cb;
+        }
+
+        private static string FormatPreferredProfileShort(string pref)
+        {
+            if (pref == "hop-31280") return "Relay :31280 \u25BE";
+            if (pref == "xhttp-8443") return "XHTTP :8443 \u25BE";
+            if (pref == "vision-2083") return "Vision :2083 \u25BE";
+            if (pref == "vision-443") return "Vision :443 \u25BE";
+            return "Авто \u25BE";
+        }
+
+        private void ProfileBtn_Click(object sender, RoutedEventArgs e)
+        {
+            if (_actionInFlight || _lastStatus == null || !_lastStatus.Online) return;
+            System.Windows.Controls.ContextMenu cm = new System.Windows.Controls.ContextMenu();
+            cm.Background = BrushFromHex("#151A26");
+            cm.BorderBrush = BrushFromHex("#2E3852");
+            cm.BorderThickness = new Thickness(1);
+            cm.Foreground = BrushFromHex("#E2E8F0");
+
+            string curPref = string.IsNullOrEmpty(_lastStatus.PreferredProfile) ? "auto" : _lastStatus.PreferredProfile;
+            string[,] opts = new string[,]
+            {
+                { "auto",        "Авто (приоритет Relay :31280)" },
+                { "hop-31280",   "Только Relay :31280 -> :443" },
+                { "xhttp-8443",  "Только XHTTP :8443" },
+                { "vision-2083", "Только Vision :2083 ya.ru" },
+                { "vision-443",  "Только Vision :443" }
+            };
+            for (int i = 0; i < opts.GetLength(0); i++)
+            {
+                string profId = opts[i, 0];
+                string profTitle = opts[i, 1];
+                bool isSel = (curPref == profId);
+                System.Windows.Controls.MenuItem mi = new System.Windows.Controls.MenuItem();
+                mi.Header = (isSel ? "\u2713 " : "   ") + profTitle;
+                mi.Background = BrushFromHex("#151A26");
+                mi.Foreground = isSel ? BrushFromHex("#4ADE80") : BrushFromHex("#E2E8F0");
+                mi.FontWeight = isSel ? FontWeights.SemiBold : FontWeights.Normal;
+                mi.FontSize = 12;
+                mi.Click += delegate
+                {
+                    string payload = "{\"profile\":\"" + EscapeJson(profId) + "\"}";
+                    RunActionPost("/config/profile", payload, "Смена канала...", "Применяем выбранный канал подключения...");
+                };
+                cm.Items.Add(mi);
+            }
+            cm.PlacementTarget = _profileBtn;
+            cm.Placement = PlacementMode.Top;
+            cm.IsOpen = true;
         }
 
         private WpfButton CreateBottomButton(string text, ControlTemplate template)
@@ -2201,6 +2299,8 @@ namespace UnityMeshVPNApp
                             status.ActiveProfile = GetStr(d, "active_profile");
                             status.ActiveProfileLabel = GetStr(d, "active_profile_label");
                             status.ActivePort = GetInt(d, "active_port");
+                            string prefProf = GetStr(d, "preferred_profile");
+                            status.PreferredProfile = !string.IsNullOrEmpty(prefProf) ? prefProf : "auto";
 
                             object appsObj;
                             if (d.TryGetValue("apps", out appsObj) && appsObj is IEnumerable)
@@ -2300,6 +2400,8 @@ namespace UnityMeshVPNApp
                     _lastHeroVisualState = "offline";
                     _daemonBanner.Visibility = Visibility.Visible;
                     _powerButton.IsEnabled = false;
+                    _profileBtn.IsEnabled = false;
+                    _profileBtnText.Text = "\u2014";
                     _reconnectBtn.IsEnabled = false;
                     _rescanBrowsersBtn.IsEnabled = false;
                     _addAppBtn.IsEnabled = false;
@@ -2337,6 +2439,8 @@ namespace UnityMeshVPNApp
 
             if (_daemonBanner.Visibility != Visibility.Collapsed) _daemonBanner.Visibility = Visibility.Collapsed;
             if (!_powerButton.IsEnabled) _powerButton.IsEnabled = true;
+            if (!_profileBtn.IsEnabled) _profileBtn.IsEnabled = true;
+            _profileBtnText.Text = FormatPreferredProfileShort(st.PreferredProfile);
             if (!_reconnectBtn.IsEnabled) _reconnectBtn.IsEnabled = true;
             if (!_rescanBrowsersBtn.IsEnabled) _rescanBrowsersBtn.IsEnabled = true;
             if (!_addAppBtn.IsEnabled) _addAppBtn.IsEnabled = true;
@@ -2376,7 +2480,8 @@ namespace UnityMeshVPNApp
             if (st.VpnEnabled)
             {
                 string profLabel = !string.IsNullOrEmpty(st.ActiveProfileLabel) ? st.ActiveProfileLabel : "XHTTP Reality";
-                string heroSub = "Финляндия (" + profLabel + ") \u2022 " + _vpnServerHost;
+                string pinTag = (st.PreferredProfile != "auto") ? " \u2022 закреплён" : "";
+                string heroSub = "Финляндия (" + profLabel + pinTag + ") \u2022 " + _vpnServerHost;
                 if (_lastHeroVisualState != "on")
                 {
                     _lastHeroVisualState = "on";

@@ -118,6 +118,7 @@ $script:state = [ordered]@{
     discord_tun_enabled = $true
     bypass_ru           = $true
     active_profile      = "hop-31280"
+    preferred_profile   = "auto"
     apps                = (New-DefaultApps $true)
     ignored_exes        = @()
 }
@@ -202,12 +203,14 @@ function Save-State {
         if ($disc) { $script:state.discord_tun_enabled = [bool]$disc.enabled }
         $prof = Get-ActiveProfile
         $script:state.active_profile = $prof.id
+        $prefProf = if ([string]::IsNullOrWhiteSpace([string]$script:state.preferred_profile)) { "auto" } else { [string]$script:state.preferred_profile }
         $ignoredArr = if ($script:state.ignored_exes) { [string[]]@($script:state.ignored_exes) } else { [string[]]@() }
-        $json = '{{"autostart_vpn":{0},"discord_tun_enabled":{1},"bypass_ru":{2},"active_profile":"{3}","apps":{4},"ignored_exes":{5}}}' -f `
+        $json = '{{"autostart_vpn":{0},"discord_tun_enabled":{1},"bypass_ru":{2},"active_profile":"{3}","preferred_profile":"{4}","apps":{5},"ignored_exes":{6}}}' -f `
             (& $b ([bool]$script:state.autostart_vpn)),
             (& $b ([bool]$script:state.discord_tun_enabled)),
             (& $b ([bool]$script:state.bypass_ru)),
             (Escape-JsonAscii $prof.id),
+            (Escape-JsonAscii $prefProf),
             (Format-AppsJson $script:state.apps),
             (Format-JsonStringArray $ignoredArr)
         [System.IO.File]::WriteAllText($statePath, $json, $utf8NoBom)
@@ -221,6 +224,7 @@ function Load-State {
     $discFlag = $true
     $script:state.bypass_ru = $true
     $script:state.active_profile = "hop-31280"
+    $script:state.preferred_profile = "auto"
     $script:state.ignored_exes = @()
     if (Test-Path $statePath) {
         try {
@@ -236,6 +240,25 @@ function Load-State {
             } else {
                 $needsSave = $true
             }
+            if ($null -ne $obj.preferred_profile -and -not [string]::IsNullOrWhiteSpace([string]$obj.preferred_profile)) {
+                $candPref = ([string]$obj.preferred_profile).Trim()
+                if ($candPref -eq "auto") {
+                    $script:state.preferred_profile = "auto"
+                } else {
+                    $validPref = $false
+                    foreach ($p in $script:vpnProfiles) {
+                        if ($p.id -eq $candPref) { $validPref = $true; break }
+                    }
+                    if ($validPref) {
+                        $script:state.preferred_profile = $candPref
+                        $script:state.active_profile = $candPref
+                    } else {
+                        $needsSave = $true
+                    }
+                }
+            } else {
+                $needsSave = $true
+            }
             if ($null -ne $obj.active_profile -and -not [string]::IsNullOrWhiteSpace([string]$obj.active_profile)) {
                 $candProf = ([string]$obj.active_profile).Trim()
                 $validProf = $false
@@ -243,7 +266,9 @@ function Load-State {
                     if ($p.id -eq $candProf) { $validProf = $true; break }
                 }
                 if ($validProf) {
-                    $script:state.active_profile = $candProf
+                    if ($script:state.preferred_profile -eq "auto") {
+                        $script:state.active_profile = $candProf
+                    }
                 } else {
                     $needsSave = $true
                 }
@@ -1210,8 +1235,28 @@ function Test-ProfileLive($prof) {
     return $ok
 }
 
-function Select-WorkingProfile([string]$reason, [bool]$preferDifferent) {
+function Select-WorkingProfile([string]$reason, [bool]$preferDifferent, [bool]$allowSameFirst = $false) {
     $cur = Get-ActiveProfile
+    $pref = [string]$script:state.preferred_profile
+    if ($pref -and $pref -ne "auto") {
+        $pinned = $null
+        foreach ($p in $script:vpnProfiles) {
+            if ($p.id -eq $pref) { $pinned = $p; break }
+        }
+        if ($null -ne $pinned) {
+            if ($script:state.active_profile -ne $pinned.id) {
+                $script:state.active_profile = $pinned.id
+                Save-State
+            }
+            if (Test-ProfileLive $pinned) {
+                Write-DaemonLog "Verified pinned VPN profile ($($pinned.id)): $reason"
+            } else {
+                Write-DaemonLog "WARNING: Pinned VPN profile ($($pinned.id)) failed probe ($reason); keeping pinned profile."
+            }
+            return $true
+        }
+    }
+
     $curIdx = 0
     for ($i = 0; $i -lt $script:vpnProfiles.Count; $i++) {
         if ($script:vpnProfiles[$i].id -eq $cur.id) {
@@ -1222,16 +1267,20 @@ function Select-WorkingProfile([string]$reason, [bool]$preferDifferent) {
 
     $candidates = @()
     if ($preferDifferent) {
-        for ($offset = 1; $offset -lt $script:vpnProfiles.Count; $offset++) {
-            $idx = ($curIdx + $offset) % $script:vpnProfiles.Count
-            $candidates += $script:vpnProfiles[$idx]
+        if ($allowSameFirst) {
+            $candidates += $cur
+            foreach ($p in $script:vpnProfiles) {
+                if ($p.id -ne $cur.id) { $candidates += $p }
+            }
+        } else {
+            for ($offset = 1; $offset -lt $script:vpnProfiles.Count; $offset++) {
+                $idx = ($curIdx + $offset) % $script:vpnProfiles.Count
+                $candidates += $script:vpnProfiles[$idx]
+            }
         }
     } else {
-        $candidates += $cur
-        for ($i = 0; $i -lt $script:vpnProfiles.Count; $i++) {
-            if ($script:vpnProfiles[$i].id -ne $cur.id) {
-                $candidates += $script:vpnProfiles[$i]
-            }
+        foreach ($p in $script:vpnProfiles) {
+            $candidates += $p
         }
     }
 
@@ -1546,7 +1595,7 @@ function Step-HealthProbe {
             return
         }
         if (Test-VpnServerReachable) {
-            $found = Select-WorkingProfile "health probe failed $($script:healthFailCount)x (streak=$($script:failoverStreak))" $true
+            $found = Select-WorkingProfile "health probe failed $($script:healthFailCount)x (streak=$($script:failoverStreak))" $true $true
             $script:healthFailCount = 0
             if ($found) {
                 $script:failoverStreak = 0
@@ -1722,8 +1771,9 @@ function Get-StatusJson {
     $discEnabled = ($null -ne $disc -and [bool]$disc.enabled)
     $prof = Get-ActiveProfile
 
+    $prefProf = if ([string]::IsNullOrWhiteSpace([string]$script:state.preferred_profile)) { "auto" } else { [string]$script:state.preferred_profile }
     $b = { param([bool]$v) if ($v) { "true" } else { "false" } }
-    return ('{{"vpn_enabled":{0},"discord_tun_enabled":{1},"autostart_vpn":{2},"bypass_ru":{3},"xray_running":{4},"xray_mode":"{5}","singbox_running":{6},"socks_listening":{7},"tun_up":{8},"tun_metric":{9},"default_route_iface":"{10}","nrpt_active":{11},"uptime_sec":{12},"active_profile":"{13}","active_profile_label":"{14}","active_port":{15},"apps":{16}}}' -f `
+    return ('{{"vpn_enabled":{0},"discord_tun_enabled":{1},"autostart_vpn":{2},"bypass_ru":{3},"xray_running":{4},"xray_mode":"{5}","singbox_running":{6},"socks_listening":{7},"tun_up":{8},"tun_metric":{9},"default_route_iface":"{10}","nrpt_active":{11},"uptime_sec":{12},"active_profile":"{13}","active_profile_label":"{14}","active_port":{15},"preferred_profile":"{16}","apps":{17}}}' -f `
         (& $b $script:vpnEnabled),
         (& $b $discEnabled),
         (& $b $script:state.autostart_vpn),
@@ -1740,6 +1790,7 @@ function Get-StatusJson {
         (Escape-JsonAscii $prof.id),
         (Escape-JsonAscii $prof.label),
         ([int]$prof.port),
+        (Escape-JsonAscii $prefProf),
         (Format-AppsJson $script:state.apps))
 }
 
@@ -1901,6 +1952,39 @@ function Handle-ControlRequest($client) {
                 $fp = Get-NetFingerprint
                 $script:lastHasNet = $fp.has_net
                 $script:lastNetFingerprint = $fp.fingerprint
+                Send-HttpResponse $client 200 "OK" (Get-StatusJson)
+            }
+            "POST /config/profile" {
+                $payload = $req.body | ConvertFrom-Json
+                $reqProf = ([string]$payload.profile).Trim()
+                $validProf = ($reqProf -eq "auto")
+                if (-not $validProf) {
+                    foreach ($p in $script:vpnProfiles) {
+                        if ($p.id -eq $reqProf) { $validProf = $true; break }
+                    }
+                }
+                if (-not $validProf) {
+                    Send-HttpResponse $client 400 "Bad Request" '{"error":"invalid_profile"}'
+                    return
+                }
+                $script:state.preferred_profile = $reqProf
+                if ($reqProf -ne "auto") {
+                    $script:state.active_profile = $reqProf
+                    Save-State
+                    Write-DaemonLog "Pinned VPN profile -> $reqProf"
+                } else {
+                    Save-State
+                    Write-DaemonLog "VPN profile mode -> auto"
+                    if ($script:vpnEnabled) {
+                        $null = Select-WorkingProfile "switched to auto" $false
+                    }
+                }
+                if ($script:vpnEnabled) {
+                    Reset-HealthProbe
+                    $script:healthFailCount = 0
+                    $script:failoverStreak = 0
+                    Start-Xray $true | Out-Null
+                }
                 Send-HttpResponse $client 200 "OK" (Get-StatusJson)
             }
             "POST /config/autostart_vpn/on" {
