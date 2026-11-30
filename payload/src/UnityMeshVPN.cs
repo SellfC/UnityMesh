@@ -705,6 +705,8 @@ namespace UnityMeshVPNApp
         private const string StateJsonPath = BaseDir + @"\state.json";
         private const string XrayConfigPath = BaseDir + @"\xray.json";
         private const string InstallAdminPath = BaseDir + @"\install-admin.ps1";
+        private const string VersionFilePath = BaseDir + @"\version.txt";
+        private const string UpdaterPs1Path = BaseDir + @"\update-from-github.ps1";
         private const string LogsDir = BaseDir + @"\logs";
         private const string ExePath = BaseDir + @"\UnityMeshVPN.exe";
         private const string AppIcoPath = BaseDir + @"\app.ico";
@@ -798,6 +800,8 @@ namespace UnityMeshVPNApp
         private string _vpnServerHost = "77.232.143.169";
         private int _vpnServerPort = 8443;
         private string _nodeLabel = "FI-Laptop";
+        private string _appVersion = "";
+        private volatile bool _updateCheckInFlight;
         private string _lastHeroVisualState = "";
         private string _lastHeroSub = "";
         private string _lastTrayMode = "";
@@ -830,6 +834,7 @@ namespace UnityMeshVPNApp
             _amberGlow.Freeze();
 
             LoadNodeInfoFromXrayConfig();
+            LoadLocalVersion();
             LoadUiSettings();
             BuildWindow();
             InitTrayIcon();
@@ -902,6 +907,23 @@ namespace UnityMeshVPNApp
                         break;
                     }
                     break;
+                }
+            }
+            catch { }
+        }
+
+        private void LoadLocalVersion()
+        {
+            try
+            {
+                string verPath = File.Exists(VersionFilePath)
+                    ? VersionFilePath
+                    : System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "version.txt");
+                if (!File.Exists(verPath)) return;
+                string raw = File.ReadAllText(verPath, Encoding.UTF8).Trim().TrimStart('v', 'V');
+                if (!string.IsNullOrEmpty(raw) && raw.Length <= 24)
+                {
+                    _appVersion = raw;
                 }
             }
             catch { }
@@ -1090,7 +1112,7 @@ namespace UnityMeshVPNApp
             nodeBadge.Margin = new Thickness(8, 0, 0, 0);
             nodeBadge.VerticalAlignment = VerticalAlignment.Center;
             TextBlock nodeBadgeText = new TextBlock();
-            nodeBadgeText.Text = _nodeLabel;
+            nodeBadgeText.Text = !string.IsNullOrEmpty(_appVersion) ? (_nodeLabel + " \u2022 v" + _appVersion) : _nodeLabel;
             nodeBadgeText.Foreground = BrushFromHex("#38BDF8");
             nodeBadgeText.FontSize = 10.5;
             nodeBadgeText.FontWeight = FontWeights.SemiBold;
@@ -3240,8 +3262,112 @@ namespace UnityMeshVPNApp
 
         private void LaunchUpdater()
         {
+            if (_updateCheckInFlight) return;
             try
             {
+                string updaterPs1 = File.Exists(UpdaterPs1Path)
+                    ? UpdaterPs1Path
+                    : System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "update-from-github.ps1");
+                if (File.Exists(updaterPs1))
+                {
+                    _updateCheckInFlight = true;
+                    _updateBtn.IsEnabled = false;
+                    _diagText.Text = string.IsNullOrEmpty(_appVersion)
+                        ? "Проверяем обновления на GitHub..."
+                        : ("Проверяем обновления (текущая v" + _appVersion + ")...");
+                    _diagText.Foreground = BrushFromHex("#FBBF24");
+
+                    Task.Factory.StartNew(delegate()
+                    {
+                        string outText = "";
+                        try
+                        {
+                            ProcessStartInfo psi = new ProcessStartInfo();
+                            psi.FileName = "powershell.exe";
+                            psi.Arguments = "-NoProfile -ExecutionPolicy Bypass -File \"" + updaterPs1 + "\" -CheckOnly";
+                            psi.WorkingDirectory = System.IO.Path.GetDirectoryName(updaterPs1);
+                            psi.UseShellExecute = false;
+                            psi.CreateNoWindow = true;
+                            psi.RedirectStandardOutput = true;
+                            psi.StandardOutputEncoding = Encoding.UTF8;
+                            using (Process p = Process.Start(psi))
+                            {
+                                outText = p.StandardOutput.ReadToEnd();
+                                if (!p.WaitForExit(25000))
+                                {
+                                    try { p.Kill(); } catch { }
+                                    return "ERROR||timeout";
+                                }
+                            }
+                        }
+                        catch (Exception ex)
+                        {
+                            return "ERROR||" + ex.Message;
+                        }
+
+                        if (string.IsNullOrEmpty(outText)) return "ERROR||empty";
+                        string[] lines = outText.Split(new char[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries);
+                        return (lines.Length > 0) ? lines[lines.Length - 1].Trim() : "ERROR||empty";
+                    }).ContinueWith(delegate(Task<string> t)
+                    {
+                        this.Dispatcher.BeginInvoke(new Action(delegate()
+                        {
+                            _updateCheckInFlight = false;
+                            _updateBtn.IsEnabled = true;
+                            if (_allowClose) return;
+
+                            string res = (t.Exception == null && t.Result != null) ? t.Result : "ERROR||exception";
+                            string[] parts = res.Split('|');
+                            string kind = (parts.Length > 0) ? parts[0] : "ERROR";
+                            string localVer = (parts.Length > 1 && !string.IsNullOrEmpty(parts[1]))
+                                ? parts[1]
+                                : (string.IsNullOrEmpty(_appVersion) ? "0.0.0" : _appVersion);
+                            string remoteVer = (parts.Length > 2) ? parts[2] : "";
+
+                            if (kind == "UP_TO_DATE")
+                            {
+                                _diagText.Text = "Установлена актуальная версия (v" + localVer + ") \u2014 обновление не требуется";
+                                _diagText.Foreground = BrushFromHex("#4ADE80");
+                                FlashButtonLabel(_updateBtn, "\u2713 Актуальна", "Обновить");
+                                if (!IsWindowActivelyShown() && _trayIcon != null)
+                                {
+                                    _trayIcon.ShowBalloonTip(3000, "UnityMesh VPN", "Установлена актуальная версия (v" + localVer + ")", WinForms.ToolTipIcon.Info);
+                                }
+                            }
+                            else if (kind == "UPDATE_AVAILABLE")
+                            {
+                                _diagText.Text = "Доступна версия v" + remoteVer + " (текущая v" + localVer + ") \u2014 запускаем обновление...";
+                                _diagText.Foreground = BrushFromHex("#38BDF8");
+                                try
+                                {
+                                    ProcessStartInfo psiRun = new ProcessStartInfo();
+                                    psiRun.FileName = "powershell.exe";
+                                    psiRun.Arguments = "-NoProfile -ExecutionPolicy Bypass -File \"" + updaterPs1 + "\" -Force";
+                                    psiRun.WorkingDirectory = System.IO.Path.GetDirectoryName(updaterPs1);
+                                    psiRun.UseShellExecute = true;
+                                    Process.Start(psiRun);
+                                }
+                                catch (Exception ex)
+                                {
+                                    _diagText.Text = "Ошибка запуска обновления: " + ex.Message;
+                                    _diagText.Foreground = BrushFromHex("#F87171");
+                                }
+                            }
+                            else if (kind == "NO_TOKEN")
+                            {
+                                _diagText.Text = "Обновлятор не настроен \u2014 запустите UnityMeshVPN-OnlineInstall.bat один раз";
+                                _diagText.Foreground = BrushFromHex("#FBBF24");
+                            }
+                            else
+                            {
+                                _diagText.Text = "Не удалось проверить обновления (проверьте интернет или GitHub-токен)";
+                                _diagText.Foreground = BrushFromHex("#F87171");
+                            }
+                        }));
+                    });
+                    return;
+                }
+
                 string localApp = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
                 string updaterDir = System.IO.Path.Combine(localApp, "UnityMeshVPN-Updater");
                 string updaterPath = System.IO.Path.Combine(updaterDir, "Update-UnityMeshVPN.bat");
@@ -3251,16 +3377,18 @@ namespace UnityMeshVPNApp
                     _diagText.Foreground = BrushFromHex("#FBBF24");
                     return;
                 }
-                ProcessStartInfo psi = new ProcessStartInfo();
-                psi.FileName = updaterPath;
-                psi.WorkingDirectory = updaterDir;
-                psi.UseShellExecute = true;
-                Process.Start(psi);
+                ProcessStartInfo psiBat = new ProcessStartInfo();
+                psiBat.FileName = updaterPath;
+                psiBat.WorkingDirectory = updaterDir;
+                psiBat.UseShellExecute = true;
+                Process.Start(psiBat);
                 _diagText.Text = "Запущено обновление с GitHub \u2014 подтвердите UAC в открывшемся окне";
                 _diagText.Foreground = BrushFromHex("#38BDF8");
             }
             catch (Exception ex)
             {
+                _updateCheckInFlight = false;
+                _updateBtn.IsEnabled = true;
                 _diagText.Text = "Ошибка запуска обновления: " + ex.Message;
                 _diagText.Foreground = BrushFromHex("#F87171");
             }
@@ -3336,7 +3464,7 @@ namespace UnityMeshVPNApp
             sb.AppendLine("=== UnityMesh VPN Diagnostic Report ===");
             sb.AppendLine("Generated: " + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + " (UTC " + DateTime.UtcNow.ToString("yyyy-MM-dd HH:mm:ss") + ")");
             sb.AppendLine("OS: " + Environment.OSVersion.VersionString + " (64bit=" + Environment.Is64BitOperatingSystem + ")");
-            sb.AppendLine("GUI Build: " + exeBuild + " | Node: " + _nodeLabel);
+            sb.AppendLine("GUI Build: " + exeBuild + " | Version: " + (string.IsNullOrEmpty(_appVersion) ? "unknown" : ("v" + _appVersion)) + " | Node: " + _nodeLabel);
 
             if (st != null && st.Online)
             {

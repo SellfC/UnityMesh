@@ -1,4 +1,4 @@
-$ErrorActionPreference = 'Continue'
+﻿$ErrorActionPreference = 'Continue'
 $targetDir = "C:\Users\Public\Documents\UnityMeshVPN"
 $exePath = "$targetDir\UnityMeshVPN.exe"
 $icoPath = "$targetDir\app.ico"
@@ -26,6 +26,21 @@ try {
         $sc.Description = "UnityMesh VPN (FI-Laptop)"
         $sc.Save()
         Write-Output "Created shortcut: $lnkPath"
+    }
+    $updaterBat = Join-Path $env:LOCALAPPDATA "UnityMeshVPN-Updater\Update-UnityMeshVPN.bat"
+    $updaterPs1 = "$targetDir\update-from-github.ps1"
+    if ((Test-Path -LiteralPath $updaterBat) -and (Test-Path -LiteralPath $updaterPs1)) {
+        $updLnk = Join-Path $startMenuDir "Обновить UnityMesh VPN.lnk"
+        $usc = $wsh.CreateShortcut($updLnk)
+        $usc.TargetPath = "powershell.exe"
+        $usc.Arguments = "-NoProfile -ExecutionPolicy Bypass -File `"$updaterPs1`""
+        $usc.WorkingDirectory = $targetDir
+        if (Test-Path $icoPath) {
+            $usc.IconLocation = "$icoPath,0"
+        }
+        $usc.Description = "Проверить и установить обновление UnityMesh VPN с GitHub"
+        $usc.Save()
+        Write-Output "Updated shortcut: $updLnk"
     }
 } catch {
     Write-Warning "Failed to create shortcuts: $_"

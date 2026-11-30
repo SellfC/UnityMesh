@@ -8,13 +8,18 @@ set "GH_BRANCH=main"
 set "GH_TOKEN=PASTE_YOUR_READONLY_GITHUB_TOKEN_HERE"
 
 set "NO_PAUSE=0"
+set "FORCE_UPDATE=0"
 if /i "%~1"=="--no-pause" set "NO_PAUSE=1"
+if /i "%~2"=="--no-pause" set "NO_PAUSE=1"
+if /i "%~1"=="--force" set "FORCE_UPDATE=1"
+if /i "%~2"=="--force" set "FORCE_UPDATE=1"
 
 set "WORK_DIR=%LOCALAPPDATA%\UnityMeshVPN-Setup"
 set "ZIP_FILE=%WORK_DIR%\repo.zip"
 set "SRC_DIR=%WORK_DIR%\src"
 set "UPDATER_DIR=%LOCALAPPDATA%\UnityMeshVPN-Updater"
 set "UPDATER_BAT=%UPDATER_DIR%\Update-UnityMeshVPN.bat"
+set "LOCAL_VER_FILE=C:\Users\Public\Documents\UnityMeshVPN\version.txt"
 
 echo ==================================================
 echo   UnityMesh VPN — Онлайн-установка и обновление
@@ -23,6 +28,15 @@ echo.
 
 if "%GH_TOKEN%"=="" goto :missing_token
 if "%GH_TOKEN%"=="PASTE_YOUR_READONLY_GITHUB_TOKEN_HERE" goto :missing_token
+
+if "%FORCE_UPDATE%"=="0" if exist "%LOCAL_VER_FILE%" (
+    echo [0/6] Проверка установленной версии...
+    powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "$ErrorActionPreference='SilentlyContinue'; $lvRaw = (Get-Content -LiteralPath $env:LOCAL_VER_FILE -Raw -Encoding UTF8).Trim().TrimStart('v','V'); if ($lvRaw -match '^\d+\.\d+$') { $lvRaw += '.0' }; $url = ('https://api.github.com/repos/{0}/contents/payload/version.txt?ref={1}' -f $env:GH_REPO, $env:GH_BRANCH); $rvRaw = ''; foreach ($px in @(@(), @('-x','http://127.0.0.1:10813'))) { $cargs = @('-fsSL','--retry','1','--connect-timeout','8','--max-time','12') + $px + @('-H','Accept: application/vnd.github.raw+json','-H',('Authorization: Bearer ' + $env:GH_TOKEN),'-H','User-Agent: UnityMeshVPN-Installer','-H','Cache-Control: no-cache',$url); $out = & curl.exe @cargs 2>$null; if ($LASTEXITCODE -eq 0 -and $out) { $rvRaw = ((@($out) -join '').Trim().TrimStart('v','V')); break } }; if ($rvRaw -match '^\d+\.\d+$') { $rvRaw += '.0' }; [version]$lv = $null; [version]$rv = $null; if ([version]::TryParse($lvRaw, [ref]$lv) -and [version]::TryParse($rvRaw, [ref]$rv)) { if ($lv -ge $rv) { Write-Host ('У вас уже установлена актуальная версия UnityMesh VPN (v' + $lv + '). Обновление не требуется (для переустановки: --force).'); exit 10 } else { Write-Host ('Найдена новая версия: v' + $rv + ' (текущая: v' + $lv + ').') } }"
+    if errorlevel 10 (
+        if "%NO_PAUSE%"=="0" timeout /t 4 >nul
+        exit /b 0
+    )
+)
 
 echo [1/6] Скачивание актуальной версии с GitHub (%GH_REPO%)...
 powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "if (Test-Path -LiteralPath $env:WORK_DIR) { Remove-Item -LiteralPath $env:WORK_DIR -Recurse -Force -ErrorAction SilentlyContinue }; New-Item -ItemType Directory -Force -Path $env:WORK_DIR, $env:SRC_DIR | Out-Null"
@@ -57,7 +71,7 @@ if errorlevel 1 goto :user_fail
 echo.
 echo [5/6] Сохранение ярлыка обновления в меню Пуск...
 set "SELF_BAT=%~f0"
-powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "New-Item -ItemType Directory -Force -Path $env:UPDATER_DIR | Out-Null; $src = $env:SELF_BAT; $dst = $env:UPDATER_BAT; if ($src -ine $dst) { Copy-Item -LiteralPath $src -Destination $dst -Force }; $wsh = New-Object -ComObject WScript.Shell; $lnk = Join-Path ([Environment]::GetFolderPath('Programs')) 'Обновить UnityMesh VPN.lnk'; $sc = $wsh.CreateShortcut($lnk); $sc.TargetPath = $dst; $sc.WorkingDirectory = $env:UPDATER_DIR; $ico = 'C:\Users\Public\Documents\UnityMeshVPN\app.ico'; if (Test-Path -LiteralPath $ico) { $sc.IconLocation = $ico + ',0' }; $sc.Description = 'Скачать и установить обновление UnityMesh VPN с GitHub'; $sc.Save()"
+powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "New-Item -ItemType Directory -Force -Path $env:UPDATER_DIR | Out-Null; $src = $env:SELF_BAT; $dst = $env:UPDATER_BAT; if ($src -ine $dst) { Copy-Item -LiteralPath $src -Destination $dst -Force }; $wsh = New-Object -ComObject WScript.Shell; $lnk = Join-Path ([Environment]::GetFolderPath('Programs')) 'Обновить UnityMesh VPN.lnk'; $sc = $wsh.CreateShortcut($lnk); $ps1 = 'C:\Users\Public\Documents\UnityMeshVPN\update-from-github.ps1'; if (Test-Path -LiteralPath $ps1) { $sc.TargetPath = 'powershell.exe'; $sc.Arguments = ('-NoProfile -ExecutionPolicy Bypass -File ' + [char]34 + $ps1 + [char]34); $sc.WorkingDirectory = 'C:\Users\Public\Documents\UnityMeshVPN' } else { $sc.TargetPath = $dst; $sc.WorkingDirectory = $env:UPDATER_DIR }; $ico = 'C:\Users\Public\Documents\UnityMeshVPN\app.ico'; if (Test-Path -LiteralPath $ico) { $sc.IconLocation = $ico + ',0' }; $sc.Description = 'Проверить и установить обновление UnityMesh VPN с GitHub'; $sc.Save()"
 
 echo [6/6] Очистка временных файлов...
 rmdir /s /q "%WORK_DIR%" >nul 2>&1
