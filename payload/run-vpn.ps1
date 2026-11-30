@@ -5,11 +5,37 @@ $logDir = "$base\logs"
 New-Item -ItemType Directory -Force -Path $logDir | Out-Null
 
 $daemonLog = "$logDir\daemon.log"
+$script:logWriteCount = 0
+
+function Rotate-LogFile([string]$path, [int64]$maxBytes, [switch]$ForceRotate) {
+    try {
+        if (-not (Test-Path -LiteralPath $path)) { return }
+        $len = (Get-Item -LiteralPath $path -ErrorAction Stop).Length
+        if (-not $ForceRotate -and $len -le $maxBytes) { return }
+        if ($len -le 0) { return }
+        $prev = "$path.prev"
+        if ($len -gt $maxBytes) {
+            $tail = Get-Content -LiteralPath $path -Tail 1500 -Encoding UTF8 -ErrorAction SilentlyContinue
+            if ($tail) {
+                [System.IO.File]::WriteAllLines($prev, [string[]]@($tail), $utf8NoBom)
+            }
+            [System.IO.File]::WriteAllText($path, "", $utf8NoBom)
+        } else {
+            Move-Item -LiteralPath $path -Destination $prev -Force -ErrorAction SilentlyContinue
+        }
+    } catch {}
+}
+
+Rotate-LogFile $daemonLog 1048576 -ForceRotate
 "" | Set-Content -Path $daemonLog -Encoding UTF8
 
 function Write-DaemonLog([string]$msg) {
     $line = "[{0}] {1}" -f (Get-Date -Format "yyyy-MM-dd HH:mm:ss"), $msg
     Add-Content -Path $daemonLog -Value $line -Encoding UTF8
+    $script:logWriteCount++
+    if (($script:logWriteCount % 500) -eq 0) {
+        Rotate-LogFile $daemonLog 1048576
+    }
 }
 
 $xrayExe        = "$binDir\xray.exe"
@@ -114,13 +140,16 @@ $script:vpnProfiles = @(
 )
 
 $script:state = [ordered]@{
-    autostart_vpn       = $true
-    discord_tun_enabled = $true
-    bypass_ru           = $true
-    active_profile      = "hop-31280"
-    preferred_profile   = "auto"
-    apps                = (New-DefaultApps $true)
-    ignored_exes        = @()
+    autostart_vpn         = $true
+    discord_tun_enabled   = $true
+    bypass_ru             = $true
+    active_profile        = "hop-31280"
+    preferred_profile     = "auto"
+    apps                  = (New-DefaultApps $true)
+    ignored_exes          = @()
+    custom_direct_domains = @()
+    custom_proxy_domains  = @()
+    network_profiles      = [ordered]@{}
 }
 
 function Escape-JsonAscii([string]$s) {
@@ -145,6 +174,16 @@ function Format-JsonStringArray([string[]]$items) {
         $parts += ('"' + (Escape-JsonAscii $it) + '"')
     }
     return "[" + ($parts -join ",") + "]"
+}
+
+function Format-JsonStringMap($map) {
+    if ($null -eq $map) { return "{}" }
+    $parts = @()
+    foreach ($k in $map.Keys) {
+        $v = [string]$map[$k]
+        $parts += ('"' + (Escape-JsonAscii ([string]$k)) + '":"' + (Escape-JsonAscii $v) + '"')
+    }
+    return "{" + ($parts -join ",") + "}"
 }
 
 function Format-AppsJson($appsList) {
@@ -205,14 +244,20 @@ function Save-State {
         $script:state.active_profile = $prof.id
         $prefProf = if ([string]::IsNullOrWhiteSpace([string]$script:state.preferred_profile)) { "auto" } else { [string]$script:state.preferred_profile }
         $ignoredArr = if ($script:state.ignored_exes) { [string[]]@($script:state.ignored_exes) } else { [string[]]@() }
-        $json = '{{"autostart_vpn":{0},"discord_tun_enabled":{1},"bypass_ru":{2},"active_profile":"{3}","preferred_profile":"{4}","apps":{5},"ignored_exes":{6}}}' -f `
+        $custDirectArr = if ($script:state.custom_direct_domains) { [string[]]@($script:state.custom_direct_domains) } else { [string[]]@() }
+        $custProxyArr = if ($script:state.custom_proxy_domains) { [string[]]@($script:state.custom_proxy_domains) } else { [string[]]@() }
+        $netProfJson = Format-JsonStringMap $script:state.network_profiles
+        $json = '{{"autostart_vpn":{0},"discord_tun_enabled":{1},"bypass_ru":{2},"active_profile":"{3}","preferred_profile":"{4}","apps":{5},"ignored_exes":{6},"custom_direct_domains":{7},"custom_proxy_domains":{8},"network_profiles":{9}}}' -f `
             (& $b ([bool]$script:state.autostart_vpn)),
             (& $b ([bool]$script:state.discord_tun_enabled)),
             (& $b ([bool]$script:state.bypass_ru)),
             (Escape-JsonAscii $prof.id),
             (Escape-JsonAscii $prefProf),
             (Format-AppsJson $script:state.apps),
-            (Format-JsonStringArray $ignoredArr)
+            (Format-JsonStringArray $ignoredArr),
+            (Format-JsonStringArray $custDirectArr),
+            (Format-JsonStringArray $custProxyArr),
+            $netProfJson
         [System.IO.File]::WriteAllText($statePath, $json, $utf8NoBom)
     } catch {
         Write-DaemonLog "ERROR: Failed to save state.json: $_"
@@ -226,6 +271,9 @@ function Load-State {
     $script:state.active_profile = "hop-31280"
     $script:state.preferred_profile = "auto"
     $script:state.ignored_exes = @()
+    $script:state.custom_direct_domains = @()
+    $script:state.custom_proxy_domains = @()
+    $script:state.network_profiles = [ordered]@{}
     if (Test-Path $statePath) {
         try {
             $raw = Get-Content -Path $statePath -Raw -Encoding UTF8
@@ -284,6 +332,29 @@ function Load-State {
                     }
                 }
                 $script:state.ignored_exes = $ign
+            }
+            if ($null -ne $obj.custom_direct_domains) {
+                $script:state.custom_direct_domains = @(Parse-DomainInput $obj.custom_direct_domains)
+            }
+            if ($null -ne $obj.custom_proxy_domains) {
+                $script:state.custom_proxy_domains = @(Parse-DomainInput $obj.custom_proxy_domains)
+            }
+            if ($null -ne $obj.network_profiles) {
+                $loadedNetProfs = [ordered]@{}
+                foreach ($prop in $obj.network_profiles.PSObject.Properties) {
+                    $nk = ([string]$prop.Name).Trim()
+                    $nv = ([string]$prop.Value).Trim()
+                    if ([string]::IsNullOrWhiteSpace($nk) -or [string]::IsNullOrWhiteSpace($nv)) { continue }
+                    $validNv = $false
+                    foreach ($p in $script:vpnProfiles) {
+                        if ($p.id -eq $nv) { $validNv = $true; break }
+                    }
+                    if ($validNv) {
+                        $loadedNetProfs[$nk] = $nv
+                        if ($loadedNetProfs.Count -ge 20) { break }
+                    }
+                }
+                $script:state.network_profiles = $loadedNetProfs
             }
             if ($null -ne $obj.apps) {
                 $loaded = @()
@@ -787,12 +858,22 @@ function Parse-CleanDomains([string]$rawDomains) {
         $d = $t.Trim().ToLowerInvariant()
         $d = $d -replace '^https?://', ''
         $d = $d -replace '/.*$', ''
+        $d = $d -replace ':\d+$', ''
         $d = $d.TrimStart('.').Trim()
         if ($d -match '^[a-z0-9-]+(\.[a-z0-9-]+)+$') {
             if ($res -notcontains $d) { $res += $d }
         }
     }
     return $res
+}
+
+function Parse-DomainInput($val) {
+    if ($null -eq $val) { return @() }
+    if ($val -is [string]) {
+        return @(Parse-CleanDomains $val)
+    }
+    $joined = (@($val) | ForEach-Object { [string]$_ }) -join ","
+    return @(Parse-CleanDomains $joined)
 }
 
 function Get-ActiveTunPlan {
@@ -872,6 +953,8 @@ $script:healthFailCount   = 0
 $script:failoverStreak    = 0
 $script:healthProbeToggle = $false
 $script:lastHealthProbeAt = [DateTime]::MinValue
+$script:lastProbeRttMs     = -1
+$script:lastLiveProbeRttMs = -1
 
 $script:cacheLastAt    = [DateTime]::MinValue
 $script:cachedTunUp    = $false
@@ -993,6 +1076,70 @@ function Get-NetFingerprint {
     }
 }
 
+function Get-CurrentNetworkKey {
+    $fp = Get-NetFingerprint
+    if (-not $fp.has_net) { return "" }
+    $ssid = ""
+    try {
+        $wlanLines = & netsh wlan show interfaces 2>$null
+        foreach ($line in $wlanLines) {
+            if ($line -match '^\s*SSID\s*:\s*(.+)$' -and $line -notmatch '^\s*BSSID\s*:') {
+                $ssid = $Matches[1].Trim()
+                break
+            }
+        }
+    } catch {}
+    $raw = "$ssid|$($fp.iface_name)|$($fp.gateway)|$($fp.dns)"
+    $sha = $null
+    try {
+        $sha = [System.Security.Cryptography.SHA256]::Create()
+        $bytes = $utf8NoBom.GetBytes($raw)
+        $hash = $sha.ComputeHash($bytes)
+        $sb = New-Object System.Text.StringBuilder
+        for ($i = 0; $i -lt 6; $i++) {
+            [void]$sb.AppendFormat("{0:x2}", $hash[$i])
+        }
+        return "net_" + $sb.ToString()
+    } catch {
+        return ""
+    } finally {
+        if ($null -ne $sha) { try { $sha.Dispose() } catch {} }
+    }
+}
+
+function Remember-NetworkProfile([string]$profileId) {
+    if ([string]::IsNullOrWhiteSpace($profileId)) { return }
+    $valid = $false
+    foreach ($p in $script:vpnProfiles) {
+        if ($p.id -eq $profileId) { $valid = $true; break }
+    }
+    if (-not $valid) { return }
+    $netKey = Get-CurrentNetworkKey
+    if ([string]::IsNullOrWhiteSpace($netKey)) { return }
+
+    $alreadySame = ($null -ne $script:state.network_profiles -and $script:state.network_profiles.Contains($netKey) -and [string]$script:state.network_profiles[$netKey] -eq $profileId)
+    $updated = [ordered]@{}
+    if ($null -ne $script:state.network_profiles) {
+        foreach ($k in $script:state.network_profiles.Keys) {
+            if ([string]$k -ne $netKey) {
+                $updated[[string]$k] = [string]$script:state.network_profiles[$k]
+            }
+        }
+    }
+    $updated[$netKey] = $profileId
+    while ($updated.Count -gt 20) {
+        $firstKey = $null
+        foreach ($k in $updated.Keys) { $firstKey = $k; break }
+        if ($null -eq $firstKey) { break }
+        $updated.Remove($firstKey)
+    }
+    $script:state.network_profiles = $updated
+    Save-State
+    if (-not $alreadySame) {
+        Write-DaemonLog "Remembered profile $profileId for network $netKey"
+    }
+}
+
 function Build-XrayInboundsInfo {
     $inbounds = @()
     # Internal dedicated inbounds (always follow global VPN state)
@@ -1040,6 +1187,24 @@ function Build-XrayRoutingRules([string[]]$proxyTags, [string[]]$directTags, [bo
     $rules += '{"type":"field","domain":["domain:roblox.com","domain:rbxcdn.com","domain:robloxlabs.com","domain:rblx.co"],"outboundTag":"direct"}'
     if ($directTags.Count -gt 0) {
         $rules += ('{{"type":"field","inboundTag":{0},"outboundTag":"direct"}}' -f (Format-JsonStringArray $directTags))
+    }
+    if ($script:state.custom_direct_domains -and $script:state.custom_direct_domains.Count -gt 0) {
+        $custDirect = @()
+        foreach ($cd in $script:state.custom_direct_domains) {
+            if (-not [string]::IsNullOrWhiteSpace($cd)) { $custDirect += ("domain:" + $cd) }
+        }
+        if ($custDirect.Count -gt 0) {
+            $rules += ('{{"type":"field","domain":{0},"outboundTag":"direct"}}' -f (Format-JsonStringArray $custDirect))
+        }
+    }
+    if ($script:state.custom_proxy_domains -and $script:state.custom_proxy_domains.Count -gt 0 -and $proxyTags.Count -gt 0) {
+        $custProxy = @()
+        foreach ($cp in $script:state.custom_proxy_domains) {
+            if (-not [string]::IsNullOrWhiteSpace($cp)) { $custProxy += ("domain:" + $cp) }
+        }
+        if ($custProxy.Count -gt 0) {
+            $rules += ('{{"type":"field","inboundTag":{0},"domain":{1},"outboundTag":"proxy"}}' -f (Format-JsonStringArray $proxyTags), (Format-JsonStringArray $custProxy))
+        }
     }
     if ([bool]$script:state.bypass_ru) {
         $ruDomains = @(
@@ -1242,9 +1407,12 @@ function Test-ProfileLive($prof) {
             $req.AllowAutoRedirect = $false
             $req.Timeout = 3500
             $req.ReadWriteTimeout = 3500
+            $sw = [System.Diagnostics.Stopwatch]::StartNew()
             $resp = $req.GetResponse()
+            $sw.Stop()
             if ($null -ne $resp) {
                 $ok = $true
+                $script:lastLiveProbeRttMs = [int][Math]::Max(1, $sw.ElapsedMilliseconds)
                 $resp.Close()
             }
         }
@@ -1276,6 +1444,7 @@ function Select-WorkingProfile([string]$reason, [bool]$preferDifferent, [bool]$a
                 Save-State
             }
             if (Test-ProfileLive $pinned) {
+                $script:lastProbeRttMs = $script:lastLiveProbeRttMs
                 Write-DaemonLog "Verified pinned VPN profile ($($pinned.id)): $reason"
             } else {
                 Write-DaemonLog "WARNING: Pinned VPN profile ($($pinned.id)) failed probe ($reason); keeping pinned profile."
@@ -1306,13 +1475,28 @@ function Select-WorkingProfile([string]$reason, [bool]$preferDifferent, [bool]$a
             }
         }
     } else {
+        $memProf = $null
+        $netKey = Get-CurrentNetworkKey
+        if (-not [string]::IsNullOrWhiteSpace($netKey) -and $null -ne $script:state.network_profiles -and $script:state.network_profiles.Contains($netKey)) {
+            $memId = [string]$script:state.network_profiles[$netKey]
+            foreach ($p in $script:vpnProfiles) {
+                if ($p.id -eq $memId) { $memProf = $p; break }
+            }
+            if ($null -ne $memProf) {
+                Write-DaemonLog "Prioritizing remembered profile $($memProf.id) for network $netKey"
+                $candidates += $memProf
+            }
+        }
         foreach ($p in $script:vpnProfiles) {
-            $candidates += $p
+            if ($null -eq $memProf -or $p.id -ne $memProf.id) {
+                $candidates += $p
+            }
         }
     }
 
     foreach ($cand in $candidates) {
         if (Test-ProfileLive $cand) {
+            $script:lastProbeRttMs = $script:lastLiveProbeRttMs
             if ($cand.id -ne $cur.id) {
                 $script:state.active_profile = $cand.id
                 Save-State
@@ -1320,6 +1504,7 @@ function Select-WorkingProfile([string]$reason, [bool]$preferDifferent, [bool]$a
             } else {
                 Write-DaemonLog "Verified active VPN profile ($($cand.id)): $reason"
             }
+            Remember-NetworkProfile $cand.id
             return $true
         }
     }
@@ -1476,6 +1661,9 @@ function Start-Xray([bool]$vpnOn) {
         Start-Sleep -Milliseconds 100
     }
 
+    Rotate-LogFile "$logDir\xray.log" 2097152
+    Rotate-LogFile "$logDir\xray.err.log" 2097152
+
     $p = Start-Process -FilePath $xrayExe `
         -ArgumentList @("run", "-c", $configPath) `
         -WorkingDirectory $binDir `
@@ -1551,8 +1739,11 @@ function Test-ActiveTunnelFast {
         $req.AllowAutoRedirect = $false
         $req.Timeout = 3000
         $req.ReadWriteTimeout = 3000
+        $sw = [System.Diagnostics.Stopwatch]::StartNew()
         $resp = $req.GetResponse()
+        $sw.Stop()
         if ($null -ne $resp) { $resp.Close() }
+        $script:lastProbeRttMs = [int][Math]::Max(1, $sw.ElapsedMilliseconds)
         return $true
     } catch {
         return $false
@@ -1599,6 +1790,11 @@ function Step-HealthProbe {
     }
 
     if (-not $done) { return }
+    $probeMs = if ($script:healthProbeStartedAt -gt [DateTime]::MinValue) {
+        [int][Math]::Max(1, [Math]::Round(((Get-Date) - $script:healthProbeStartedAt).TotalMilliseconds))
+    } else {
+        -1
+    }
     $script:healthProbeReq = $null
     $script:healthProbeIar = $null
     $script:healthProbeStartedAt = [DateTime]::MinValue
@@ -1606,10 +1802,14 @@ function Step-HealthProbe {
     if ($ok) {
         $script:healthFailCount = 0
         $script:failoverStreak = 0
+        $script:lastProbeRttMs = $probeMs
         return
     }
 
     $script:healthFailCount++
+    if ($script:healthFailCount -ge 2) {
+        $script:lastProbeRttMs = -1
+    }
     if ($script:healthFailCount -lt 3) {
         $script:lastHealthProbeAt = (Get-Date).AddSeconds(-48)
         return
@@ -1680,6 +1880,8 @@ function Configure-DiscordTun {
 
 function Start-SingBox($plan) {
     Stop-SingBox
+    Rotate-LogFile "$logDir\sing-box.log" 2097152
+    Rotate-LogFile "$logDir\sing-box.err.log" 2097152
     $cfgToUse = Prepare-SingBoxRuntimeConfig $plan
     $p = Start-Process -FilePath $sbExe `
         -ArgumentList @("run", "-c", $cfgToUse) `
@@ -1761,6 +1963,7 @@ function Disable-Vpn {
     Write-DaemonLog "Disable-Vpn requested"
     $script:vpnEnabled = $false
     $script:connectedAt = $null
+    $script:lastProbeRttMs = -1
     Reset-HealthProbe
     $script:healthFailCount = 0
     $script:failoverStreak = 0
@@ -1799,8 +2002,11 @@ function Get-StatusJson {
     $prof = Get-ActiveProfile
 
     $prefProf = if ([string]::IsNullOrWhiteSpace([string]$script:state.preferred_profile)) { "auto" } else { [string]$script:state.preferred_profile }
+    $latMs = if ($script:vpnEnabled) { [int]$script:lastProbeRttMs } else { -1 }
+    $custDirectArr = if ($script:state.custom_direct_domains) { [string[]]@($script:state.custom_direct_domains) } else { [string[]]@() }
+    $custProxyArr = if ($script:state.custom_proxy_domains) { [string[]]@($script:state.custom_proxy_domains) } else { [string[]]@() }
     $b = { param([bool]$v) if ($v) { "true" } else { "false" } }
-    return ('{{"vpn_enabled":{0},"discord_tun_enabled":{1},"autostart_vpn":{2},"bypass_ru":{3},"xray_running":{4},"xray_mode":"{5}","singbox_running":{6},"socks_listening":{7},"tun_up":{8},"tun_metric":{9},"default_route_iface":"{10}","nrpt_active":{11},"uptime_sec":{12},"active_profile":"{13}","active_profile_label":"{14}","active_port":{15},"preferred_profile":"{16}","apps":{17}}}' -f `
+    return ('{{"vpn_enabled":{0},"discord_tun_enabled":{1},"autostart_vpn":{2},"bypass_ru":{3},"xray_running":{4},"xray_mode":"{5}","singbox_running":{6},"socks_listening":{7},"tun_up":{8},"tun_metric":{9},"default_route_iface":"{10}","nrpt_active":{11},"uptime_sec":{12},"active_profile":"{13}","active_profile_label":"{14}","active_port":{15},"preferred_profile":"{16}","latency_ms":{17},"custom_direct_domains":{18},"custom_proxy_domains":{19},"apps":{20}}}' -f `
         (& $b $script:vpnEnabled),
         (& $b $discEnabled),
         (& $b $script:state.autostart_vpn),
@@ -1818,6 +2024,9 @@ function Get-StatusJson {
         (Escape-JsonAscii $prof.label),
         ([int]$prof.port),
         (Escape-JsonAscii $prefProf),
+        $latMs,
+        (Format-JsonStringArray $custDirectArr),
+        (Format-JsonStringArray $custProxyArr),
         (Format-AppsJson $script:state.apps))
 }
 
@@ -2039,6 +2248,27 @@ function Handle-ControlRequest($client) {
                 $script:state.bypass_ru = $false
                 Save-State
                 Write-DaemonLog "Bypass RU disabled"
+                if ($script:vpnEnabled) {
+                    if (-not (Hot-UpdateXrayRouting)) {
+                        Start-Xray $true | Out-Null
+                    }
+                }
+                Send-HttpResponse $client 200 "OK" (Get-StatusJson)
+            }
+            "POST /config/domains" {
+                $payload = $req.body | ConvertFrom-Json
+                $directList = @(Parse-DomainInput $payload.direct)
+                $rawProxyList = @(Parse-DomainInput $payload.proxy)
+                $proxyList = @()
+                foreach ($pd in $rawProxyList) {
+                    if ($directList -notcontains $pd) {
+                        $proxyList += $pd
+                    }
+                }
+                $script:state.custom_direct_domains = $directList
+                $script:state.custom_proxy_domains = $proxyList
+                Save-State
+                Write-DaemonLog "Updated custom domains: direct=$($directList.Count), proxy=$($proxyList.Count)"
                 if ($script:vpnEnabled) {
                     if (-not (Hot-UpdateXrayRouting)) {
                         Start-Xray $true | Out-Null
@@ -2269,6 +2499,7 @@ try {
 
         if (((Get-Date) - $lastBrowserSync).TotalSeconds -ge 1800) {
             $lastBrowserSync = Get-Date
+            Rotate-LogFile $daemonLog 1048576
             Sync-StartupApprovedState
             if (Sync-InstalledBrowsers) {
                 Start-Xray $script:vpnEnabled | Out-Null
