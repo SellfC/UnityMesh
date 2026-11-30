@@ -1581,7 +1581,7 @@ namespace UnityMeshVPNApp
             if (app.Mode == "telegram_tun")
             {
                 if (!st.VpnEnabled) return "Mini-TUN (VPN выключен)";
-                return (st.TunUp && st.NrptActive) ? "Mini-TUN активен • чаты + звонки" : "Запуск Mini-TUN...";
+                return (st.TunUp && st.NrptActive) ? "Mini-TUN + Mini Apps \u2022 :10816" : "Запуск Mini-TUN...";
             }
             string domNote = string.IsNullOrWhiteSpace(app.Domains) ? "" : " + домены";
             if (app.Mode == "chromium_policy")

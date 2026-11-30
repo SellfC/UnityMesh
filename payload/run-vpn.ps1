@@ -97,8 +97,8 @@ function New-DefaultApps([bool]$discordEnabled) {
             name      = "Telegram"
             exe       = "Telegram.exe"
             mode      = "telegram_tun"
-            port      = 0
-            http_port = 0
+            port      = 10815
+            http_port = 10816
             enabled   = $true
             builtin   = $true
             domains   = ""
@@ -308,6 +308,9 @@ function Load-State {
                     $match = $loaded | Where-Object { $_.id -eq $def.id } | Select-Object -First 1
                     if ($match) {
                         $def.enabled = [bool]$match.enabled
+                        if ([int]$match.port -ne [int]$def.port -or [int]$match.http_port -ne [int]$def.http_port) {
+                            $needsSave = $true
+                        }
                         if ($def.id -eq "discord") { $script:state.discord_tun_enabled = [bool]$def.enabled }
                     } else {
                         $needsSave = $true
@@ -750,6 +753,30 @@ function Sync-InstalledBrowsers([switch]$ClearIgnored) {
     }
 
     return $changed
+}
+
+function Sync-TelegramWebViewPolicy {
+    $wvKey = "HKLM:\SOFTWARE\Policies\Microsoft\Edge\WebView2\AdditionalBrowserArguments"
+    $argVal = "--proxy-server=http://127.0.0.1:10816"
+    try {
+        if (-not (Test-Path -LiteralPath $wvKey)) {
+            New-Item -Path $wvKey -Force | Out-Null
+        }
+        $updated = $false
+        foreach ($exeName in @("Telegram.exe", "AyuGram.exe", "Kotatogram.exe")) {
+            $curObj = Get-ItemProperty -LiteralPath $wvKey -Name $exeName -ErrorAction SilentlyContinue
+            $curVal = if ($curObj) { [string]$curObj.$exeName } else { "" }
+            if ($curVal -ne $argVal) {
+                Set-ItemProperty -LiteralPath $wvKey -Name $exeName -Value $argVal -Type String -Force
+                $updated = $true
+            }
+        }
+        if ($updated) {
+            Write-DaemonLog "Synced Edge WebView2 proxy policy for Telegram/AyuGram/Kotatogram -> 127.0.0.1:10816"
+        }
+    } catch {
+        Write-DaemonLog "WARNING: Failed syncing Edge WebView2 proxy policy: $_"
+    }
 }
 
 function Parse-CleanDomains([string]$rawDomains) {
@@ -2164,6 +2191,7 @@ try {
     Load-State
     Sync-StartupApprovedState
     Sync-InstalledBrowsers | Out-Null
+    Sync-TelegramWebViewPolicy
     Write-DaemonLog "Loaded state: autostart_vpn=$($script:state.autostart_vpn), apps=$($script:state.apps.Count)"
 
     $initFp = Get-NetFingerprint

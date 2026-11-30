@@ -50,6 +50,17 @@ foreach ($pk in @(
     }
 }
 
+$wvKey = "HKLM:\SOFTWARE\Policies\Microsoft\Edge\WebView2\AdditionalBrowserArguments"
+if (Test-Path -LiteralPath $wvKey) {
+    foreach ($tgExe in @("Telegram.exe", "AyuGram.exe", "Kotatogram.exe")) {
+        $wObj = Get-ItemProperty -LiteralPath $wvKey -Name $tgExe -ErrorAction SilentlyContinue
+        if ($wObj -and ([string]$wObj.$tgExe -match '127\.0\.0\.1:108\d\d')) {
+            Remove-ItemProperty -LiteralPath $wvKey -Name $tgExe -ErrorAction SilentlyContinue
+            Write-Output "Removed UnityMeshVPN WebView2 policy for $tgExe"
+        }
+    }
+}
+
 # Clean up Zen Browser user.js, Spotify prefs, browser shortcuts, and app shortcuts across user profiles so apps don't break after uninstall
 try {
     $wsh = New-Object -ComObject WScript.Shell
