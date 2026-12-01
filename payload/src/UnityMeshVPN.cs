@@ -857,7 +857,19 @@ namespace UnityMeshVPNApp
         private DropShadowEffect _amberGlow;
         private ControlTemplate _switchTemplate;
         private ControlTemplate _flatBtnTemplate;
+        private ControlTemplate _tabBtnTemplate;
         private ControlTemplate _iconBtnTemplate;
+
+        private WpfButton _tabHomeBtn;
+        private TextBlock _tabHomeText;
+        private WpfButton _tabAppsBtn;
+        private TextBlock _tabAppsText;
+        private WpfButton _tabSettingsBtn;
+        private TextBlock _tabSettingsText;
+        private UIElement _tabHomePanel;
+        private UIElement _tabAppsPanel;
+        private UIElement _tabSettingsPanel;
+        private int _activeTabIndex;
 
         private Border _powerGlowBorder;
         private WpfButton _powerButton;
@@ -865,6 +877,7 @@ namespace UnityMeshVPNApp
         private TextBlock _statusTitle;
         private TextBlock _statusSub;
         private TextBlock _uptimeText;
+        private TextBlock _pingText;
 
         private Border _daemonBanner;
         private WpfButton _startSvcBtn;
@@ -1092,8 +1105,9 @@ namespace UnityMeshVPNApp
         private void BuildWindow()
         {
             this.Title = "UnityMesh VPN";
-            this.Width = 456;
-            this.SizeToContent = SizeToContent.Height;
+            this.Width = 376;
+            this.Height = 492;
+            this.SizeToContent = SizeToContent.Manual;
             this.ResizeMode = ResizeMode.CanMinimize;
             this.WindowStyle = WindowStyle.None;
             this.AllowsTransparency = true;
@@ -1116,7 +1130,7 @@ namespace UnityMeshVPNApp
 
             string powerBtnXaml =
                 "<ControlTemplate xmlns=\"http://schemas.microsoft.com/winfx/2006/xaml/presentation\" xmlns:x=\"http://schemas.microsoft.com/winfx/2006/xaml\" TargetType=\"Button\">" +
-                "<Border x:Name=\"bg\" CornerRadius=\"52\" Background=\"{TemplateBinding Background}\" BorderBrush=\"{TemplateBinding BorderBrush}\" BorderThickness=\"{TemplateBinding BorderThickness}\" SnapsToDevicePixels=\"True\">" +
+                "<Border x:Name=\"bg\" CornerRadius=\"43\" Background=\"{TemplateBinding Background}\" BorderBrush=\"{TemplateBinding BorderBrush}\" BorderThickness=\"{TemplateBinding BorderThickness}\" SnapsToDevicePixels=\"True\">" +
                 "<ContentPresenter HorizontalAlignment=\"Center\" VerticalAlignment=\"Center\"/>" +
                 "</Border>" +
                 "<ControlTemplate.Triggers>" +
@@ -1138,6 +1152,17 @@ namespace UnityMeshVPNApp
                 "</ControlTemplate.Triggers></ControlTemplate>";
             _flatBtnTemplate = (ControlTemplate)XamlReader.Parse(flatBtnXaml);
 
+            string tabBtnXaml =
+                "<ControlTemplate xmlns=\"http://schemas.microsoft.com/winfx/2006/xaml/presentation\" xmlns:x=\"http://schemas.microsoft.com/winfx/2006/xaml\" TargetType=\"Button\">" +
+                "<Border x:Name=\"bd\" CornerRadius=\"7\" Background=\"{TemplateBinding Background}\" BorderBrush=\"{TemplateBinding BorderBrush}\" BorderThickness=\"{TemplateBinding BorderThickness}\" Padding=\"{TemplateBinding Padding}\" SnapsToDevicePixels=\"True\">" +
+                "<ContentPresenter HorizontalAlignment=\"Center\" VerticalAlignment=\"Center\"/>" +
+                "</Border>" +
+                "<ControlTemplate.Triggers>" +
+                "<Trigger Property=\"IsMouseOver\" Value=\"True\"><Setter TargetName=\"bd\" Property=\"Opacity\" Value=\"0.9\"/></Trigger>" +
+                "<Trigger Property=\"IsPressed\" Value=\"True\"><Setter TargetName=\"bd\" Property=\"Opacity\" Value=\"0.8\"/></Trigger>" +
+                "</ControlTemplate.Triggers></ControlTemplate>";
+            _tabBtnTemplate = (ControlTemplate)XamlReader.Parse(tabBtnXaml);
+
             string iconBtnXaml =
                 "<ControlTemplate xmlns=\"http://schemas.microsoft.com/winfx/2006/xaml/presentation\" xmlns:x=\"http://schemas.microsoft.com/winfx/2006/xaml\" TargetType=\"Button\">" +
                 "<Border x:Name=\"bd\" CornerRadius=\"6\" Background=\"Transparent\" Width=\"24\" Height=\"24\">" +
@@ -1152,7 +1177,7 @@ namespace UnityMeshVPNApp
 
             string titleBtnXaml =
                 "<ControlTemplate xmlns=\"http://schemas.microsoft.com/winfx/2006/xaml/presentation\" xmlns:x=\"http://schemas.microsoft.com/winfx/2006/xaml\" TargetType=\"Button\">" +
-                "<Border x:Name=\"bd\" CornerRadius=\"7\" Background=\"Transparent\" Width=\"30\" Height=\"26\">" +
+                "<Border x:Name=\"bd\" CornerRadius=\"7\" Background=\"Transparent\" Width=\"28\" Height=\"24\">" +
                 "<ContentPresenter HorizontalAlignment=\"Center\" VerticalAlignment=\"Center\"/>" +
                 "</Border>" +
                 "<ControlTemplate.Triggers>" +
@@ -1177,22 +1202,27 @@ namespace UnityMeshVPNApp
             outerMargin.Background = WpfBrushes.Transparent;
 
             Border rootCard = new Border();
-            rootCard.Background = BrushFromHex("#0F131D");
-            rootCard.BorderBrush = BrushFromHex("#252C40");
+            rootCard.Background = BrushFromHex("#0B0F19");
+            rootCard.BorderBrush = BrushFromHex("#1F293D");
             rootCard.BorderThickness = new Thickness(1);
             rootCard.CornerRadius = new CornerRadius(16);
             rootCard.Effect = new DropShadowEffect
             {
                 Color = WpfColors.Black,
-                BlurRadius = 18,
-                ShadowDepth = 3,
+                BlurRadius = 16,
+                ShadowDepth = 2,
                 Opacity = 0.55
             };
 
-            StackPanel mainStack = new StackPanel();
-            mainStack.Margin = new Thickness(16, 12, 16, 15);
+            Grid rootGrid = new Grid();
+            rootGrid.Margin = new Thickness(14, 10, 14, 10);
+            rootGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto }); // 0: Title bar
+            rootGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto }); // 1: Tab bar
+            rootGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto }); // 2: Daemon banner
+            rootGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) }); // 3: Tab content
+            rootGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto }); // 4: Shared footer
 
-            // 1. Custom Title Bar
+            // 1. Minimal Title Bar
             Grid titleBar = new Grid();
             titleBar.Background = WpfBrushes.Transparent;
             titleBar.MouseLeftButtonDown += delegate(object sender, MouseButtonEventArgs e)
@@ -1209,36 +1239,40 @@ namespace UnityMeshVPNApp
             WpfPath smallShield = new WpfPath();
             smallShield.Data = Geometry.Parse("M 9,1 L 16,4 L 16,9.5 C 16,13.8 13,16.8 9,18 C 5,16.8 2,13.8 2,9.5 L 2,4 Z");
             smallShield.Fill = BrushFromHex("#22C55E");
-            smallShield.Width = 17;
-            smallShield.Height = 18;
+            smallShield.Width = 15;
+            smallShield.Height = 16;
             smallShield.Stretch = Stretch.Uniform;
-            smallShield.Margin = new Thickness(0, 0, 8, 0);
+            smallShield.Margin = new Thickness(0, 0, 7, 0);
 
             TextBlock titleText = new TextBlock();
-            titleText.Text = "UnityMesh VPN";
+            titleText.Text = "UnityMesh";
             titleText.Foreground = BrushFromHex("#F8FAFC");
-            titleText.FontSize = 14.5;
+            titleText.FontSize = 13.8;
             titleText.FontWeight = FontWeights.SemiBold;
             titleText.VerticalAlignment = VerticalAlignment.Center;
 
-            Border nodeBadge = new Border();
-            nodeBadge.Background = BrushFromHex("#162336");
-            nodeBadge.BorderBrush = BrushFromHex("#233A59");
-            nodeBadge.BorderThickness = new Thickness(1);
-            nodeBadge.CornerRadius = new CornerRadius(9);
-            nodeBadge.Padding = new Thickness(7, 2, 7, 2);
-            nodeBadge.Margin = new Thickness(8, 0, 0, 0);
-            nodeBadge.VerticalAlignment = VerticalAlignment.Center;
-            TextBlock nodeBadgeText = new TextBlock();
-            nodeBadgeText.Text = !string.IsNullOrEmpty(_appVersion) ? (_nodeLabel + " \u2022 v" + _appVersion) : _nodeLabel;
-            nodeBadgeText.Foreground = BrushFromHex("#38BDF8");
-            nodeBadgeText.FontSize = 10.5;
-            nodeBadgeText.FontWeight = FontWeights.SemiBold;
-            nodeBadge.Child = nodeBadgeText;
-
             titleLeft.Children.Add(smallShield);
             titleLeft.Children.Add(titleText);
-            titleLeft.Children.Add(nodeBadge);
+
+            if (!string.IsNullOrEmpty(_appVersion))
+            {
+                Border verBadge = new Border();
+                verBadge.Background = BrushFromHex("#132033");
+                verBadge.BorderBrush = BrushFromHex("#223654");
+                verBadge.BorderThickness = new Thickness(1);
+                verBadge.CornerRadius = new CornerRadius(8);
+                verBadge.Padding = new Thickness(6, 1, 6, 1);
+                verBadge.Margin = new Thickness(7, 0, 0, 0);
+                verBadge.VerticalAlignment = VerticalAlignment.Center;
+
+                TextBlock verText = new TextBlock();
+                verText.Text = "v" + _appVersion;
+                verText.Foreground = BrushFromHex("#38BDF8");
+                verText.FontSize = 10;
+                verText.FontWeight = FontWeights.SemiBold;
+                verBadge.Child = verText;
+                titleLeft.Children.Add(verBadge);
+            }
             Grid.SetColumn(titleLeft, 0);
 
             StackPanel winBtns = new StackPanel();
@@ -1246,14 +1280,14 @@ namespace UnityMeshVPNApp
 
             WpfButton minBtn = new WpfButton();
             minBtn.Template = titleBtnTemplate;
-            minBtn.Content = new TextBlock { Text = "\u2014", Foreground = BrushFromHex("#94A3B8"), FontSize = 12 };
+            minBtn.Content = new TextBlock { Text = "\u2014", Foreground = BrushFromHex("#94A3B8"), FontSize = 11.5 };
             minBtn.ToolTip = "Свернуть";
             minBtn.Cursor = System.Windows.Input.Cursors.Hand;
             minBtn.Click += delegate { this.WindowState = WindowState.Minimized; };
 
             WpfButton closeBtn = new WpfButton();
             closeBtn.Template = titleBtnTemplate;
-            closeBtn.Content = new TextBlock { Text = "\u2715", Foreground = BrushFromHex("#94A3B8"), FontSize = 12 };
+            closeBtn.Content = new TextBlock { Text = "\u2715", Foreground = BrushFromHex("#94A3B8"), FontSize = 11.5 };
             closeBtn.ToolTip = "Закрыть";
             closeBtn.Cursor = System.Windows.Input.Cursors.Hand;
             closeBtn.Margin = new Thickness(2, 0, 0, 0);
@@ -1265,16 +1299,52 @@ namespace UnityMeshVPNApp
 
             titleBar.Children.Add(titleLeft);
             titleBar.Children.Add(winBtns);
-            mainStack.Children.Add(titleBar);
+            Grid.SetRow(titleBar, 0);
+            rootGrid.Children.Add(titleBar);
 
-            // 2. Daemon Offline Fallback Banner
+            // 2. Segmented Tab Bar
+            Border tabBarBorder = new Border();
+            tabBarBorder.Background = BrushFromHex("#111726");
+            tabBarBorder.BorderBrush = BrushFromHex("#1E283D");
+            tabBarBorder.BorderThickness = new Thickness(1);
+            tabBarBorder.CornerRadius = new CornerRadius(10);
+            tabBarBorder.Padding = new Thickness(3);
+            tabBarBorder.Margin = new Thickness(0, 9, 0, 8);
+
+            Grid tabGrid = new Grid();
+            tabGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.0, GridUnitType.Star) });
+            tabGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(3) });
+            tabGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.22, GridUnitType.Star) });
+            tabGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(3) });
+            tabGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.0, GridUnitType.Star) });
+
+            _tabHomeText = new TextBlock { Text = "Главная", FontSize = 11.4 };
+            _tabHomeBtn = CreateTabButton(_tabHomeText, 0);
+            Grid.SetColumn(_tabHomeBtn, 0);
+
+            _tabAppsText = new TextBlock { Text = "Программы", FontSize = 11.4 };
+            _tabAppsBtn = CreateTabButton(_tabAppsText, 2);
+            Grid.SetColumn(_tabAppsBtn, 2);
+
+            _tabSettingsText = new TextBlock { Text = "Настройки", FontSize = 11.4 };
+            _tabSettingsBtn = CreateTabButton(_tabSettingsText, 4);
+            Grid.SetColumn(_tabSettingsBtn, 4);
+
+            tabGrid.Children.Add(_tabHomeBtn);
+            tabGrid.Children.Add(_tabAppsBtn);
+            tabGrid.Children.Add(_tabSettingsBtn);
+            tabBarBorder.Child = tabGrid;
+            Grid.SetRow(tabBarBorder, 1);
+            rootGrid.Children.Add(tabBarBorder);
+
+            // 3. Daemon Offline Fallback Banner
             _daemonBanner = new Border();
             _daemonBanner.Background = BrushFromHex("#2B1D12");
             _daemonBanner.BorderBrush = BrushFromHex("#D97706");
             _daemonBanner.BorderThickness = new Thickness(1);
-            _daemonBanner.CornerRadius = new CornerRadius(10);
-            _daemonBanner.Padding = new Thickness(12, 8, 12, 8);
-            _daemonBanner.Margin = new Thickness(0, 10, 0, 0);
+            _daemonBanner.CornerRadius = new CornerRadius(9);
+            _daemonBanner.Padding = new Thickness(10, 6, 10, 6);
+            _daemonBanner.Margin = new Thickness(0, 0, 0, 8);
             _daemonBanner.Visibility = Visibility.Collapsed;
 
             Grid bannerGrid = new Grid();
@@ -1282,19 +1352,19 @@ namespace UnityMeshVPNApp
             bannerGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
             TextBlock bannerMsg = new TextBlock();
-            bannerMsg.Text = "Служба UnityMeshVPN не отвечает";
+            bannerMsg.Text = "Служба не запущена";
             bannerMsg.Foreground = BrushFromHex("#FCD34D");
-            bannerMsg.FontSize = 12;
+            bannerMsg.FontSize = 11.5;
             bannerMsg.VerticalAlignment = VerticalAlignment.Center;
             Grid.SetColumn(bannerMsg, 0);
 
             _startSvcBtn = new WpfButton();
             _startSvcBtn.Template = _flatBtnTemplate;
-            _startSvcBtn.Content = new TextBlock { Text = "Запустить (UAC)", Foreground = BrushFromHex("#FDE68A"), FontSize = 11.5, FontWeight = FontWeights.SemiBold };
+            _startSvcBtn.Content = new TextBlock { Text = "Запустить (UAC)", Foreground = BrushFromHex("#FDE68A"), FontSize = 11, FontWeight = FontWeights.SemiBold };
             _startSvcBtn.Background = BrushFromHex("#45270E");
             _startSvcBtn.BorderBrush = BrushFromHex("#B45309");
             _startSvcBtn.BorderThickness = new Thickness(1);
-            _startSvcBtn.Padding = new Thickness(10, 5, 10, 5);
+            _startSvcBtn.Padding = new Thickness(9, 4, 9, 4);
             _startSvcBtn.Cursor = System.Windows.Input.Cursors.Hand;
             _startSvcBtn.Click += StartServiceBtn_Click;
             Grid.SetColumn(_startSvcBtn, 1);
@@ -1302,30 +1372,41 @@ namespace UnityMeshVPNApp
             bannerGrid.Children.Add(bannerMsg);
             bannerGrid.Children.Add(_startSvcBtn);
             _daemonBanner.Child = bannerGrid;
-            mainStack.Children.Add(_daemonBanner);
+            Grid.SetRow(_daemonBanner, 2);
+            rootGrid.Children.Add(_daemonBanner);
 
-            // 3. Hero Power Section (compact & crisp)
+            // 4. Tab Host
+            Grid tabHost = new Grid();
+            Grid.SetRow(tabHost, 3);
+
+            // --- TAB 0: HOME ---
+            Grid homeGrid = new Grid();
+            homeGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) }); // Hero
+            homeGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto }); // Metrics
+            homeGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto }); // Quick Controls
+            homeGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto }); // Primary Actions
+
             StackPanel heroPanel = new StackPanel();
             heroPanel.HorizontalAlignment = WpfHorizontalAlignment.Center;
-            heroPanel.Margin = new Thickness(0, 14, 0, 10);
+            heroPanel.VerticalAlignment = VerticalAlignment.Center;
 
             _powerGlowBorder = new Border();
-            _powerGlowBorder.Width = 114;
-            _powerGlowBorder.Height = 114;
-            _powerGlowBorder.CornerRadius = new CornerRadius(57);
-            _powerGlowBorder.Padding = new Thickness(4);
+            _powerGlowBorder.Width = 96;
+            _powerGlowBorder.Height = 96;
+            _powerGlowBorder.CornerRadius = new CornerRadius(48);
+            _powerGlowBorder.Padding = new Thickness(3);
             _powerGlowBorder.BorderThickness = new Thickness(2);
             _powerGlowBorder.BorderBrush = BrushFromHex("#334155");
-            _powerGlowBorder.Background = BrushFromHex("#131926");
+            _powerGlowBorder.Background = BrushFromHex("#111726");
             _powerGlowBorder.HorizontalAlignment = WpfHorizontalAlignment.Center;
 
             _powerButton = new WpfButton();
             _powerButton.Template = powerBtnTemplate;
-            _powerButton.Width = 102;
-            _powerButton.Height = 102;
+            _powerButton.Width = 86;
+            _powerButton.Height = 86;
             _powerButton.BorderThickness = new Thickness(2);
             _powerButton.BorderBrush = BrushFromHex("#475569");
-            _powerButton.Background = BrushFromHex("#1E2536");
+            _powerButton.Background = BrushFromHex("#1A2233");
             _powerButton.Cursor = System.Windows.Input.Cursors.Hand;
             _powerButton.Click += PowerButton_Click;
 
@@ -1345,78 +1426,146 @@ namespace UnityMeshVPNApp
             heroPanel.Children.Add(_powerGlowBorder);
 
             _statusTitle = new TextBlock();
-            _statusTitle.Text = "Проверка состояния...";
+            _statusTitle.Text = "Проверка...";
             _statusTitle.Foreground = BrushFromHex("#E2E8F0");
-            _statusTitle.FontSize = 18.5;
+            _statusTitle.FontSize = 16.5;
             _statusTitle.FontWeight = FontWeights.SemiBold;
             _statusTitle.HorizontalAlignment = WpfHorizontalAlignment.Center;
-            _statusTitle.Margin = new Thickness(0, 10, 0, 1);
+            _statusTitle.Margin = new Thickness(0, 7, 0, 1);
 
             _statusSub = new TextBlock();
             _statusSub.Text = "Подключение к локальному контроллеру";
             _statusSub.Foreground = BrushFromHex("#94A3B8");
-            _statusSub.FontSize = 11.5;
+            _statusSub.FontSize = 11;
             _statusSub.HorizontalAlignment = WpfHorizontalAlignment.Center;
-
-            _uptimeText = new TextBlock();
-            _uptimeText.Text = " ";
-            _uptimeText.Foreground = BrushFromHex("#64748B");
-            _uptimeText.FontSize = 11;
-            _uptimeText.HorizontalAlignment = WpfHorizontalAlignment.Center;
-            _uptimeText.Margin = new Thickness(0, 2, 0, 0);
+            _statusSub.TextTrimming = TextTrimming.CharacterEllipsis;
+            _statusSub.MaxWidth = 310;
 
             heroPanel.Children.Add(_statusTitle);
             heroPanel.Children.Add(_statusSub);
-            heroPanel.Children.Add(_uptimeText);
-            mainStack.Children.Add(heroPanel);
+            Grid.SetRow(heroPanel, 0);
+            homeGrid.Children.Add(heroPanel);
 
-            // 4. Games Direct-Route Strip
-            Border gamesCard = new Border();
-            gamesCard.Background = BrushFromHex("#151A26");
-            gamesCard.BorderBrush = BrushFromHex("#22283A");
-            gamesCard.BorderThickness = new Thickness(1);
-            gamesCard.CornerRadius = new CornerRadius(11);
-            gamesCard.Padding = new Thickness(12, 8, 12, 8);
+            // Telemetry Strip
+            Grid metricGrid = new Grid();
+            metricGrid.Margin = new Thickness(0, 2, 0, 8);
+            metricGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            metricGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(8) });
+            metricGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+
+            Border uptimeCard = CreateMetricCard("ВРЕМЯ", out _uptimeText);
+            _uptimeText.Text = "\u2014";
+            _uptimeText.Foreground = BrushFromHex("#E2E8F0");
+            Grid.SetColumn(uptimeCard, 0);
+
+            Border pingCard = CreateMetricCard("ПИНГ", out _pingText);
+            _pingText.Text = "\u2014";
+            _pingText.Foreground = BrushFromHex("#64748B");
+            Grid.SetColumn(pingCard, 2);
+
+            metricGrid.Children.Add(uptimeCard);
+            metricGrid.Children.Add(pingCard);
+            Grid.SetRow(metricGrid, 1);
+            homeGrid.Children.Add(metricGrid);
+
+            // Quick Controls Card
+            Border quickCard = new Border();
+            quickCard.Background = BrushFromHex("#111726");
+            quickCard.BorderBrush = BrushFromHex("#1D263A");
+            quickCard.BorderThickness = new Thickness(1);
+            quickCard.CornerRadius = new CornerRadius(11);
+            quickCard.Padding = new Thickness(11, 2, 11, 2);
+            quickCard.Margin = new Thickness(0, 0, 0, 8);
+
+            StackPanel quickStack = new StackPanel();
 
             Grid gamesRow = new Grid();
+            gamesRow.Margin = new Thickness(0, 6, 0, 6);
             gamesRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
             gamesRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
             TextBlock gamesLbl = new TextBlock();
-            gamesLbl.Text = "Игры (Fortnite / CS2 / Roblox)";
+            gamesLbl.Text = "Игры напрямую";
             gamesLbl.Foreground = BrushFromHex("#CBD5E1");
-            gamesLbl.FontSize = 12;
+            gamesLbl.FontSize = 11.8;
             gamesLbl.VerticalAlignment = VerticalAlignment.Center;
+            gamesLbl.ToolTip = "Весь игровой UDP/TCP трафик (Fortnite, CS2, Roblox) идёт напрямую в обход VPN";
             Grid.SetColumn(gamesLbl, 0);
 
             _gamesBadge = new Border();
-            _gamesBadge.Background = BrushFromHex("#1E2436");
+            _gamesBadge.Background = BrushFromHex("#1C2436");
             _gamesBadge.CornerRadius = new CornerRadius(7);
-            _gamesBadge.Padding = new Thickness(8, 2, 8, 2);
+            _gamesBadge.Padding = new Thickness(7, 2, 7, 2);
             _gamesBadge.VerticalAlignment = VerticalAlignment.Center;
             _gamesBadgeText = new TextBlock();
             _gamesBadgeText.Text = "...";
             _gamesBadgeText.Foreground = BrushFromHex("#94A3B8");
-            _gamesBadgeText.FontSize = 11;
+            _gamesBadgeText.FontSize = 10.5;
             _gamesBadgeText.FontWeight = FontWeights.SemiBold;
             _gamesBadge.Child = _gamesBadgeText;
             Grid.SetColumn(_gamesBadge, 1);
 
             gamesRow.Children.Add(gamesLbl);
             gamesRow.Children.Add(_gamesBadge);
-            gamesCard.Child = gamesRow;
-            mainStack.Children.Add(gamesCard);
+            quickStack.Children.Add(gamesRow);
 
-            // 5. Per-App Split-Tunneling Manager Card
-            Border appsCard = new Border();
-            appsCard.Background = BrushFromHex("#151A26");
-            appsCard.BorderBrush = BrushFromHex("#22283A");
-            appsCard.BorderThickness = new Thickness(1);
-            appsCard.CornerRadius = new CornerRadius(12);
-            appsCard.Padding = new Thickness(12, 10, 12, 10);
-            appsCard.Margin = new Thickness(0, 9, 0, 0);
+            Border quickDiv = new Border();
+            quickDiv.Height = 1;
+            quickDiv.Background = BrushFromHex("#1B2336");
+            quickStack.Children.Add(quickDiv);
 
-            StackPanel appsOuter = new StackPanel();
+            Grid bypassRow = new Grid();
+            bypassRow.Margin = new Thickness(0, 6, 0, 6);
+            bypassRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            bypassRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            TextBlock bypassLbl = new TextBlock();
+            bypassLbl.Text = "Сайты РФ напрямую";
+            bypassLbl.Foreground = BrushFromHex("#E2E8F0");
+            bypassLbl.FontSize = 11.8;
+            bypassLbl.VerticalAlignment = VerticalAlignment.Center;
+            bypassLbl.ToolTip = "Ozon, банки, Госуслуги, .ru и .рф идут без VPN. Отключите, если нужен зарубежный IP на таких сайтах.";
+            Grid.SetColumn(bypassLbl, 0);
+
+            _swBypassRu = new WpfCheckBox();
+            _swBypassRu.Template = _switchTemplate;
+            _swBypassRu.VerticalAlignment = VerticalAlignment.Center;
+            Grid.SetColumn(_swBypassRu, 1);
+
+            bypassRow.Children.Add(bypassLbl);
+            bypassRow.Children.Add(_swBypassRu);
+            quickStack.Children.Add(bypassRow);
+
+            quickCard.Child = quickStack;
+            Grid.SetRow(quickCard, 2);
+            homeGrid.Children.Add(quickCard);
+
+            // Primary Action Row
+            Grid actionGrid = new Grid();
+            actionGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            actionGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(8) });
+            actionGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+
+            _diagBtn = CreateBottomButton("Проверить IP", _flatBtnTemplate);
+            _diagBtn.Click += DiagBtn_Click;
+            Grid.SetColumn(_diagBtn, 0);
+
+            _reconnectBtn = CreateBottomButton("Переподключить", _flatBtnTemplate);
+            _reconnectBtn.Click += ReconnectBtn_Click;
+            Grid.SetColumn(_reconnectBtn, 2);
+
+            actionGrid.Children.Add(_diagBtn);
+            actionGrid.Children.Add(_reconnectBtn);
+            Grid.SetRow(actionGrid, 3);
+            homeGrid.Children.Add(actionGrid);
+
+            _tabHomePanel = homeGrid;
+            tabHost.Children.Add(_tabHomePanel);
+
+            // --- TAB 1: APPS ---
+            Grid appsPanel = new Grid();
+            appsPanel.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            appsPanel.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
 
             Grid appsHdr = new Grid();
             appsHdr.Margin = new Thickness(0, 0, 0, 8);
@@ -1428,14 +1577,14 @@ namespace UnityMeshVPNApp
             appsTitleGroup.VerticalAlignment = VerticalAlignment.Center;
 
             TextBlock appsTitle = new TextBlock();
-            appsTitle.Text = "Программы через VPN";
+            appsTitle.Text = "Через VPN";
             appsTitle.Foreground = BrushFromHex("#F1F5F9");
-            appsTitle.FontSize = 12.6;
+            appsTitle.FontSize = 12.5;
             appsTitle.FontWeight = FontWeights.SemiBold;
             appsTitle.VerticalAlignment = VerticalAlignment.Center;
 
             Border countPill = new Border();
-            countPill.Background = BrushFromHex("#1D2538");
+            countPill.Background = BrushFromHex("#1A2336");
             countPill.CornerRadius = new CornerRadius(8);
             countPill.Padding = new Thickness(6, 1, 6, 1);
             countPill.Margin = new Thickness(7, 0, 0, 0);
@@ -1443,7 +1592,7 @@ namespace UnityMeshVPNApp
             _appsCountText = new TextBlock();
             _appsCountText.Text = "0";
             _appsCountText.Foreground = BrushFromHex("#94A3B8");
-            _appsCountText.FontSize = 10.5;
+            _appsCountText.FontSize = 10.2;
             _appsCountText.FontWeight = FontWeights.SemiBold;
             countPill.Child = _appsCountText;
 
@@ -1457,9 +1606,9 @@ namespace UnityMeshVPNApp
 
             _rescanBrowsersBtn = new WpfButton();
             _rescanBrowsersBtn.Template = _flatBtnTemplate;
-            _rescanBrowsersBtn.Content = new TextBlock { Text = "\u21BB Найти", Foreground = BrushFromHex("#CBD5E1"), FontSize = 11.2, FontWeight = FontWeights.Medium };
-            _rescanBrowsersBtn.Background = BrushFromHex("#1D2436");
-            _rescanBrowsersBtn.BorderBrush = BrushFromHex("#2E3852");
+            _rescanBrowsersBtn.Content = new TextBlock { Text = "\u21BB Найти", Foreground = BrushFromHex("#CBD5E1"), FontSize = 11, FontWeight = FontWeights.Medium };
+            _rescanBrowsersBtn.Background = BrushFromHex("#161E2E");
+            _rescanBrowsersBtn.BorderBrush = BrushFromHex("#28354D");
             _rescanBrowsersBtn.BorderThickness = new Thickness(1);
             _rescanBrowsersBtn.Padding = new Thickness(8, 4, 8, 4);
             _rescanBrowsersBtn.Margin = new Thickness(0, 0, 6, 0);
@@ -1469,11 +1618,11 @@ namespace UnityMeshVPNApp
 
             _addAppBtn = new WpfButton();
             _addAppBtn.Template = _flatBtnTemplate;
-            _addAppBtn.Content = new TextBlock { Text = "+ Добавить", Foreground = BrushFromHex("#7DD3FC"), FontSize = 11.4, FontWeight = FontWeights.SemiBold };
-            _addAppBtn.Background = BrushFromHex("#14263B");
-            _addAppBtn.BorderBrush = BrushFromHex("#24456B");
+            _addAppBtn.Content = new TextBlock { Text = "+ Добавить", Foreground = BrushFromHex("#7DD3FC"), FontSize = 11, FontWeight = FontWeights.SemiBold };
+            _addAppBtn.Background = BrushFromHex("#13253B");
+            _addAppBtn.BorderBrush = BrushFromHex("#234369");
             _addAppBtn.BorderThickness = new Thickness(1);
-            _addAppBtn.Padding = new Thickness(9, 4, 9, 4);
+            _addAppBtn.Padding = new Thickness(8, 4, 8, 4);
             _addAppBtn.Cursor = System.Windows.Input.Cursors.Hand;
             _addAppBtn.Click += AddAppBtn_Click;
 
@@ -1483,44 +1632,43 @@ namespace UnityMeshVPNApp
 
             appsHdr.Children.Add(appsTitleGroup);
             appsHdr.Children.Add(appsBtnGroup);
-            appsOuter.Children.Add(appsHdr);
+            Grid.SetRow(appsHdr, 0);
+            appsPanel.Children.Add(appsHdr);
+
+            Border appsListCard = new Border();
+            appsListCard.Background = BrushFromHex("#111726");
+            appsListCard.BorderBrush = BrushFromHex("#1D263A");
+            appsListCard.BorderThickness = new Thickness(1);
+            appsListCard.CornerRadius = new CornerRadius(11);
+            appsListCard.Padding = new Thickness(10, 5, 10, 5);
 
             ScrollViewer appsScroll = new ScrollViewer();
-            appsScroll.MaxHeight = 184;
             appsScroll.VerticalScrollBarVisibility = ScrollBarVisibility.Auto;
             appsScroll.HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled;
 
             _appsListStack = new StackPanel();
             appsScroll.Content = _appsListStack;
-            appsOuter.Children.Add(appsScroll);
+            appsListCard.Child = appsScroll;
+            Grid.SetRow(appsListCard, 1);
+            appsPanel.Children.Add(appsListCard);
 
-            Border diagDiv = new Border();
-            diagDiv.Height = 1;
-            diagDiv.Background = BrushFromHex("#202638");
-            diagDiv.Margin = new Thickness(0, 8, 0, 6);
-            appsOuter.Children.Add(diagDiv);
+            _tabAppsPanel = appsPanel;
+            _tabAppsPanel.Visibility = Visibility.Collapsed;
+            tabHost.Children.Add(_tabAppsPanel);
 
-            _diagText = new TextBlock();
-            _diagText.Text = "Нажмите \u00abПроверить IP\u00bb для замера пинга или \u00ab+ Добавить\u00bb для новых программ";
-            _diagText.Foreground = BrushFromHex("#7C88A1");
-            _diagText.FontSize = 11;
-            _diagText.TextTrimming = TextTrimming.CharacterEllipsis;
-            appsOuter.Children.Add(_diagText);
+            // --- TAB 2: SETTINGS ---
+            StackPanel settingsPanel = new StackPanel();
 
-            appsCard.Child = appsOuter;
-            mainStack.Children.Add(appsCard);
-
-            // 6. Settings Card
             Border settingsCard = new Border();
-            settingsCard.Background = BrushFromHex("#151A26");
-            settingsCard.BorderBrush = BrushFromHex("#22283A");
+            settingsCard.Background = BrushFromHex("#111726");
+            settingsCard.BorderBrush = BrushFromHex("#1D263A");
             settingsCard.BorderThickness = new Thickness(1);
-            settingsCard.CornerRadius = new CornerRadius(12);
-            settingsCard.Padding = new Thickness(12, 4, 12, 4);
-            settingsCard.Margin = new Thickness(0, 9, 0, 0);
+            settingsCard.CornerRadius = new CornerRadius(11);
+            settingsCard.Padding = new Thickness(11, 3, 11, 3);
 
             StackPanel settingsStack = new StackPanel();
 
+            // Row 1: Connection Profile
             Grid profRow = new Grid();
             profRow.Margin = new Thickness(0, 7, 0, 7);
             profRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
@@ -1528,16 +1676,16 @@ namespace UnityMeshVPNApp
 
             StackPanel profTextCol = new StackPanel();
             profTextCol.VerticalAlignment = VerticalAlignment.Center;
-            profTextCol.Margin = new Thickness(0, 0, 10, 0);
+            profTextCol.Margin = new Thickness(0, 0, 8, 0);
             TextBlock profTitle = new TextBlock();
             profTitle.Text = "Канал подключения";
             profTitle.Foreground = BrushFromHex("#E2E8F0");
-            profTitle.FontSize = 12.2;
+            profTitle.FontSize = 11.8;
             profTitle.FontWeight = FontWeights.Medium;
             TextBlock profSub = new TextBlock();
             profSub.Text = "Авто или закреплённый режим";
             profSub.Foreground = BrushFromHex("#7C88A1");
-            profSub.FontSize = 10.6;
+            profSub.FontSize = 10.2;
             profSub.Margin = new Thickness(0, 1, 0, 0);
             profTextCol.Children.Add(profTitle);
             profTextCol.Children.Add(profSub);
@@ -1546,16 +1694,16 @@ namespace UnityMeshVPNApp
             _profileBtnText = new TextBlock();
             _profileBtnText.Text = "Авто \u25BE";
             _profileBtnText.Foreground = BrushFromHex("#CBD5E1");
-            _profileBtnText.FontSize = 11.4;
+            _profileBtnText.FontSize = 11;
             _profileBtnText.FontWeight = FontWeights.SemiBold;
 
             _profileBtn = new WpfButton();
             _profileBtn.Template = _flatBtnTemplate;
             _profileBtn.Content = _profileBtnText;
-            _profileBtn.Background = BrushFromHex("#1D2436");
-            _profileBtn.BorderBrush = BrushFromHex("#2E3852");
+            _profileBtn.Background = BrushFromHex("#182032");
+            _profileBtn.BorderBrush = BrushFromHex("#2A364F");
             _profileBtn.BorderThickness = new Thickness(1);
-            _profileBtn.Padding = new Thickness(10, 4, 10, 4);
+            _profileBtn.Padding = new Thickness(9, 4, 9, 4);
             _profileBtn.VerticalAlignment = VerticalAlignment.Center;
             _profileBtn.Cursor = System.Windows.Input.Cursors.Hand;
             _profileBtn.Click += ProfileBtn_Click;
@@ -1565,70 +1713,144 @@ namespace UnityMeshVPNApp
             profRow.Children.Add(_profileBtn);
             settingsStack.Children.Add(profRow);
 
-            Border divBypass = new Border();
-            divBypass.Height = 1;
-            divBypass.Background = BrushFromHex("#202638");
-            settingsStack.Children.Add(divBypass);
+            Border divDom = new Border();
+            divDom.Height = 1;
+            divDom.Background = BrushFromHex("#1B2336");
+            settingsStack.Children.Add(divDom);
 
-            Grid bypassRow = new Grid();
-            bypassRow.Margin = new Thickness(0, 7, 0, 7);
-            bypassRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-            bypassRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            // Row 2: Domain Exceptions
+            Grid domRow = new Grid();
+            domRow.Margin = new Thickness(0, 7, 0, 7);
+            domRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            domRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
-            StackPanel bypassTextCol = new StackPanel();
-            bypassTextCol.VerticalAlignment = VerticalAlignment.Center;
-            bypassTextCol.Margin = new Thickness(0, 0, 10, 0);
-            TextBlock bypassTitle = new TextBlock();
-            bypassTitle.Text = "Сайты РФ напрямую";
-            bypassTitle.Foreground = BrushFromHex("#E2E8F0");
-            bypassTitle.FontSize = 12.2;
-            bypassTitle.FontWeight = FontWeights.Medium;
-            TextBlock bypassSub = new TextBlock();
-            bypassSub.Text = "Ozon, банки, Госуслуги, .ru и .рф без VPN";
-            bypassSub.Foreground = BrushFromHex("#7C88A1");
-            bypassSub.FontSize = 10.6;
-            bypassSub.Margin = new Thickness(0, 1, 0, 0);
-            bypassTextCol.Children.Add(bypassTitle);
-            bypassTextCol.Children.Add(bypassSub);
-            Grid.SetColumn(bypassTextCol, 0);
-
-            StackPanel bypassRight = new StackPanel();
-            bypassRight.Orientation = WpfOrientation.Horizontal;
-            bypassRight.VerticalAlignment = VerticalAlignment.Center;
+            StackPanel domTextCol = new StackPanel();
+            domTextCol.VerticalAlignment = VerticalAlignment.Center;
+            domTextCol.Margin = new Thickness(0, 0, 8, 0);
+            TextBlock domTitle = new TextBlock();
+            domTitle.Text = "Исключения доменов";
+            domTitle.Foreground = BrushFromHex("#E2E8F0");
+            domTitle.FontSize = 11.8;
+            domTitle.FontWeight = FontWeights.Medium;
+            TextBlock domSub = new TextBlock();
+            domSub.Text = "Свои сайты напрямую или через VPN";
+            domSub.Foreground = BrushFromHex("#7C88A1");
+            domSub.FontSize = 10.2;
+            domSub.Margin = new Thickness(0, 1, 0, 0);
+            domTextCol.Children.Add(domTitle);
+            domTextCol.Children.Add(domSub);
+            Grid.SetColumn(domTextCol, 0);
 
             _domainsBtnText = new TextBlock();
-            _domainsBtnText.Text = "Исключения";
+            _domainsBtnText.Text = "Настроить";
             _domainsBtnText.Foreground = BrushFromHex("#CBD5E1");
-            _domainsBtnText.FontSize = 10.8;
+            _domainsBtnText.FontSize = 11;
             _domainsBtnText.FontWeight = FontWeights.Medium;
 
             _domainsBtn = new WpfButton();
             _domainsBtn.Template = _flatBtnTemplate;
             _domainsBtn.Content = _domainsBtnText;
-            _domainsBtn.Background = BrushFromHex("#1D2436");
-            _domainsBtn.BorderBrush = BrushFromHex("#2E3852");
+            _domainsBtn.Background = BrushFromHex("#182032");
+            _domainsBtn.BorderBrush = BrushFromHex("#2A364F");
             _domainsBtn.BorderThickness = new Thickness(1);
-            _domainsBtn.Padding = new Thickness(8, 3, 8, 3);
-            _domainsBtn.Margin = new Thickness(0, 0, 8, 0);
+            _domainsBtn.Padding = new Thickness(9, 4, 9, 4);
             _domainsBtn.VerticalAlignment = VerticalAlignment.Center;
             _domainsBtn.ToolTip = "Настроить свои домены напрямую или через VPN";
             _domainsBtn.Cursor = System.Windows.Input.Cursors.Hand;
             _domainsBtn.Click += DomainsBtn_Click;
+            Grid.SetColumn(_domainsBtn, 1);
 
-            _swBypassRu = new WpfCheckBox();
-            _swBypassRu.Template = _switchTemplate;
-            _swBypassRu.VerticalAlignment = VerticalAlignment.Center;
+            domRow.Children.Add(domTextCol);
+            domRow.Children.Add(_domainsBtn);
+            settingsStack.Children.Add(domRow);
 
-            bypassRight.Children.Add(_domainsBtn);
-            bypassRight.Children.Add(_swBypassRu);
-            Grid.SetColumn(bypassRight, 1);
+            // Row 3 & 4: Autostart + Minimize to Tray
+            _swAutostart = CreateSettingSwitchRow(settingsStack, "Автозагрузка с Windows", "Старт в трей и VPN при входе", _switchTemplate, true);
+            _swMinToTray = CreateSettingSwitchRow(settingsStack, "Сворачивать в трей", "Оставлять иконку рядом с часами", _switchTemplate, true);
 
-            bypassRow.Children.Add(bypassTextCol);
-            bypassRow.Children.Add(bypassRight);
-            settingsStack.Children.Add(bypassRow);
+            settingsCard.Child = settingsStack;
+            settingsPanel.Children.Add(settingsCard);
 
-            _swAutostart = CreateSettingSwitchRow(settingsStack, "Автозагрузка с Windows", "Запуск в трей и включение VPN при старте ПК", _switchTemplate, true);
-            _swMinToTray = CreateSettingSwitchRow(settingsStack, "Сворачивать в трей при закрытии", "Оставлять иконку рядом с часами вместо выхода", _switchTemplate, true);
+            // Tools Card (2x2)
+            Border toolsCard = new Border();
+            toolsCard.Background = BrushFromHex("#111726");
+            toolsCard.BorderBrush = BrushFromHex("#1D263A");
+            toolsCard.BorderThickness = new Thickness(1);
+            toolsCard.CornerRadius = new CornerRadius(11);
+            toolsCard.Padding = new Thickness(11, 9, 11, 9);
+            toolsCard.Margin = new Thickness(0, 9, 0, 0);
+
+            StackPanel toolsStack = new StackPanel();
+            TextBlock toolsTitle = new TextBlock();
+            toolsTitle.Text = "Инструменты";
+            toolsTitle.Foreground = BrushFromHex("#7C88A1");
+            toolsTitle.FontSize = 10.8;
+            toolsTitle.FontWeight = FontWeights.SemiBold;
+            toolsTitle.Margin = new Thickness(0, 0, 0, 7);
+            toolsStack.Children.Add(toolsTitle);
+
+            Grid utilGrid = new Grid();
+            utilGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            utilGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(7) });
+            utilGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            utilGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            utilGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(7) });
+            utilGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+
+            _copyProxyBtn = CreateCompactBottomButton("Прокси :10813", _flatBtnTemplate);
+            _copyProxyBtn.ToolTip = "Скопировать http://127.0.0.1:10813 (для AI Unlocker и др.)";
+            _copyProxyBtn.Click += CopyProxyBtn_Click;
+            Grid.SetRow(_copyProxyBtn, 0);
+            Grid.SetColumn(_copyProxyBtn, 0);
+
+            _copyReportBtn = CreateCompactBottomButton("Скопировать отчёт", _flatBtnTemplate);
+            _copyReportBtn.ToolTip = "Скопировать безопасный диагностический отчёт в буфер";
+            _copyReportBtn.Click += CopyReportBtn_Click;
+            Grid.SetRow(_copyReportBtn, 0);
+            Grid.SetColumn(_copyReportBtn, 2);
+
+            _logsBtn = CreateCompactBottomButton("Открыть логи", _flatBtnTemplate);
+            _logsBtn.Click += LogsBtn_Click;
+            Grid.SetRow(_logsBtn, 2);
+            Grid.SetColumn(_logsBtn, 0);
+
+            _updateBtn = CreateCompactBottomButton("Обновить", _flatBtnTemplate);
+            _updateBtn.ToolTip = "Скачать и установить обновление с GitHub";
+            _updateBtn.Click += UpdateBtn_Click;
+            Grid.SetRow(_updateBtn, 2);
+            Grid.SetColumn(_updateBtn, 2);
+
+            utilGrid.Children.Add(_copyProxyBtn);
+            utilGrid.Children.Add(_copyReportBtn);
+            utilGrid.Children.Add(_logsBtn);
+            utilGrid.Children.Add(_updateBtn);
+            toolsStack.Children.Add(utilGrid);
+            toolsCard.Child = toolsStack;
+            settingsPanel.Children.Add(toolsCard);
+
+            _tabSettingsPanel = settingsPanel;
+            _tabSettingsPanel.Visibility = Visibility.Collapsed;
+            tabHost.Children.Add(_tabSettingsPanel);
+
+            rootGrid.Children.Add(tabHost);
+
+            // 5. Shared Footer Status Line
+            StackPanel footerStack = new StackPanel();
+            Border footerDiv = new Border();
+            footerDiv.Height = 1;
+            footerDiv.Background = BrushFromHex("#192234");
+            footerDiv.Margin = new Thickness(0, 8, 0, 6);
+            footerStack.Children.Add(footerDiv);
+
+            _diagText = new TextBlock();
+            _diagText.Text = "Готов к работе \u2022 Нажмите \u00abПроверить IP\u00bb для замера";
+            _diagText.Foreground = BrushFromHex("#7C88A1");
+            _diagText.FontSize = 10.6;
+            _diagText.TextTrimming = TextTrimming.CharacterEllipsis;
+            footerStack.Children.Add(_diagText);
+
+            Grid.SetRow(footerStack, 4);
+            rootGrid.Children.Add(footerStack);
 
             _cachedRegAutostart = IsRegistryAutostartEnabled();
             _updatingUi = true;
@@ -1644,66 +1866,88 @@ namespace UnityMeshVPNApp
             _swMinToTray.Checked += SwMinToTray_Changed;
             _swMinToTray.Unchecked += SwMinToTray_Changed;
 
-            settingsCard.Child = settingsStack;
-            mainStack.Children.Add(settingsCard);
+            SelectTab(0);
 
-            // 7. Bottom Action Bar (2 compact rows)
-            Grid actionGrid = new Grid();
-            actionGrid.Margin = new Thickness(0, 10, 0, 0);
-            actionGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-            actionGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(8) });
-            actionGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-
-            _diagBtn = CreateBottomButton("Проверить IP", _flatBtnTemplate);
-            _diagBtn.Click += DiagBtn_Click;
-            Grid.SetColumn(_diagBtn, 0);
-
-            _reconnectBtn = CreateBottomButton("Переподключить", _flatBtnTemplate);
-            _reconnectBtn.Click += ReconnectBtn_Click;
-            Grid.SetColumn(_reconnectBtn, 2);
-
-            actionGrid.Children.Add(_diagBtn);
-            actionGrid.Children.Add(_reconnectBtn);
-            mainStack.Children.Add(actionGrid);
-
-            Grid utilGrid = new Grid();
-            utilGrid.Margin = new Thickness(0, 6, 0, 0);
-            utilGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.15, GridUnitType.Star) });
-            utilGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(6) });
-            utilGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(0.9, GridUnitType.Star) });
-            utilGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(6) });
-            utilGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(0.75, GridUnitType.Star) });
-            utilGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(6) });
-            utilGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.0, GridUnitType.Star) });
-
-            _copyProxyBtn = CreateCompactBottomButton("Прокси :10813", _flatBtnTemplate);
-            _copyProxyBtn.ToolTip = "Скопировать http://127.0.0.1:10813 (для AI Unlocker и др.)";
-            _copyProxyBtn.Click += CopyProxyBtn_Click;
-            Grid.SetColumn(_copyProxyBtn, 0);
-
-            _copyReportBtn = CreateCompactBottomButton("Отчёт", _flatBtnTemplate);
-            _copyReportBtn.ToolTip = "Скопировать безопасный диагностический отчёт в буфер";
-            _copyReportBtn.Click += CopyReportBtn_Click;
-            Grid.SetColumn(_copyReportBtn, 2);
-
-            _logsBtn = CreateCompactBottomButton("Логи", _flatBtnTemplate);
-            _logsBtn.Click += LogsBtn_Click;
-            Grid.SetColumn(_logsBtn, 4);
-
-            _updateBtn = CreateCompactBottomButton("Обновить", _flatBtnTemplate);
-            _updateBtn.ToolTip = "Скачать и установить обновление с GitHub";
-            _updateBtn.Click += UpdateBtn_Click;
-            Grid.SetColumn(_updateBtn, 6);
-
-            utilGrid.Children.Add(_copyProxyBtn);
-            utilGrid.Children.Add(_copyReportBtn);
-            utilGrid.Children.Add(_logsBtn);
-            utilGrid.Children.Add(_updateBtn);
-            mainStack.Children.Add(utilGrid);
-
-            rootCard.Child = mainStack;
+            rootCard.Child = rootGrid;
             outerMargin.Child = rootCard;
             this.Content = outerMargin;
+        }
+
+        private WpfButton CreateTabButton(TextBlock label, int tabIdx)
+        {
+            WpfButton btn = new WpfButton();
+            btn.Template = _tabBtnTemplate;
+            btn.Content = label;
+            btn.BorderThickness = new Thickness(1);
+            btn.Padding = new Thickness(6, 6, 6, 6);
+            btn.Cursor = System.Windows.Input.Cursors.Hand;
+            int capturedIdx = tabIdx;
+            btn.Click += delegate { SelectTab(capturedIdx); };
+            return btn;
+        }
+
+        private void SelectTab(int idx)
+        {
+            _activeTabIndex = idx;
+            if (_tabHomePanel != null) _tabHomePanel.Visibility = (idx == 0) ? Visibility.Visible : Visibility.Collapsed;
+            if (_tabAppsPanel != null) _tabAppsPanel.Visibility = (idx == 1) ? Visibility.Visible : Visibility.Collapsed;
+            if (_tabSettingsPanel != null) _tabSettingsPanel.Visibility = (idx == 2) ? Visibility.Visible : Visibility.Collapsed;
+
+            StyleTabButton(_tabHomeBtn, _tabHomeText, idx == 0);
+            StyleTabButton(_tabAppsBtn, _tabAppsText, idx == 1);
+            StyleTabButton(_tabSettingsBtn, _tabSettingsText, idx == 2);
+        }
+
+        private static void StyleTabButton(WpfButton btn, TextBlock text, bool active)
+        {
+            if (btn == null || text == null) return;
+            if (active)
+            {
+                btn.Background = BrushFromHex("#1E2942");
+                btn.BorderBrush = BrushFromHex("#314266");
+                text.Foreground = BrushFromHex("#F8FAFC");
+                text.FontWeight = FontWeights.SemiBold;
+            }
+            else
+            {
+                btn.Background = WpfBrushes.Transparent;
+                btn.BorderBrush = WpfBrushes.Transparent;
+                text.Foreground = BrushFromHex("#8B9BB4");
+                text.FontWeight = FontWeights.Medium;
+            }
+        }
+
+        private Border CreateMetricCard(string label, out TextBlock valueText)
+        {
+            Border card = new Border();
+            card.Background = BrushFromHex("#111726");
+            card.BorderBrush = BrushFromHex("#1D263A");
+            card.BorderThickness = new Thickness(1);
+            card.CornerRadius = new CornerRadius(10);
+            card.Padding = new Thickness(10, 6, 10, 6);
+
+            StackPanel sp = new StackPanel();
+            sp.HorizontalAlignment = WpfHorizontalAlignment.Center;
+
+            TextBlock lbl = new TextBlock();
+            lbl.Text = label;
+            lbl.Foreground = BrushFromHex("#64748B");
+            lbl.FontSize = 9.5;
+            lbl.FontWeight = FontWeights.SemiBold;
+            lbl.HorizontalAlignment = WpfHorizontalAlignment.Center;
+
+            valueText = new TextBlock();
+            valueText.Text = "\u2014";
+            valueText.Foreground = BrushFromHex("#E2E8F0");
+            valueText.FontSize = 13;
+            valueText.FontWeight = FontWeights.SemiBold;
+            valueText.HorizontalAlignment = WpfHorizontalAlignment.Center;
+            valueText.Margin = new Thickness(0, 1, 0, 0);
+
+            sp.Children.Add(lbl);
+            sp.Children.Add(valueText);
+            card.Child = sp;
+            return card;
         }
 
         private WpfCheckBox CreateSettingSwitchRow(StackPanel parent, string title, string sub, ControlTemplate swTemplate, bool dividerAbove)
@@ -1835,7 +2079,7 @@ namespace UnityMeshVPNApp
             btn.Background = BrushFromHex("#181E2C");
             btn.BorderBrush = BrushFromHex("#283148");
             btn.BorderThickness = new Thickness(1);
-            btn.Padding = new Thickness(6, 5, 6, 5);
+            btn.Padding = new Thickness(8, 7, 8, 7);
             btn.Cursor = System.Windows.Input.Cursors.Hand;
             return btn;
         }
@@ -1933,6 +2177,7 @@ namespace UnityMeshVPNApp
             if (!st.Online || st.Apps == null || st.Apps.Count == 0)
             {
                 _appsCountText.Text = "0";
+                if (_tabAppsText != null) _tabAppsText.Text = "Программы";
                 TextBlock empty = new TextBlock();
                 empty.Text = st.Online ? "Список программ пуст" : "Служба не запущена";
                 empty.Foreground = BrushFromHex("#64748B");
@@ -2057,6 +2302,10 @@ namespace UnityMeshVPNApp
             }
 
             _appsCountText.Text = enabledCount + " вкл.";
+            if (_tabAppsText != null)
+            {
+                _tabAppsText.Text = (enabledCount > 0) ? ("Программы (" + enabledCount + ")") : "Программы";
+            }
         }
 
         private static string FormatAppSubtitle(AppEntry app, DaemonStatus st)
@@ -2936,7 +3185,7 @@ namespace UnityMeshVPNApp
                     _profileBtn.IsEnabled = false;
                     _profileBtnText.Text = "\u2014";
                     _domainsBtn.IsEnabled = false;
-                    _domainsBtnText.Text = "Исключения";
+                    _domainsBtnText.Text = "Настроить";
                     _reconnectBtn.IsEnabled = false;
                     _rescanBrowsersBtn.IsEnabled = false;
                     _addAppBtn.IsEnabled = false;
@@ -2951,10 +3200,14 @@ namespace UnityMeshVPNApp
                     _statusTitle.Foreground = BrushFromHex("#F59E0B");
                     _lastHeroSub = "";
                     _statusSub.Text = "Нажмите \u00abЗапустить (UAC)\u00bb выше";
-                    _uptimeText.Text = "Локальный контроллер недоступен";
+                    _statusSub.ToolTip = null;
+                    _uptimeText.Text = "Нет связи";
+                    _uptimeText.Foreground = BrushFromHex("#F59E0B");
+                    _pingText.Text = "\u2014";
+                    _pingText.Foreground = BrushFromHex("#64748B");
                 }
 
-                SetBadge(_gamesBadge, _gamesBadgeText, "Напрямую (нет службы)", "#1E2436", "#94A3B8");
+                SetBadge(_gamesBadge, _gamesBadgeText, "Нет службы", "#1E2436", "#94A3B8");
                 RebuildAppsList(st);
 
                 if (_trayIcon != null && _lastTrayMode != "offline")
@@ -2979,7 +3232,7 @@ namespace UnityMeshVPNApp
             if (!_domainsBtn.IsEnabled) _domainsBtn.IsEnabled = true;
             int domRulesCnt = ((st.CustomDirectDomains != null) ? st.CustomDirectDomains.Count : 0) +
                               ((st.CustomProxyDomains != null) ? st.CustomProxyDomains.Count : 0);
-            _domainsBtnText.Text = (domRulesCnt > 0) ? ("Исключения (" + domRulesCnt + ")") : "Исключения";
+            _domainsBtnText.Text = (domRulesCnt > 0) ? ("Настроить (" + domRulesCnt + ")") : "Настроить";
             if (!_reconnectBtn.IsEnabled) _reconnectBtn.IsEnabled = true;
             if (!_rescanBrowsersBtn.IsEnabled) _rescanBrowsersBtn.IsEnabled = true;
             if (!_addAppBtn.IsEnabled) _addAppBtn.IsEnabled = true;
@@ -3020,7 +3273,7 @@ namespace UnityMeshVPNApp
             {
                 string profLabel = !string.IsNullOrEmpty(st.ActiveProfileLabel) ? st.ActiveProfileLabel : "XHTTP Reality";
                 string pinTag = (st.PreferredProfile != "auto") ? " \u2022 закреплён" : "";
-                string heroSub = "Финляндия (" + profLabel + pinTag + ") \u2022 " + _vpnServerHost;
+                string heroSub = "Финляндия \u2022 " + profLabel + pinTag;
                 if (_lastHeroVisualState != "on")
                 {
                     _lastHeroVisualState = "on";
@@ -3037,15 +3290,21 @@ namespace UnityMeshVPNApp
                 {
                     _lastHeroSub = heroSub;
                     _statusSub.Text = heroSub;
+                    _statusSub.ToolTip = _vpnServerHost;
                 }
                 if (IsWindowActivelyShown())
                 {
-                    string upStr = "Время работы: " + FormatUptime(st.UptimeSec);
-                    if (st.LatencyMs > 0)
-                    {
-                        upStr += "  \u2022  Пинг: " + st.LatencyMs + " мс";
-                    }
+                    string upStr = FormatUptime(st.UptimeSec);
+                    WpfBrush upFg = BrushFromHex("#E2E8F0");
                     if (_uptimeText.Text != upStr) _uptimeText.Text = upStr;
+                    if (!object.ReferenceEquals(_uptimeText.Foreground, upFg)) _uptimeText.Foreground = upFg;
+
+                    string pingStr = (st.LatencyMs > 0) ? (st.LatencyMs + " мс") : "\u2014";
+                    WpfBrush pingFg = (st.LatencyMs > 0)
+                        ? ((st.LatencyMs <= 120) ? BrushFromHex("#4ADE80") : BrushFromHex("#FBBF24"))
+                        : BrushFromHex("#64748B");
+                    if (_pingText.Text != pingStr) _pingText.Text = pingStr;
+                    if (!object.ReferenceEquals(_pingText.Foreground, pingFg)) _pingText.Foreground = pingFg;
                 }
 
                 if (_trayIcon != null && _lastTrayMode != "on")
@@ -3072,12 +3331,17 @@ namespace UnityMeshVPNApp
                     _statusTitle.Text = "Отключено";
                     _statusTitle.Foreground = BrushFromHex("#CBD5E1");
                     _lastHeroSub = "";
-                    _statusSub.Text = "Весь трафик идёт напрямую через провайдера";
+                    _statusSub.Text = "Весь трафик идёт напрямую";
+                    _statusSub.ToolTip = null;
                 }
-                string offSub = st.SocksListening
-                    ? "Прокси в прямом режиме (вкладки не рвутся)"
-                    : "Туннель и прокси остановлены";
-                if (_uptimeText.Text != offSub) _uptimeText.Text = offSub;
+                string offUp = st.SocksListening ? "Прямой" : "Остановлен";
+                WpfBrush offFg = BrushFromHex("#94A3B8");
+                if (_uptimeText.Text != offUp) _uptimeText.Text = offUp;
+                if (!object.ReferenceEquals(_uptimeText.Foreground, offFg)) _uptimeText.Foreground = offFg;
+
+                WpfBrush dashFg = BrushFromHex("#64748B");
+                if (_pingText.Text != "\u2014") _pingText.Text = "\u2014";
+                if (!object.ReferenceEquals(_pingText.Foreground, dashFg)) _pingText.Foreground = dashFg;
 
                 if (_trayIcon != null && _lastTrayMode != "off")
                 {
@@ -3147,7 +3411,11 @@ namespace UnityMeshVPNApp
             _statusTitle.Foreground = BrushFromHex("#FBBF24");
             _lastHeroSub = "";
             _statusSub.Text = sub;
-            _uptimeText.Text = "Подождите пару секунд...";
+            _statusSub.ToolTip = null;
+            _uptimeText.Text = "...";
+            _uptimeText.Foreground = BrushFromHex("#FBBF24");
+            _pingText.Text = "...";
+            _pingText.Foreground = BrushFromHex("#FBBF24");
 
             if (_trayIcon != null && _lastTrayMode != "transition")
             {
@@ -3367,7 +3635,7 @@ namespace UnityMeshVPNApp
                         try
                         {
                             System.Windows.Clipboard.SetText(t.Result);
-                            FlashButtonLabel(_copyReportBtn, "\u2713 Скопировано", "Отчёт");
+                            FlashButtonLabel(_copyReportBtn, "\u2713 Скопировано", "Скопировать отчёт");
                             _diagText.Text = "Диагностический отчёт скопирован в буфер (без секретов)";
                             _diagText.Foreground = BrushFromHex("#4ADE80");
                         }
