@@ -916,6 +916,10 @@ namespace UnityMeshVPNApp
         private IntPtr _hIcoWarn = IntPtr.Zero;
 
         private DispatcherTimer _pollTimer;
+        private DispatcherTimer _bgUpdateTimer;
+        private Border _verBadge;
+        private TextBlock _verBadgeText;
+        private string _availableUpdateVer = "";
         private EventWaitHandle _showEvent;
         private volatile bool _allowClose;
         private volatile bool _exiting;
@@ -978,6 +982,7 @@ namespace UnityMeshVPNApp
             }
 
             StartPolling(startMinimized);
+            StartBackgroundUpdateChecks();
         }
 
         public static WpfBrush BrushFromHex(string hex)
@@ -1254,25 +1259,32 @@ namespace UnityMeshVPNApp
             titleLeft.Children.Add(smallShield);
             titleLeft.Children.Add(titleText);
 
-            if (!string.IsNullOrEmpty(_appVersion))
+            _verBadge = new Border();
+            _verBadge.Background = BrushFromHex("#132033");
+            _verBadge.BorderBrush = BrushFromHex("#223654");
+            _verBadge.BorderThickness = new Thickness(1);
+            _verBadge.CornerRadius = new CornerRadius(8);
+            _verBadge.Padding = new Thickness(6, 1, 6, 1);
+            _verBadge.Margin = new Thickness(7, 0, 0, 0);
+            _verBadge.VerticalAlignment = VerticalAlignment.Center;
+            _verBadge.Visibility = string.IsNullOrEmpty(_appVersion) ? Visibility.Collapsed : Visibility.Visible;
+            _verBadge.MouseLeftButtonDown += delegate(object sender, MouseButtonEventArgs e)
             {
-                Border verBadge = new Border();
-                verBadge.Background = BrushFromHex("#132033");
-                verBadge.BorderBrush = BrushFromHex("#223654");
-                verBadge.BorderThickness = new Thickness(1);
-                verBadge.CornerRadius = new CornerRadius(8);
-                verBadge.Padding = new Thickness(6, 1, 6, 1);
-                verBadge.Margin = new Thickness(7, 0, 0, 0);
-                verBadge.VerticalAlignment = VerticalAlignment.Center;
+                if (!string.IsNullOrEmpty(_availableUpdateVer))
+                {
+                    e.Handled = true;
+                    LaunchUpdater();
+                }
+            };
 
-                TextBlock verText = new TextBlock();
-                verText.Text = "v" + _appVersion;
-                verText.Foreground = BrushFromHex("#38BDF8");
-                verText.FontSize = 10;
-                verText.FontWeight = FontWeights.SemiBold;
-                verBadge.Child = verText;
-                titleLeft.Children.Add(verBadge);
-            }
+            _verBadgeText = new TextBlock();
+            _verBadgeText.Text = string.IsNullOrEmpty(_appVersion) ? "" : ("v" + _appVersion);
+            _verBadgeText.Foreground = BrushFromHex("#38BDF8");
+            _verBadgeText.FontSize = 10;
+            _verBadgeText.FontWeight = FontWeights.SemiBold;
+            _verBadge.Child = _verBadgeText;
+            titleLeft.Children.Add(_verBadge);
+
             Grid.SetColumn(titleLeft, 0);
 
             StackPanel winBtns = new StackPanel();
@@ -2861,6 +2873,7 @@ namespace UnityMeshVPNApp
         {
             _allowClose = true;
             if (_pollTimer != null) _pollTimer.Stop();
+            if (_bgUpdateTimer != null) _bgUpdateTimer.Stop();
             if (_trayIcon != null)
             {
                 _trayIcon.Visible = false;
@@ -3655,6 +3668,147 @@ namespace UnityMeshVPNApp
             });
         }
 
+        private void SetAvailableUpdateBadge(string remoteVer)
+        {
+            _availableUpdateVer = string.IsNullOrEmpty(remoteVer) ? "" : remoteVer.Trim();
+            bool hasUpd = !string.IsNullOrEmpty(_availableUpdateVer);
+
+            if (_verBadge != null && _verBadgeText != null)
+            {
+                if (hasUpd)
+                {
+                    _verBadge.Visibility = Visibility.Visible;
+                    _verBadge.Background = BrushFromHex("#123124");
+                    _verBadge.BorderBrush = BrushFromHex("#22C55E");
+                    _verBadge.Cursor = System.Windows.Input.Cursors.Hand;
+                    _verBadgeText.Text = "\u2191 v" + _availableUpdateVer;
+                    _verBadgeText.Foreground = BrushFromHex("#4ADE80");
+                    _verBadge.ToolTip = "Доступна новая версия v" + _availableUpdateVer + " \u2014 нажмите для быстрого обновления";
+                }
+                else
+                {
+                    _verBadge.Visibility = string.IsNullOrEmpty(_appVersion) ? Visibility.Collapsed : Visibility.Visible;
+                    _verBadge.Background = BrushFromHex("#132033");
+                    _verBadge.BorderBrush = BrushFromHex("#223654");
+                    _verBadge.Cursor = System.Windows.Input.Cursors.Arrow;
+                    _verBadgeText.Text = string.IsNullOrEmpty(_appVersion) ? "" : ("v" + _appVersion);
+                    _verBadgeText.Foreground = BrushFromHex("#38BDF8");
+                    _verBadge.ToolTip = null;
+                }
+            }
+
+            if (_tabSettingsText != null)
+            {
+                _tabSettingsText.Text = hasUpd ? "Настройки \u2022" : "Настройки";
+            }
+
+            if (_updateBtn != null)
+            {
+                TextBlock btnTb = _updateBtn.Content as TextBlock;
+                if (hasUpd)
+                {
+                    _updateBtn.Background = BrushFromHex("#132F21");
+                    _updateBtn.BorderBrush = BrushFromHex("#22C55E");
+                    if (btnTb != null)
+                    {
+                        btnTb.Text = "Обновить v" + _availableUpdateVer;
+                        btnTb.Foreground = BrushFromHex("#4ADE80");
+                    }
+                }
+                else
+                {
+                    _updateBtn.Background = BrushFromHex("#181E2C");
+                    _updateBtn.BorderBrush = BrushFromHex("#283148");
+                    if (btnTb != null)
+                    {
+                        btnTb.Text = "Обновить";
+                        btnTb.Foreground = BrushFromHex("#CBD5E1");
+                    }
+                }
+            }
+        }
+
+        private string GetUpdaterPs1Path()
+        {
+            return File.Exists(UpdaterPs1Path)
+                ? UpdaterPs1Path
+                : System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "update-from-github.ps1");
+        }
+
+        private string RunUpdaterCheckSync(string updaterPs1)
+        {
+            string outText = "";
+            try
+            {
+                ProcessStartInfo psi = new ProcessStartInfo();
+                psi.FileName = "powershell.exe";
+                psi.Arguments = "-NoProfile -ExecutionPolicy Bypass -File \"" + updaterPs1 + "\" -CheckOnly";
+                psi.WorkingDirectory = System.IO.Path.GetDirectoryName(updaterPs1);
+                psi.UseShellExecute = false;
+                psi.CreateNoWindow = true;
+                psi.RedirectStandardOutput = true;
+                psi.StandardOutputEncoding = Encoding.UTF8;
+                using (Process p = Process.Start(psi))
+                {
+                    outText = p.StandardOutput.ReadToEnd();
+                    if (!p.WaitForExit(25000))
+                    {
+                        try { p.Kill(); } catch { }
+                        return "ERROR||timeout";
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                return "ERROR||" + ex.Message;
+            }
+
+            if (string.IsNullOrEmpty(outText)) return "ERROR||empty";
+            string[] lines = outText.Split(new char[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries);
+            return (lines.Length > 0) ? lines[lines.Length - 1].Trim() : "ERROR||empty";
+        }
+
+        private void StartBackgroundUpdateChecks()
+        {
+            _bgUpdateTimer = new DispatcherTimer();
+            _bgUpdateTimer.Interval = TimeSpan.FromSeconds(4);
+            _bgUpdateTimer.Tick += delegate
+            {
+                _bgUpdateTimer.Interval = TimeSpan.FromHours(6);
+                CheckUpdateSilentlyAsync();
+            };
+            _bgUpdateTimer.Start();
+        }
+
+        private void CheckUpdateSilentlyAsync()
+        {
+            if (_allowClose || _updateCheckInFlight) return;
+            string updaterPs1 = GetUpdaterPs1Path();
+            if (!File.Exists(updaterPs1)) return;
+
+            Task.Factory.StartNew(delegate()
+            {
+                return RunUpdaterCheckSync(updaterPs1);
+            }).ContinueWith(delegate(Task<string> t)
+            {
+                this.Dispatcher.BeginInvoke(new Action(delegate()
+                {
+                    if (_allowClose || t.Exception != null || string.IsNullOrEmpty(t.Result)) return;
+                    string[] parts = t.Result.Split('|');
+                    string kind = (parts.Length > 0) ? parts[0] : "";
+                    string remoteVer = (parts.Length > 2) ? parts[2] : "";
+                    if (kind == "UPDATE_AVAILABLE" && !string.IsNullOrEmpty(remoteVer))
+                    {
+                        SetAvailableUpdateBadge(remoteVer);
+                    }
+                    else if (kind == "UP_TO_DATE")
+                    {
+                        SetAvailableUpdateBadge("");
+                    }
+                }));
+            });
+        }
+
         private void UpdateBtn_Click(object sender, RoutedEventArgs e)
         {
             LaunchUpdater();
@@ -3665,11 +3819,22 @@ namespace UnityMeshVPNApp
             if (_updateCheckInFlight) return;
             try
             {
-                string updaterPs1 = File.Exists(UpdaterPs1Path)
-                    ? UpdaterPs1Path
-                    : System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "update-from-github.ps1");
+                string updaterPs1 = GetUpdaterPs1Path();
                 if (File.Exists(updaterPs1))
                 {
+                    if (!string.IsNullOrEmpty(_availableUpdateVer))
+                    {
+                        _diagText.Text = "Запускаем быстрое обновление до v" + _availableUpdateVer + "...";
+                        _diagText.Foreground = BrushFromHex("#38BDF8");
+                        ProcessStartInfo psiFast = new ProcessStartInfo();
+                        psiFast.FileName = "powershell.exe";
+                        psiFast.Arguments = "-NoProfile -ExecutionPolicy Bypass -File \"" + updaterPs1 + "\" -Force";
+                        psiFast.WorkingDirectory = System.IO.Path.GetDirectoryName(updaterPs1);
+                        psiFast.UseShellExecute = true;
+                        Process.Start(psiFast);
+                        return;
+                    }
+
                     _updateCheckInFlight = true;
                     _updateBtn.IsEnabled = false;
                     _diagText.Text = string.IsNullOrEmpty(_appVersion)
@@ -3679,35 +3844,7 @@ namespace UnityMeshVPNApp
 
                     Task.Factory.StartNew(delegate()
                     {
-                        string outText = "";
-                        try
-                        {
-                            ProcessStartInfo psi = new ProcessStartInfo();
-                            psi.FileName = "powershell.exe";
-                            psi.Arguments = "-NoProfile -ExecutionPolicy Bypass -File \"" + updaterPs1 + "\" -CheckOnly";
-                            psi.WorkingDirectory = System.IO.Path.GetDirectoryName(updaterPs1);
-                            psi.UseShellExecute = false;
-                            psi.CreateNoWindow = true;
-                            psi.RedirectStandardOutput = true;
-                            psi.StandardOutputEncoding = Encoding.UTF8;
-                            using (Process p = Process.Start(psi))
-                            {
-                                outText = p.StandardOutput.ReadToEnd();
-                                if (!p.WaitForExit(25000))
-                                {
-                                    try { p.Kill(); } catch { }
-                                    return "ERROR||timeout";
-                                }
-                            }
-                        }
-                        catch (Exception ex)
-                        {
-                            return "ERROR||" + ex.Message;
-                        }
-
-                        if (string.IsNullOrEmpty(outText)) return "ERROR||empty";
-                        string[] lines = outText.Split(new char[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries);
-                        return (lines.Length > 0) ? lines[lines.Length - 1].Trim() : "ERROR||empty";
+                        return RunUpdaterCheckSync(updaterPs1);
                     }).ContinueWith(delegate(Task<string> t)
                     {
                         this.Dispatcher.BeginInvoke(new Action(delegate()
@@ -3726,6 +3863,7 @@ namespace UnityMeshVPNApp
 
                             if (kind == "UP_TO_DATE")
                             {
+                                SetAvailableUpdateBadge("");
                                 _diagText.Text = "Установлена актуальная версия (v" + localVer + ") \u2014 обновление не требуется";
                                 _diagText.Foreground = BrushFromHex("#4ADE80");
                                 FlashButtonLabel(_updateBtn, "\u2713 Актуальна", "Обновить");
@@ -3736,6 +3874,7 @@ namespace UnityMeshVPNApp
                             }
                             else if (kind == "UPDATE_AVAILABLE")
                             {
+                                SetAvailableUpdateBadge(remoteVer);
                                 _diagText.Text = "Доступна версия v" + remoteVer + " (текущая v" + localVer + ") \u2014 запускаем обновление...";
                                 _diagText.Foreground = BrushFromHex("#38BDF8");
                                 try
