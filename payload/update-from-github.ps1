@@ -94,27 +94,39 @@ function Get-CurlProxyOrder {
     )
 }
 
+function New-CurlAuthConfigFile([string]$token) {
+    New-Item -ItemType Directory -Force -Path $workDir | Out-Null
+    $cfgPath = Join-Path $workDir ("curl_auth_" + [Guid]::NewGuid().ToString("N") + ".cfg")
+    $safeTok = ($token -replace '[\r\n"]', '')
+    [System.IO.File]::WriteAllText($cfgPath, ("header = `"Authorization: Bearer " + $safeTok + "`"`r`n"), (New-Object System.Text.UTF8Encoding($false)))
+    return $cfgPath
+}
+
 function Get-RemoteVersion([string]$token) {
     if ([string]::IsNullOrWhiteSpace($token)) { return "" }
     $url = "https://api.github.com/repos/$ghRepo/contents/payload/version.txt?ref=$ghBranch"
-    foreach ($route in @(Get-CurlProxyOrder)) {
-        try {
-            $curlArgs = @("-fsSL", "--retry", "1", "--connect-timeout", "10", "--max-time", "15") + $route.Args + @(
-                "-H", "Accept: application/vnd.github.raw+json",
-                "-H", ("Authorization: Bearer " + $token),
-                "-H", "User-Agent: UnityMeshVPN-Updater",
-                "-H", "Cache-Control: no-cache",
-                $url
-            )
-            $out = & curl.exe @curlArgs 2>$null
-            if ($LASTEXITCODE -eq 0 -and $out) {
-                $joined = (@($out) -join "`n").Trim()
-                $norm = Normalize-VersionString $joined
-                if ($norm -match '^\d+\.\d+\.\d+(\.\d+)?$') {
-                    return $norm
+    $authCfg = New-CurlAuthConfigFile $token
+    try {
+        foreach ($route in @(Get-CurlProxyOrder)) {
+            try {
+                $curlArgs = @("-fsSL", "--retry", "1", "--connect-timeout", "10", "--max-time", "15", "-K", $authCfg) + $route.Args + @(
+                    "-H", "Accept: application/vnd.github.raw+json",
+                    "-H", "User-Agent: UnityMeshVPN-Updater",
+                    "-H", "Cache-Control: no-cache",
+                    $url
+                )
+                $out = & curl.exe @curlArgs 2>$null
+                if ($LASTEXITCODE -eq 0 -and $out) {
+                    $joined = (@($out) -join "`n").Trim()
+                    $norm = Normalize-VersionString $joined
+                    if ($norm -match '^\d+\.\d+\.\d+(\.\d+)?$') {
+                        return $norm
+                    }
                 }
-            }
-        } catch {}
+            } catch {}
+        }
+    } finally {
+        if (Test-Path -LiteralPath $authCfg) { Remove-Item -LiteralPath $authCfg -Force -ErrorAction SilentlyContinue }
     }
     return ""
 }
@@ -143,24 +155,28 @@ function Get-GitBlobSha([string]$filePath) {
 function Get-GitHubRepoTree([string]$token) {
     if ([string]::IsNullOrWhiteSpace($token)) { return $null }
     $url = "https://api.github.com/repos/$ghRepo/git/trees/${ghBranch}?recursive=1"
-    foreach ($route in @(Get-CurlProxyOrder)) {
-        try {
-            $curlArgs = @("-fsSL", "--retry", "1", "--connect-timeout", "10", "--max-time", "20") + $route.Args + @(
-                "-H", "Accept: application/vnd.github+json",
-                "-H", ("Authorization: Bearer " + $token),
-                "-H", "User-Agent: UnityMeshVPN-Updater",
-                "-H", "Cache-Control: no-cache",
-                $url
-            )
-            $out = & curl.exe @curlArgs 2>$null
-            if ($LASTEXITCODE -eq 0 -and $out) {
-                $treeObj = (@($out) -join "`n") | ConvertFrom-Json
-                if ($treeObj -and (-not $treeObj.truncated) -and $treeObj.tree) {
-                    $blobs = @($treeObj.tree | Where-Object { $_.type -eq "blob" })
-                    return ,$blobs
+    $authCfg = New-CurlAuthConfigFile $token
+    try {
+        foreach ($route in @(Get-CurlProxyOrder)) {
+            try {
+                $curlArgs = @("-fsSL", "--retry", "1", "--connect-timeout", "10", "--max-time", "20", "-K", $authCfg) + $route.Args + @(
+                    "-H", "Accept: application/vnd.github+json",
+                    "-H", "User-Agent: UnityMeshVPN-Updater",
+                    "-H", "Cache-Control: no-cache",
+                    $url
+                )
+                $out = & curl.exe @curlArgs 2>$null
+                if ($LASTEXITCODE -eq 0 -and $out) {
+                    $treeObj = (@($out) -join "`n") | ConvertFrom-Json
+                    if ($treeObj -and (-not $treeObj.truncated) -and $treeObj.tree) {
+                        $blobs = @($treeObj.tree | Where-Object { $_.type -eq "blob" })
+                        return ,$blobs
+                    }
                 }
-            }
-        } catch {}
+            } catch {}
+        }
+    } finally {
+        if (Test-Path -LiteralPath $authCfg) { Remove-Item -LiteralPath $authCfg -Force -ErrorAction SilentlyContinue }
     }
     return $null
 }
@@ -177,49 +193,53 @@ function Download-GitBlobsBatch([array]$items, [string]$token) {
     }
 
     $routes = @(Get-CurlProxyOrder)
-    for ($i = 0; $i -lt $routes.Count; $i++) {
-        $route = $routes[$i]
-        $speedArgs = @()
-        if ($i -lt ($routes.Count - 1)) {
-            $speedArgs = @("--speed-limit", "65536", "--speed-time", "15")
-        }
-        $targetArgs = New-Object System.Collections.Generic.List[string]
-        foreach ($it in $items) {
-            $targetArgs.Add("-o")
-            $targetArgs.Add($it.DestPath)
-            $targetArgs.Add("https://api.github.com/repos/$ghRepo/git/blobs/" + $it.Sha)
-        }
-        $curlDlArgs = @("-fsSL", "--retry", "1", "--connect-timeout", "15") + $speedArgs + $route.Args + @(
-            "-H", "Accept: application/vnd.github.raw+json",
-            "-H", ("Authorization: Bearer " + $token),
-            "-H", "User-Agent: UnityMeshVPN-Updater"
-        ) + @($targetArgs)
-
-        & curl.exe @curlDlArgs 2>$null
-        $allOk = ($LASTEXITCODE -eq 0)
-        if ($allOk) {
+    $authCfg = New-CurlAuthConfigFile $token
+    try {
+        for ($i = 0; $i -lt $routes.Count; $i++) {
+            $route = $routes[$i]
+            $speedArgs = @()
+            if ($i -lt ($routes.Count - 1)) {
+                $speedArgs = @("--speed-limit", "65536", "--speed-time", "15")
+            }
+            $targetArgs = New-Object System.Collections.Generic.List[string]
             foreach ($it in $items) {
-                $dlSha = Get-GitBlobSha $it.DestPath
-                if ($dlSha -ne $it.Sha) {
-                    $allOk = $false
-                    break
+                $targetArgs.Add("-o")
+                $targetArgs.Add($it.DestPath)
+                $targetArgs.Add("https://api.github.com/repos/$ghRepo/git/blobs/" + $it.Sha)
+            }
+            $curlDlArgs = @("-fsSL", "--retry", "1", "--connect-timeout", "15", "-K", $authCfg) + $speedArgs + $route.Args + @(
+                "-H", "Accept: application/vnd.github.raw+json",
+                "-H", "User-Agent: UnityMeshVPN-Updater"
+            ) + @($targetArgs)
+
+            & curl.exe @curlDlArgs 2>$null
+            $allOk = ($LASTEXITCODE -eq 0)
+            if ($allOk) {
+                foreach ($it in $items) {
+                    $dlSha = Get-GitBlobSha $it.DestPath
+                    if ($dlSha -ne $it.Sha) {
+                        $allOk = $false
+                        break
+                    }
+                }
+            }
+            if ($allOk) { return $true }
+
+            foreach ($it in $items) {
+                if (Test-Path -LiteralPath $it.DestPath) {
+                    Remove-Item -LiteralPath $it.DestPath -Force -ErrorAction SilentlyContinue
                 }
             }
         }
-        if ($allOk) { return $true }
-
-        foreach ($it in $items) {
-            if (Test-Path -LiteralPath $it.DestPath) {
-                Remove-Item -LiteralPath $it.DestPath -Force -ErrorAction SilentlyContinue
-            }
-        }
+    } finally {
+        if (Test-Path -LiteralPath $authCfg) { Remove-Item -LiteralPath $authCfg -Force -ErrorAction SilentlyContinue }
     }
     return $false
 }
 
 function Invoke-IncrementalUpdate([string]$token) {
     if ($Full) { return "FALLBACK" }
-    foreach ($reqFile in @("bin\xray.exe", "bin\sing-box.exe", "run-vpn.ps1", "auth.token")) {
+    foreach ($reqFile in @("bin\xray.exe", "bin\sing-box.exe", "bin\wintun.dll", "run-vpn.ps1", "install-admin.ps1", "UnityMeshVPN.exe", "auth.token")) {
         if (-not (Test-Path -LiteralPath (Join-Path $baseDir $reqFile) -PathType Leaf)) {
             return "FALLBACK"
         }
@@ -488,32 +508,36 @@ New-Item -ItemType Directory -Force -Path $workDir, $srcDir | Out-Null
 
 $downloaded = $false
 $routes = @(Get-CurlProxyOrder)
-for ($i = 0; $i -lt $routes.Count; $i++) {
-    $route = $routes[$i]
-    if ($i -gt 0) {
-        Write-Host ("Не удалось скачать, пробую " + $route.Label + "...") -ForegroundColor Yellow
-        if (Test-Path -LiteralPath $zipFile) {
-            Remove-Item -LiteralPath $zipFile -Force -ErrorAction SilentlyContinue
+$authCfgZip = New-CurlAuthConfigFile $token
+try {
+    for ($i = 0; $i -lt $routes.Count; $i++) {
+        $route = $routes[$i]
+        if ($i -gt 0) {
+            Write-Host ("Не удалось скачать, пробую " + $route.Label + "...") -ForegroundColor Yellow
+            if (Test-Path -LiteralPath $zipFile) {
+                Remove-Item -LiteralPath $zipFile -Force -ErrorAction SilentlyContinue
+            }
+        } else {
+            Write-Host ("Маршрут загрузки: " + $route.Label) -ForegroundColor DarkGray
         }
-    } else {
-        Write-Host ("Маршрут загрузки: " + $route.Label) -ForegroundColor DarkGray
+        $speedArgs = @()
+        if ($i -lt ($routes.Count - 1)) {
+            $speedArgs = @("--speed-limit", "65536", "--speed-time", "15")
+        }
+        $curlDlArgs = @("-fL", "--retry", "2", "--connect-timeout", "15", "-K", $authCfgZip) + $speedArgs + $route.Args + @(
+            "-H", "Accept: application/vnd.github+json",
+            "-H", "User-Agent: UnityMeshVPN-Updater",
+            $apiUrl,
+            "-o", $zipFile
+        )
+        & curl.exe @curlDlArgs
+        if ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $zipFile)) {
+            $downloaded = $true
+            break
+        }
     }
-    $speedArgs = @()
-    if ($i -lt ($routes.Count - 1)) {
-        $speedArgs = @("--speed-limit", "65536", "--speed-time", "15")
-    }
-    $curlDlArgs = @("-fL", "--retry", "2", "--connect-timeout", "15") + $speedArgs + $route.Args + @(
-        "-H", "Accept: application/vnd.github+json",
-        "-H", ("Authorization: Bearer " + $token),
-        "-H", "User-Agent: UnityMeshVPN-Updater",
-        $apiUrl,
-        "-o", $zipFile
-    )
-    & curl.exe @curlDlArgs
-    if ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $zipFile)) {
-        $downloaded = $true
-        break
-    }
+} finally {
+    if (Test-Path -LiteralPath $authCfgZip) { Remove-Item -LiteralPath $authCfgZip -Force -ErrorAction SilentlyContinue }
 }
 
 if (-not $downloaded) {

@@ -60,9 +60,26 @@ Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { $ha
     Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue
 }
 
-# 2. Ensure auth.token and state.json exist with proper ACLs (universal SIDs)
+# 2. Harden installation folder & ensure auth.token, ui-settings.json, state.json ACLs (universal SIDs)
+& icacls.exe $base /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)(F)" /grant:r "*S-1-5-32-544:(OI)(CI)(F)" /grant:r "*S-1-5-32-545:(OI)(CI)(RX)" | Out-Null
+foreach ($subDir in @("$base\bin", "$base\logs", "$base\src")) {
+    if (Test-Path -LiteralPath $subDir) {
+        & icacls.exe $subDir /reset /T /C | Out-Null
+    }
+}
+foreach ($sysFile in @("$base\run-vpn.ps1", "$base\install-admin.ps1", "$base\uninstall-admin.ps1", "$base\install-admin.cmd")) {
+    if (Test-Path -LiteralPath $sysFile) {
+        & icacls.exe $sysFile /reset /C | Out-Null
+    }
+}
+foreach ($secFile in @("$base\xray.json", "$base\xray-direct.json", "$base\xray.runtime.json", "$base\xray.rules.json", "$base\sing-box.json", "$base\sing-box.runtime.json")) {
+    if (Test-Path -LiteralPath $secFile) {
+        & icacls.exe $secFile /inheritance:r /grant:r "*S-1-5-18:(F)" /grant:r "*S-1-5-32-544:(F)" | Out-Null
+    }
+}
+
 $tokenPath = "$base\auth.token"
-$existingTok = if (Test-Path $tokenPath) { (Get-Content $tokenPath -Raw -ErrorAction SilentlyContinue).Trim() } else { "" }
+$existingTok = if (Test-Path -LiteralPath $tokenPath) { (Get-Content -LiteralPath $tokenPath -Raw -ErrorAction SilentlyContinue).Trim() } else { "" }
 if ([string]::IsNullOrWhiteSpace($existingTok)) {
     $rng = New-Object System.Security.Cryptography.RNGCryptoServiceProvider
     $bytes = New-Object byte[] 32
@@ -75,14 +92,22 @@ if ([string]::IsNullOrWhiteSpace($existingTok)) {
     Write-InstallLog "Preserved existing auth.token."
 }
 & icacls.exe $tokenPath /inheritance:r /grant:r "*S-1-5-18:(F)" /grant:r "*S-1-5-32-544:(F)" /grant:r "*S-1-5-32-545:(R)" | Out-Null
-Write-InstallLog "Applied ACLs to auth.token."
+Write-InstallLog "Applied hardened ACLs to install folder, configs, and auth.token."
 
+$uiSettingsPath = "$base\ui-settings.json"
+if (-not (Test-Path -LiteralPath $uiSettingsPath)) {
+    [System.IO.File]::WriteAllText($uiSettingsPath, "{}", $utf8NoBom)
+}
 $statePath = "$base\state.json"
-if (-not (Test-Path $statePath)) {
+if (-not (Test-Path -LiteralPath $statePath)) {
     [System.IO.File]::WriteAllText($statePath, '{"autostart_vpn":true,"discord_tun_enabled":true}', $utf8NoBom)
     Write-InstallLog "Created default state.json."
 }
-& icacls.exe $statePath /grant:r "*S-1-5-18:(F)" /grant:r "*S-1-5-32-544:(F)" /grant:r "*S-1-5-32-545:(M)" | Out-Null
+foreach ($userWritable in @($statePath, $uiSettingsPath, "$base\UnityMeshVPN.exe", "$base\update-from-github.ps1", "$base\version.txt", "$base\app.ico")) {
+    if (Test-Path -LiteralPath $userWritable) {
+        & icacls.exe $userWritable /inheritance:r /grant:r "*S-1-5-18:(F)" /grant:r "*S-1-5-32-544:(F)" /grant:r "*S-1-5-32-545:(M)" | Out-Null
+    }
+}
 
 $stateObj = @{ autostart_vpn = $true; discord_tun_enabled = $true }
 try {
@@ -121,38 +146,81 @@ Start-ScheduledTask -TaskName $taskName
 Write-InstallLog "Started Scheduled Task '$taskName'. Waiting up to 45s for 127.0.0.1:10808 and 127.0.0.1:10810..."
 
 function Test-LocalPort([int]$port) {
+    $tcp = $null
     try {
         $tcp = New-Object System.Net.Sockets.TcpClient
         $iar = $tcp.BeginConnect("127.0.0.1", $port, $null, $null)
         if ($iar.AsyncWaitHandle.WaitOne(200)) {
             $tcp.EndConnect($iar)
-            $tcp.Close()
             return $true
         }
-        $tcp.Close()
-    } catch {}
+    } catch {
+    } finally {
+        if ($null -ne $tcp) { try { $tcp.Close() } catch {} }
+    }
     return $false
+}
+
+function Get-DaemonLiveStatus([string]$tok) {
+    try {
+        if ([string]::IsNullOrWhiteSpace($tok)) { return $null }
+        $req = [System.Net.HttpWebRequest]::Create("http://127.0.0.1:10810/status")
+        $req.Method = "GET"
+        $req.Proxy = $null
+        $req.Timeout = 1500
+        $req.ReadWriteTimeout = 1500
+        $req.Headers["x-unitymesh-token"] = $tok
+        $resp = $req.GetResponse()
+        try {
+            $sr = New-Object System.IO.StreamReader($resp.GetResponseStream(), [System.Text.Encoding]::UTF8)
+            $json = $sr.ReadToEnd()
+            if (-not [string]::IsNullOrWhiteSpace($json)) {
+                return ($json | ConvertFrom-Json)
+            }
+        } finally {
+            try { $resp.Close() } catch {}
+        }
+    } catch {}
+    return $null
 }
 
 $ready = $false
 $socksOk = $false
 $apiOk = $false
 $tunOk = $true
+$tokVal = if (Test-Path -LiteralPath $tokenPath) { (Get-Content -LiteralPath $tokenPath -Raw -ErrorAction SilentlyContinue).Trim() } else { "" }
 $deadline = (Get-Date).AddSeconds(45)
 while ((Get-Date) -lt $deadline) {
     $socksOk = Test-LocalPort 10808
     $apiOk   = Test-LocalPort 10810
     $tunOk   = $true
-    if ($stateObj.autostart_vpn -and $stateObj.discord_tun_enabled) {
-        $iface = Get-NetIPInterface -InterfaceAlias "unitymesh-discord" -AddressFamily IPv4 -ErrorAction SilentlyContinue
-        $dns   = Get-DnsClientServerAddress -InterfaceAlias "unitymesh-discord" -AddressFamily IPv4 -ErrorAction SilentlyContinue
-        $dnsEmpty = ($null -eq $dns) -or ($null -eq $dns.ServerAddresses) -or ($dns.ServerAddresses.Count -eq 0)
-        $tunOk = ($null -ne $iface) -and ($iface.InterfaceMetric -eq 500) -and $dnsEmpty
-    }
-
-    if ($socksOk -and $apiOk -and $tunOk) {
-        $ready = $true
-        break
+    $liveSt  = if ($apiOk) { Get-DaemonLiveStatus $tokVal } else { $null }
+    if ($null -ne $liveSt) {
+        $needTun = $false
+        if ([bool]$liveSt.vpn_enabled -and $liveSt.apps) {
+            foreach ($a in $liveSt.apps) {
+                if ([bool]$a.enabled -and (
+                    ($a.mode -in @("discord_tun", "serein_tun", "telegram_tun")) -or
+                    (-not [string]::IsNullOrWhiteSpace([string]$a.domains)) -or
+                    (-not [string]::IsNullOrWhiteSpace([string]$a.extra_cidrs))
+                )) {
+                    $needTun = $true
+                    break
+                }
+            }
+        }
+        if ($needTun) {
+            $iface = Get-NetIPInterface -InterfaceAlias "unitymesh-discord" -AddressFamily IPv4 -ErrorAction SilentlyContinue
+            $dns   = Get-DnsClientServerAddress -InterfaceAlias "unitymesh-discord" -AddressFamily IPv4 -ErrorAction SilentlyContinue
+            $dnsEmpty = ($null -eq $dns) -or ($null -eq $dns.ServerAddresses) -or ($dns.ServerAddresses.Count -eq 0)
+            $tunOk = ($null -ne $iface) -and ($iface.InterfaceMetric -eq 500) -and $dnsEmpty
+        } else {
+            $tunOk = $true
+        }
+        if ($socksOk -and $apiOk -and $tunOk) {
+            $ready = $true
+            break
+        }
     }
     Start-Sleep -Milliseconds 400
 }

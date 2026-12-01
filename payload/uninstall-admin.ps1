@@ -23,7 +23,9 @@ if ($task) {
 }
 
 Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object {
-    $_.ExecutablePath -eq $xrayExe -or $_.ExecutablePath -eq $sbExe
+    $_.ExecutablePath -eq $xrayExe -or
+    $_.ExecutablePath -eq $sbExe -or
+    ($_.Name -eq "powershell.exe" -and $_.CommandLine -and ($_.CommandLine -match 'UnityMeshVPN\\(run-vpn|logs\\geodata-worker)\.ps1'))
 } | ForEach-Object {
     Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue
     Write-Output "Stopped $($_.Name) PID=$($_.ProcessId)"
@@ -46,7 +48,10 @@ foreach ($pk in @(
     $pObj = Get-ItemProperty -Path $pk -Name "ProxySettings" -ErrorAction SilentlyContinue
     if ($pObj -and ([string]$pObj.ProxySettings -match '127\.0\.0\.1:108\d\d')) {
         Remove-ItemProperty -Path $pk -Name "ProxySettings" -ErrorAction SilentlyContinue
-        Write-Output "Removed UnityMeshVPN ProxySettings policy: $pk"
+        Remove-ItemProperty -Path $pk -Name "WebRtcIPHandling" -ErrorAction SilentlyContinue
+        Remove-ItemProperty -Path $pk -Name "WebRtcLocalhostIpHandling" -ErrorAction SilentlyContinue
+        Remove-ItemProperty -Path $pk -Name "DnsOverHttpsMode" -ErrorAction SilentlyContinue
+        Write-Output "Removed UnityMeshVPN ProxySettings (+WebRTC/DoH) policy: $pk"
     }
 }
 
@@ -96,6 +101,7 @@ try {
                 } elseif ([string]$sc.Arguments -match '--proxy-server="socks5://127\.0\.0\.1:108\d\d"') {
                     $cleaned = [regex]::Replace([string]$sc.Arguments, '--proxy-server="socks5://127\.0\.0\.1:108\d\d"\s*', '')
                     $cleaned = [regex]::Replace($cleaned, '--proxy-bypass-list="[^"]*"\s*', '')
+                    $cleaned = [regex]::Replace($cleaned, '--force-webrtc-ip-handling-policy=\S+\s*', '')
                     $sc.Arguments = $cleaned.Trim()
                     $sc.Save()
                     Write-Output "Cleaned proxy flags from shortcut: $($_.FullName)"
@@ -137,6 +143,7 @@ Get-ChildItem "C:\Users" -Directory -ErrorAction SilentlyContinue | ForEach-Obje
     }
     # Gecko browsers user.js fenced UnityMeshVPN blocks
     foreach ($gRoot in @(
+        "$u\AppData\Roaming\zen\Profiles",
         "$u\AppData\Roaming\Mozilla\Firefox\Profiles",
         "$u\AppData\Roaming\librewolf\Profiles",
         "$u\AppData\Roaming\Waterfox\Profiles",
@@ -158,7 +165,8 @@ Get-ChildItem "C:\Users" -Directory -ErrorAction SilentlyContinue | ForEach-Obje
     # Remove UnityMesh VPN shortcuts
     foreach ($lnk in @(
         "$u\Desktop\UnityMesh VPN.lnk",
-        "$u\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\UnityMesh VPN.lnk"
+        "$u\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\UnityMesh VPN.lnk",
+        "$u\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Обновить UnityMesh VPN.lnk"
     )) {
         if (Test-Path $lnk) {
             Remove-Item $lnk -Force -ErrorAction SilentlyContinue

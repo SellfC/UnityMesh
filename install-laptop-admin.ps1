@@ -11,7 +11,7 @@ $targetDir = "C:\Users\Public\Documents\UnityMeshVPN"
 $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 
 Write-Output "[1/5] Unblocking installer files..."
-Get-ChildItem -Path $stageRoot -Recurse -File -ErrorAction SilentlyContinue | Unblock-File -ErrorAction SilentlyContinue
+Get-ChildItem -LiteralPath $stageRoot -Recurse -File -ErrorAction SilentlyContinue | Unblock-File -ErrorAction SilentlyContinue
 
 Write-Output "[2/5] Stopping any previous UnityMeshVPN processes..."
 Get-Process -Name "UnityMeshVPN" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
@@ -21,25 +21,36 @@ if ($oldTask) {
     Start-Sleep -Milliseconds 500
 }
 Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object {
-    $_.ExecutablePath -eq "$targetDir\bin\xray.exe" -or $_.ExecutablePath -eq "$targetDir\bin\sing-box.exe"
+    $_.ExecutablePath -eq "$targetDir\bin\xray.exe" -or
+    $_.ExecutablePath -eq "$targetDir\bin\sing-box.exe" -or
+    ($_.Name -eq "powershell.exe" -and $_.CommandLine -and ($_.CommandLine -match 'UnityMeshVPN\\(run-vpn|logs\\geodata-worker)\.ps1'))
 } | ForEach-Object {
     Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue
 }
-Start-Sleep -Milliseconds 300
+$stopDeadline = (Get-Date).AddSeconds(5)
+while ((Get-Date) -lt $stopDeadline) {
+    $guiAlive = Get-Process -Name "UnityMeshVPN" -ErrorAction SilentlyContinue
+    $coreAlive = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object {
+        $_.ExecutablePath -eq "$targetDir\bin\xray.exe" -or $_.ExecutablePath -eq "$targetDir\bin\sing-box.exe"
+    }
+    if (-not $guiAlive -and -not $coreAlive) { break }
+    Start-Sleep -Milliseconds 200
+}
 
 Write-Output "[3/5] Installing files to $targetDir..."
 New-Item -ItemType Directory -Force -Path $targetDir, "$targetDir\bin", "$targetDir\src", "$targetDir\logs" | Out-Null
 
-Get-ChildItem -Path $payloadDir -Recurse -File | ForEach-Object {
-    $rel = $_.FullName.Substring($payloadDir.Length).TrimStart('\')
+$copyFiles = @(Get-ChildItem -LiteralPath $payloadDir -Recurse -File | Sort-Object { if ($_.Name -eq "version.txt") { 1 } else { 0 } })
+foreach ($cf in $copyFiles) {
+    $rel = $cf.FullName.Substring($payloadDir.Length).TrimStart('\')
     $dest = Join-Path $targetDir $rel
     $destParent = Split-Path -Parent $dest
-    if (-not (Test-Path $destParent)) {
+    if (-not (Test-Path -LiteralPath $destParent)) {
         New-Item -ItemType Directory -Force -Path $destParent | Out-Null
     }
-    Copy-Item -Path $_.FullName -Destination $dest -Force
+    Copy-Item -LiteralPath $cf.FullName -Destination $dest -Force -ErrorAction Stop
 }
-Get-ChildItem -Path $targetDir -Recurse -File -ErrorAction SilentlyContinue | Unblock-File -ErrorAction SilentlyContinue
+Get-ChildItem -LiteralPath $targetDir -Recurse -File -ErrorAction SilentlyContinue | Unblock-File -ErrorAction SilentlyContinue
 
 Write-Output "[4/5] Configuring Spotify proxy (:10811) if installed..."
 Get-ChildItem "C:\Users" -Directory -ErrorAction SilentlyContinue | ForEach-Object {
