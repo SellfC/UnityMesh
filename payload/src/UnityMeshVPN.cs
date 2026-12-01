@@ -355,14 +355,68 @@ namespace UnityMeshVPNApp
             }
         }
 
+        private static string ScanExeForEcosystemDomains(string exePath)
+        {
+            try
+            {
+                if (string.IsNullOrEmpty(exePath) || !File.Exists(exePath)) return "";
+                FileInfo fi = new FileInfo(exePath);
+                if (fi.Length <= 0 || fi.Length > 150L * 1024L * 1024L) return "";
+                byte[] bytes = File.ReadAllBytes(exePath);
+                string txt = Encoding.ASCII.GetString(bytes);
+                if (txt.IndexOf("api.spotify.com", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    txt.IndexOf("apresolve.spotify.com", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    txt.IndexOf("i.scdn.co", StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    return "spotify.com, scdn.co, spotifycdn.com, audio-ak-spotify-com.akamaized.net, lrclib.net";
+                }
+                if (txt.IndexOf("gateway.discord.gg", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    txt.IndexOf("discordapp.com", StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    return "discord.com, discord.gg, discordapp.com, discordapp.net, discord.media, discordcdn.com, tenor.com";
+                }
+                if (txt.IndexOf("api.openai.com", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    txt.IndexOf("chatgpt.com", StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    return "chatgpt.com, openai.com, oaistatic.com, oaiusercontent.com, auth0.com";
+                }
+                if (txt.IndexOf("api.anthropic.com", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    txt.IndexOf("claude.ai", StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    return "claude.ai, anthropic.com";
+                }
+                if (txt.IndexOf("api.twitch.tv", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    txt.IndexOf("jtvnw.net", StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    return "twitch.tv, ttvnw.net, jtvnw.net, twitchcdn.net";
+                }
+                if (txt.IndexOf("api.tidal.com", StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    return "tidal.com, tidalhifi.com";
+                }
+                if (txt.IndexOf("api.soundcloud.com", StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    return "soundcloud.com, sndcdn.com";
+                }
+                if (txt.IndexOf("api.deezer.com", StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    return "deezer.com, dzcdn.net";
+                }
+            }
+            catch { }
+            return "";
+        }
+
         private static string ResolvePresetDomains(string exePath)
         {
             if (string.IsNullOrEmpty(exePath)) return "";
             string leaf = System.IO.Path.GetFileName(exePath.Trim().Trim('"')).ToLowerInvariant();
-            if (leaf == "vesktop.exe" || leaf == "equibop.exe" || leaf == "legcord.exe" || leaf == "armcord.exe" || leaf == "dorion.exe")
+            if (leaf == "vesktop.exe" || leaf == "equibop.exe" || leaf == "legcord.exe" || leaf == "armcord.exe" || leaf == "dorion.exe" || leaf == "serein.exe" || leaf.Contains("discord"))
                 return "discord.com, discord.gg, discordapp.com, discordapp.net, discord.media, discordcdn.com, tenor.com";
             if (leaf == "spotube.exe")
                 return "spotify.com, scdn.co, spotifycdn.com, youtube.com, googlevideo.com, ytimg.com, music.youtube.com";
+            if (leaf.Contains("spoti"))
+                return "spotify.com, scdn.co, spotifycdn.com, audio-ak-spotify-com.akamaized.net, spotifast.rocks, lrclib.net";
             if (leaf == "youtubemusic.exe" || leaf == "youtube music.exe" || leaf.StartsWith("ytmdesktop"))
                 return "youtube.com, music.youtube.com, googlevideo.com, ytimg.com, googleusercontent.com, googleapis.com";
             if (leaf == "cider.exe" || leaf == "applemusic.exe")
@@ -391,7 +445,7 @@ namespace UnityMeshVPNApp
                 return "whatsapp.com, whatsapp.net";
             if (leaf == "cursor.exe")
                 return "cursor.sh, cursor.com, openai.com, anthropic.com, googleapis.com";
-            return "";
+            return ScanExeForEcosystemDomains(exePath);
         }
 
         private void UpdateAutoModeHint()
@@ -434,7 +488,7 @@ namespace UnityMeshVPNApp
             }
             else
             {
-                _modeHint.Text = "Режим: Авто-прокси + WebView2 + Mini-TUN — выделится порт и настроятся домены/WebView2 автоматически.";
+                _modeHint.Text = "Режим: Авто-ярлык прокси + WebView2 + Mini-TUN — ярлыки, прокси-переменные и домены настроятся автоматически.";
             }
         }
 
@@ -526,6 +580,7 @@ namespace UnityMeshVPNApp
                 { "VS Code", System.IO.Path.Combine(local, @"Programs\Microsoft VS Code\Code.exe") },
                 { "Obsidian", System.IO.Path.Combine(local, @"Programs\Obsidian\Obsidian.exe") },
                 { "Serein", System.IO.Path.Combine(local, @"Programs\Serein\serein.exe") },
+                { "Spotifast", System.IO.Path.Combine(local, @"Programs\Spotifast\spotifast.exe") },
                 { "Vesktop", System.IO.Path.Combine(local, @"Programs\Vesktop\Vesktop.exe") },
                 { "Equibop", System.IO.Path.Combine(local, @"Programs\Equibop\Equibop.exe") },
                 { "Legcord", System.IO.Path.Combine(local, @"Programs\Legcord\Legcord.exe") },
@@ -2252,14 +2307,20 @@ namespace UnityMeshVPNApp
 
                 if (app.Port > 0)
                 {
-                    psi.EnvironmentVariables["ALL_PROXY"] = "socks5h://127.0.0.1:" + app.Port;
+                    string sp = "socks5h://127.0.0.1:" + app.Port;
+                    psi.EnvironmentVariables["ALL_PROXY"] = sp;
+                    psi.EnvironmentVariables["all_proxy"] = sp;
                 }
                 if (app.HttpPort > 0)
                 {
                     string hp = "http://127.0.0.1:" + app.HttpPort;
                     psi.EnvironmentVariables["HTTP_PROXY"] = hp;
+                    psi.EnvironmentVariables["http_proxy"] = hp;
                     psi.EnvironmentVariables["HTTPS_PROXY"] = hp;
+                    psi.EnvironmentVariables["https_proxy"] = hp;
                 }
+                psi.EnvironmentVariables["NO_PROXY"] = "localhost,127.0.0.1,192.168.0.0/16,10.0.0.0/8,172.16.0.0/12";
+                psi.EnvironmentVariables["no_proxy"] = "localhost,127.0.0.1,192.168.0.0/16,10.0.0.0/8,172.16.0.0/12";
 
                 if ((app.Mode == "chromium" || app.Mode == "chromium_lnk") && app.Port > 0)
                 {
@@ -3794,9 +3855,109 @@ namespace UnityMeshVPNApp
             catch { }
         }
 
+        private static bool IsLocalPortOpen(int port, int timeoutMs)
+        {
+            if (port <= 0) return false;
+            try
+            {
+                using (TcpClient tcp = new TcpClient())
+                {
+                    IAsyncResult iar = tcp.BeginConnect("127.0.0.1", port, null, null);
+                    if (iar.AsyncWaitHandle.WaitOne(timeoutMs))
+                    {
+                        tcp.EndConnect(iar);
+                        return true;
+                    }
+                }
+            }
+            catch { }
+            return false;
+        }
+
+        private static void RunLaunchProxy(int socksPort, int httpPort, string targetExe, string extraArgs)
+        {
+            try
+            {
+                if (string.IsNullOrEmpty(targetExe) || !File.Exists(targetExe)) return;
+                bool proxyListening = IsLocalPortOpen(httpPort, 100) || IsLocalPortOpen(socksPort, 100);
+                ProcessStartInfo psi = new ProcessStartInfo();
+                psi.FileName = targetExe;
+                if (!string.IsNullOrEmpty(extraArgs))
+                {
+                    psi.Arguments = extraArgs;
+                }
+                string wd = System.IO.Path.GetDirectoryName(targetExe);
+                if (!string.IsNullOrEmpty(wd) && Directory.Exists(wd))
+                {
+                    psi.WorkingDirectory = wd;
+                }
+                psi.UseShellExecute = false;
+
+                if (proxyListening)
+                {
+                    if (socksPort > 0)
+                    {
+                        string sp = "socks5h://127.0.0.1:" + socksPort;
+                        psi.EnvironmentVariables["ALL_PROXY"] = sp;
+                        psi.EnvironmentVariables["all_proxy"] = sp;
+                    }
+                    if (httpPort > 0)
+                    {
+                        string hp = "http://127.0.0.1:" + httpPort;
+                        psi.EnvironmentVariables["HTTP_PROXY"] = hp;
+                        psi.EnvironmentVariables["http_proxy"] = hp;
+                        psi.EnvironmentVariables["HTTPS_PROXY"] = hp;
+                        psi.EnvironmentVariables["https_proxy"] = hp;
+                    }
+                    psi.EnvironmentVariables["NO_PROXY"] = "localhost,127.0.0.1,192.168.0.0/16,10.0.0.0/8,172.16.0.0/12";
+                    psi.EnvironmentVariables["no_proxy"] = "localhost,127.0.0.1,192.168.0.0/16,10.0.0.0/8,172.16.0.0/12";
+                }
+
+                try
+                {
+                    Process.Start(psi);
+                }
+                catch
+                {
+                    ProcessStartInfo fallback = new ProcessStartInfo();
+                    fallback.FileName = targetExe;
+                    if (!string.IsNullOrEmpty(extraArgs)) fallback.Arguments = extraArgs;
+                    if (!string.IsNullOrEmpty(wd) && Directory.Exists(wd)) fallback.WorkingDirectory = wd;
+                    fallback.UseShellExecute = true;
+                    Process.Start(fallback);
+                }
+            }
+            catch { }
+        }
+
         [STAThread]
         public static void Main(string[] args)
         {
+            if (args != null && args.Length >= 4 && string.Equals(args[0], "--launch-proxy", StringComparison.OrdinalIgnoreCase))
+            {
+                int sp = 0;
+                int hp = 0;
+                int.TryParse(args[1], out sp);
+                int.TryParse(args[2], out hp);
+                string targetExe = args[3];
+                StringBuilder extra = new StringBuilder();
+                for (int i = 4; i < args.Length; i++)
+                {
+                    if (extra.Length > 0) extra.Append(' ');
+                    string val = args[i] ?? "";
+                    if (val.IndexOf(' ') >= 0 || val.IndexOf('\t') >= 0)
+                    {
+                        extra.Append('"').Append(val.Replace("\"", "\\\"")).Append('"');
+                    }
+                    else
+                    {
+                        extra.Append(val);
+                    }
+                }
+                RunLaunchProxy(sp, hp, targetExe, extra.ToString());
+                return;
+            }
+
             ServicePointManager.SecurityProtocol = (SecurityProtocolType)3072 | SecurityProtocolType.Tls12;
             ServicePointManager.Expect100Continue = false;
 

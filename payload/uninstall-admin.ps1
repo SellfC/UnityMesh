@@ -83,7 +83,17 @@ try {
         Get-ChildItem -Path $sd -Filter "*.lnk" -Recurse -ErrorAction SilentlyContinue | ForEach-Object {
             try {
                 $sc = $wsh.CreateShortcut($_.FullName)
-                if ([string]$sc.Arguments -match '--proxy-server="socks5://127\.0\.0\.1:108\d\d"') {
+                if ([string]$sc.TargetPath -match '(?i)\\UnityMeshVPN\.exe$' -and ([string]$sc.Arguments -match '^--launch-proxy\s+\d+\s+\d+\s+"([^"]+)"(?:\s+(.*))?$')) {
+                    $origExe = $Matches[1].Trim().Trim('"')
+                    $origArgs = if ($Matches.Count -ge 3 -and $Matches[2]) { $Matches[2].Trim() } else { "" }
+                    $sc.TargetPath = $origExe
+                    $sc.Arguments = $origArgs
+                    $wDir = [System.IO.Path]::GetDirectoryName($origExe)
+                    if (-not [string]::IsNullOrWhiteSpace($wDir)) { $sc.WorkingDirectory = $wDir }
+                    if (Test-Path -LiteralPath $origExe) { $sc.IconLocation = "$origExe,0" }
+                    $sc.Save()
+                    Write-Output "Restored proxy-wrapped shortcut: $($_.FullName)"
+                } elseif ([string]$sc.Arguments -match '--proxy-server="socks5://127\.0\.0\.1:108\d\d"') {
                     $cleaned = [regex]::Replace([string]$sc.Arguments, '--proxy-server="socks5://127\.0\.0\.1:108\d\d"\s*', '')
                     $cleaned = [regex]::Replace($cleaned, '--proxy-bypass-list="[^"]*"\s*', '')
                     $sc.Arguments = $cleaned.Trim()

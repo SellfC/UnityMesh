@@ -288,6 +288,9 @@ function Get-AllExistingShortcutTargets {
                     $t = [string]$sc.TargetPath
                     if (-not [string]::IsNullOrWhiteSpace($t)) {
                         $t = $t.Trim().Trim('"')
+                        if ($t -match '(?i)\\UnityMeshVPN\.exe$' -and ([string]$sc.Arguments -match '^--launch-proxy\s+\d+\s+\d+\s+"([^"]+)"')) {
+                            $t = $Matches[1].Trim().Trim('"')
+                        }
                         if ($t -match '\.exe$' -and (Test-Path -LiteralPath $t -PathType Leaf)) {
                             $low = $t.ToLowerInvariant()
                             if (-not $seen.ContainsKey($low)) {
@@ -819,15 +822,59 @@ function Test-IsChromiumApp([string]$exePath) {
     return $false
 }
 
+function Scan-ExeForEcosystemDomains([string]$exePath) {
+    try {
+        if ([string]::IsNullOrWhiteSpace($exePath) -or -not (Test-Path -LiteralPath $exePath -PathType Leaf)) { return $null }
+        $fi = Get-Item -LiteralPath $exePath -ErrorAction Stop
+        if ($fi.Length -le 0 -or $fi.Length -gt 157286400) { return $null }
+        $bytes = [System.IO.File]::ReadAllBytes($exePath)
+        $txt = [System.Text.Encoding]::ASCII.GetString($bytes)
+        if ($txt.IndexOf("api.spotify.com", [System.StringComparison]::OrdinalIgnoreCase) -ge 0 -or
+            $txt.IndexOf("apresolve.spotify.com", [System.StringComparison]::OrdinalIgnoreCase) -ge 0 -or
+            $txt.IndexOf("i.scdn.co", [System.StringComparison]::OrdinalIgnoreCase) -ge 0) {
+            return @{ domains = "spotify.com, scdn.co, spotifycdn.com, audio-ak-spotify-com.akamaized.net, lrclib.net"; is_discord_fork = $false; is_telegram_fork = $false }
+        }
+        if ($txt.IndexOf("gateway.discord.gg", [System.StringComparison]::OrdinalIgnoreCase) -ge 0 -or
+            $txt.IndexOf("discordapp.com", [System.StringComparison]::OrdinalIgnoreCase) -ge 0) {
+            return @{ domains = ($script:discordDomains -join ", "); is_discord_fork = $true; is_telegram_fork = $false }
+        }
+        if ($txt.IndexOf("api.openai.com", [System.StringComparison]::OrdinalIgnoreCase) -ge 0 -or
+            $txt.IndexOf("chatgpt.com", [System.StringComparison]::OrdinalIgnoreCase) -ge 0) {
+            return @{ domains = "chatgpt.com, openai.com, oaistatic.com, oaiusercontent.com, auth0.com"; is_discord_fork = $false; is_telegram_fork = $false }
+        }
+        if ($txt.IndexOf("api.anthropic.com", [System.StringComparison]::OrdinalIgnoreCase) -ge 0 -or
+            $txt.IndexOf("claude.ai", [System.StringComparison]::OrdinalIgnoreCase) -ge 0) {
+            return @{ domains = "claude.ai, anthropic.com"; is_discord_fork = $false; is_telegram_fork = $false }
+        }
+        if ($txt.IndexOf("api.twitch.tv", [System.StringComparison]::OrdinalIgnoreCase) -ge 0 -or
+            $txt.IndexOf("jtvnw.net", [System.StringComparison]::OrdinalIgnoreCase) -ge 0) {
+            return @{ domains = "twitch.tv, ttvnw.net, jtvnw.net, twitchcdn.net"; is_discord_fork = $false; is_telegram_fork = $false }
+        }
+        if ($txt.IndexOf("api.tidal.com", [System.StringComparison]::OrdinalIgnoreCase) -ge 0) {
+            return @{ domains = "tidal.com, tidalhifi.com"; is_discord_fork = $false; is_telegram_fork = $false }
+        }
+        if ($txt.IndexOf("api.soundcloud.com", [System.StringComparison]::OrdinalIgnoreCase) -ge 0) {
+            return @{ domains = "soundcloud.com, sndcdn.com"; is_discord_fork = $false; is_telegram_fork = $false }
+        }
+        if ($txt.IndexOf("api.deezer.com", [System.StringComparison]::OrdinalIgnoreCase) -ge 0) {
+            return @{ domains = "deezer.com, dzcdn.net"; is_discord_fork = $false; is_telegram_fork = $false }
+        }
+    } catch {}
+    return $null
+}
+
 function Resolve-CustomAppPreset([string]$exePath) {
     if ([string]::IsNullOrWhiteSpace($exePath)) { return $null }
     $leaf = [System.IO.Path]::GetFileName($exePath.Trim().Trim('"')).ToLowerInvariant()
     switch -Regex ($leaf) {
-        '^(vesktop|equibop|legcord|armcord|dorion)\.exe$' {
+        '^(vesktop|equibop|legcord|armcord|dorion)\.exe$|discord' {
             return @{ domains = ($script:discordDomains -join ", "); is_discord_fork = $true; is_telegram_fork = $false }
         }
         '^spotube\.exe$' {
             return @{ domains = "spotify.com, scdn.co, spotifycdn.com, youtube.com, googlevideo.com, ytimg.com, music.youtube.com, googleapis.com"; is_discord_fork = $false; is_telegram_fork = $false }
+        }
+        'spoti' {
+            return @{ domains = "spotify.com, scdn.co, spotifycdn.com, audio-ak-spotify-com.akamaized.net, spotifast.rocks, lrclib.net"; is_discord_fork = $false; is_telegram_fork = $false }
         }
         '^(youtubemusic|youtube music|ytmdesktop.*)\.exe$' {
             return @{ domains = "youtube.com, music.youtube.com, googlevideo.com, ytimg.com, googleusercontent.com, googleapis.com, ggpht.com"; is_discord_fork = $false; is_telegram_fork = $false }
@@ -872,7 +919,69 @@ function Resolve-CustomAppPreset([string]$exePath) {
             return @{ domains = "cursor.sh, cursor.com, openai.com, anthropic.com, googleapis.com"; is_discord_fork = $false; is_telegram_fork = $false }
         }
     }
-    return $null
+    return (Scan-ExeForEcosystemDomains $exePath)
+}
+
+function Update-ProxyEnvShortcuts([string]$exePath, [int]$port, [int]$httpPort, [bool]$enable) {
+    try {
+        $cleanExe = $exePath.Trim().Trim('"')
+        if ([string]::IsNullOrWhiteSpace($cleanExe)) { return }
+        $guiExe = "$base\UnityMeshVPN.exe"
+        if ($enable -and -not (Test-Path -LiteralPath $guiExe)) { return }
+        $wsh = New-Object -ComObject WScript.Shell
+        $appDir = [System.IO.Path]::GetDirectoryName($cleanExe)
+
+        foreach ($dir in (Get-ShortcutDirs)) {
+            if (-not (Test-Path -LiteralPath $dir)) { continue }
+            Get-ChildItem -LiteralPath $dir -Filter "*.lnk" -Recurse -ErrorAction SilentlyContinue | ForEach-Object {
+                try {
+                    $sc = $wsh.CreateShortcut($_.FullName)
+                    if ([string]::IsNullOrWhiteSpace($sc.TargetPath)) { continue }
+                    $curTarget = $sc.TargetPath.Trim().Trim('"')
+                    $curArgs = [string]$sc.Arguments
+
+                    if ($enable) {
+                        $isDirectMatch = [string]::Equals($curTarget, $cleanExe, [System.StringComparison]::OrdinalIgnoreCase)
+                        $isWrappedMatch = ($curTarget -match '(?i)\\UnityMeshVPN\.exe$' -and $curArgs -match '^--launch-proxy\s+\d+\s+\d+\s+"([^"]+)"(?:\s+(.*))?$' -and [string]::Equals($Matches[1], $cleanExe, [System.StringComparison]::OrdinalIgnoreCase))
+                        if (-not $isDirectMatch -and -not $isWrappedMatch) { continue }
+
+                        $origArgs = if ($isWrappedMatch) {
+                            if ($Matches.Count -ge 3 -and $Matches[2]) { $Matches[2].Trim() } else { "" }
+                        } else {
+                            $curArgs.Trim()
+                        }
+                        $desiredArgs = "--launch-proxy $port $httpPort `"$cleanExe`""
+                        if (-not [string]::IsNullOrWhiteSpace($origArgs)) { $desiredArgs += " $origArgs" }
+
+                        if (-not [string]::Equals($curTarget, $guiExe, [System.StringComparison]::OrdinalIgnoreCase) -or $curArgs -ne $desiredArgs) {
+                            $sc.TargetPath = $guiExe
+                            $sc.Arguments = $desiredArgs
+                            if (-not [string]::IsNullOrWhiteSpace($appDir)) { $sc.WorkingDirectory = $appDir }
+                            if (Test-Path -LiteralPath $cleanExe) { $sc.IconLocation = "$cleanExe,0" }
+                            $sc.Save()
+                            Write-DaemonLog "Wrapped shortcut with proxy launcher: $($_.FullName)"
+                        }
+                    } else {
+                        if ($curTarget -match '(?i)\\UnityMeshVPN\.exe$' -and $curArgs -match '^--launch-proxy\s+\d+\s+\d+\s+"([^"]+)"(?:\s+(.*))?$') {
+                            $wrappedTarget = $Matches[1].Trim().Trim('"')
+                            if ([string]::Equals($wrappedTarget, $cleanExe, [System.StringComparison]::OrdinalIgnoreCase)) {
+                                $origArgs = if ($Matches.Count -ge 3 -and $Matches[2]) { $Matches[2].Trim() } else { "" }
+                                $sc.TargetPath = $wrappedTarget
+                                $sc.Arguments = $origArgs
+                                $wDir = [System.IO.Path]::GetDirectoryName($wrappedTarget)
+                                if (-not [string]::IsNullOrWhiteSpace($wDir)) { $sc.WorkingDirectory = $wDir }
+                                if (Test-Path -LiteralPath $wrappedTarget) { $sc.IconLocation = "$wrappedTarget,0" }
+                                $sc.Save()
+                                Write-DaemonLog "Restored shortcut from proxy launcher: $($_.FullName)"
+                            }
+                        }
+                    }
+                } catch {}
+            }
+        }
+    } catch {
+        Write-DaemonLog "WARNING: Proxy shortcut update error for ${exePath}: $_"
+    }
 }
 
 function Update-BrowserShortcuts([string]$exePath, [int]$port, [bool]$enable) {
@@ -967,8 +1076,12 @@ function Apply-BrowserAutoConfig($app) {
     if ($null -eq $app -or [int]$app.port -le 0) { return }
     $spec = Resolve-BrowserSpec ([string]$app.exe) ""
     if ($null -eq $spec) {
-        if ($app.mode -eq "chromium" -or (Test-IsChromiumApp ([string]$app.exe))) {
-            Update-BrowserShortcuts ([string]$app.exe) ([int]$app.port) $true
+        if (-not [bool]$app.builtin) {
+            if ($app.mode -eq "chromium" -or (Test-IsChromiumApp ([string]$app.exe))) {
+                Update-BrowserShortcuts ([string]$app.exe) ([int]$app.port) $true
+            } elseif ($app.mode -eq "proxy_env" -and [int]$app.port -gt 0 -and [int]$app.http_port -gt 0) {
+                Update-ProxyEnvShortcuts ([string]$app.exe) ([int]$app.port) ([int]$app.http_port) $true
+            }
         }
         return
     }
@@ -999,8 +1112,12 @@ function Remove-BrowserAutoConfig($app) {
     if ($null -eq $app) { return }
     $spec = Resolve-BrowserSpec ([string]$app.exe) ""
     if ($null -eq $spec) {
-        if ($app.mode -eq "chromium" -or (Test-IsChromiumApp ([string]$app.exe))) {
-            Update-BrowserShortcuts ([string]$app.exe) 0 $false
+        if (-not [bool]$app.builtin) {
+            if ($app.mode -eq "chromium" -or (Test-IsChromiumApp ([string]$app.exe))) {
+                Update-BrowserShortcuts ([string]$app.exe) 0 $false
+            } elseif ($app.mode -eq "proxy_env") {
+                Update-ProxyEnvShortcuts ([string]$app.exe) 0 0 $false
+            }
         }
         return
     }
@@ -1056,7 +1173,7 @@ function Sync-InstalledBrowsers([switch]$ClearIgnored) {
         Sync-SpotifyPrefs
     }
 
-    # Upgrade existing apps if they match a known browser spec or Chromium layout
+    # Upgrade existing apps if they match a known browser spec, Chromium layout, or empty preset domains
     foreach ($a in $script:state.apps) {
         $sp = Resolve-BrowserSpec ([string]$a.exe) ""
         if ($sp -and $a.mode -ne $sp.mode) {
@@ -1065,6 +1182,14 @@ function Sync-InstalledBrowsers([switch]$ClearIgnored) {
         } elseif (-not $sp -and -not [bool]$a.builtin -and $a.mode -eq "proxy_env" -and (Test-IsChromiumApp ([string]$a.exe))) {
             $a.mode = "chromium"
             $changed = $true
+        }
+        if (-not $sp -and -not [bool]$a.builtin -and [string]::IsNullOrWhiteSpace([string]$a.domains)) {
+            $pr = Resolve-CustomAppPreset ([string]$a.exe)
+            if ($pr -and -not [string]::IsNullOrWhiteSpace([string]$pr.domains)) {
+                $a.domains = [string]$pr.domains
+                $changed = $true
+                Write-DaemonLog "Backfilled preset domains for custom app '$($a.name)'"
+            }
         }
     }
 
@@ -1896,6 +2021,21 @@ function Prepare-SingBoxRuntimeConfig($plan) {
         if ($plan.telegram_on -or $plan.custom_telegram_cidrs) {
             foreach ($c in $script:telegramCidrs) {
                 if ($routeAddrs -notcontains $c) { $routeAddrs += $c }
+            }
+        }
+        if ($plan.domains -contains "spotify.com") {
+            foreach ($spHost in @("ap.spotify.com", "apresolve.spotify.com", "api.spotify.com", "accounts.spotify.com", "login5.spotify.com", "spclient.wg.spotify.com")) {
+                try {
+                    foreach ($addr in [System.Net.Dns]::GetHostAddresses($spHost)) {
+                        if ($addr.AddressFamily -eq [System.Net.Sockets.AddressFamily]::InterNetwork) {
+                            $ipStr = $addr.IPAddressToString
+                            if ($ipStr -and $ipStr -notmatch '^(127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|198\.1[89]\.|0\.)') {
+                                $cidr = "$ipStr/32"
+                                if ($routeAddrs -notcontains $cidr) { $routeAddrs += $cidr }
+                            }
+                        }
+                    }
+                } catch {}
             }
         }
         $routeAddrsJson = Format-JsonStringArray $routeAddrs
