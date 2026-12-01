@@ -2005,6 +2005,58 @@ function Select-WorkingProfile([string]$reason, [bool]$preferDifferent, [bool]$a
     return $false
 }
 
+function Resolve-Ipv4UdpDirect([string]$name, [string]$server, [int]$timeoutMs = 350) {
+    $ips = @()
+    if ([string]::IsNullOrWhiteSpace($name) -or [string]::IsNullOrWhiteSpace($server)) { return $ips }
+    $udp = $null
+    try {
+        $pkt = New-Object System.Collections.Generic.List[byte]
+        $pkt.AddRange([byte[]]@(0x12,0x34, 0x01,0x00, 0x00,0x01, 0x00,0x00, 0x00,0x00, 0x00,0x00))
+        foreach ($lbl in $name.Split('.')) {
+            if ([string]::IsNullOrEmpty($lbl)) { continue }
+            $lb = [System.Text.Encoding]::ASCII.GetBytes($lbl)
+            $pkt.Add([byte]$lb.Length)
+            $pkt.AddRange($lb)
+        }
+        $pkt.AddRange([byte[]]@(0x00, 0x00,0x01, 0x00,0x01))
+        $udp = New-Object System.Net.Sockets.UdpClient
+        $udp.Client.ReceiveTimeout = $timeoutMs
+        $udp.Client.SendTimeout = $timeoutMs
+        [void]$udp.Send($pkt.ToArray(), $pkt.Count, $server, 53)
+        $ep = New-Object System.Net.IPEndPoint([System.Net.IPAddress]::Any, 0)
+        $resp = $udp.Receive([ref]$ep)
+        if ($resp.Length -lt 12) { return $ips }
+        $ancount = ([int]$resp[6] -shl 8) -bor [int]$resp[7]
+        $pos = 12
+        while ($pos -lt $resp.Length -and $resp[$pos] -ne 0) {
+            if (($resp[$pos] -band 0xC0) -eq 0xC0) { $pos += 2; break }
+            $pos += [int]$resp[$pos] + 1
+        }
+        if ($pos -lt $resp.Length -and $resp[$pos] -eq 0) { $pos++ }
+        $pos += 4
+        for ($i = 0; $i -lt $ancount -and ($pos + 12) -le $resp.Length; $i++) {
+            if (($resp[$pos] -band 0xC0) -eq 0xC0) {
+                $pos += 2
+            } else {
+                while ($pos -lt $resp.Length -and $resp[$pos] -ne 0) { $pos += [int]$resp[$pos] + 1 }
+                $pos++
+            }
+            if (($pos + 10) -gt $resp.Length) { break }
+            $rtype = ([int]$resp[$pos] -shl 8) -bor [int]$resp[$pos + 1]
+            $rdlen = ([int]$resp[$pos + 8] -shl 8) -bor [int]$resp[$pos + 9]
+            $pos += 10
+            if ($rtype -eq 1 -and $rdlen -eq 4 -and ($pos + 4) -le $resp.Length) {
+                $ips += "$($resp[$pos]).$($resp[$pos + 1]).$($resp[$pos + 2]).$($resp[$pos + 3])"
+            }
+            $pos += $rdlen
+        }
+    } catch {
+    } finally {
+        if ($null -ne $udp) { try { $udp.Close() } catch {} }
+    }
+    return $ips
+}
+
 function Prepare-SingBoxRuntimeConfig($plan) {
     Refresh-NetCache -Force
     try {
@@ -2024,18 +2076,19 @@ function Prepare-SingBoxRuntimeConfig($plan) {
             }
         }
         if ($plan.domains -contains "spotify.com") {
+            if ($routeAddrs -notcontains "35.186.224.0/24") { $routeAddrs += "35.186.224.0/24" }
             foreach ($spHost in @("ap.spotify.com", "apresolve.spotify.com", "api.spotify.com", "accounts.spotify.com", "login5.spotify.com", "spclient.wg.spotify.com")) {
-                try {
-                    foreach ($addr in [System.Net.Dns]::GetHostAddresses($spHost)) {
-                        if ($addr.AddressFamily -eq [System.Net.Sockets.AddressFamily]::InterNetwork) {
-                            $ipStr = $addr.IPAddressToString
-                            if ($ipStr -and $ipStr -notmatch '^(127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|198\.1[89]\.|0\.)') {
-                                $cidr = "$ipStr/32"
-                                if ($routeAddrs -notcontains $cidr) { $routeAddrs += $cidr }
-                            }
-                        }
+                $resolved = @(Resolve-Ipv4UdpDirect $spHost $dnsIp 350)
+                if ($resolved.Count -eq 0) {
+                    if ($spHost -eq "ap.spotify.com") { break }
+                    continue
+                }
+                foreach ($ipStr in $resolved) {
+                    if ($ipStr -and $ipStr -notmatch '^(127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|198\.1[89]\.|0\.)') {
+                        $cidr = "$ipStr/32"
+                        if ($routeAddrs -notcontains $cidr) { $routeAddrs += $cidr }
                     }
-                } catch {}
+                }
             }
         }
         $routeAddrsJson = Format-JsonStringArray $routeAddrs
