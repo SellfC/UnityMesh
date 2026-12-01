@@ -1854,7 +1854,7 @@ namespace UnityMeshVPNApp
                 {
                     dot.Fill = BrushFromHex("#475569");
                 }
-                else if (app.Mode == "discord_tun" || app.Mode == "telegram_tun")
+                else if (app.Mode == "discord_tun" || app.Mode == "serein_tun" || app.Mode == "telegram_tun")
                 {
                     dot.Fill = (st.TunUp && st.NrptActive) ? BrushFromHex("#22C55E") : BrushFromHex("#F59E0B");
                 }
@@ -1951,6 +1951,11 @@ namespace UnityMeshVPNApp
             {
                 if (!st.VpnEnabled) return "Mini-TUN (VPN выключен)";
                 return (st.TunUp && st.NrptActive) ? "Mini-TUN активен • чат + голос UDP" : "Запуск Mini-TUN...";
+            }
+            if (app.Mode == "serein_tun")
+            {
+                if (!st.VpnEnabled) return "Mini-TUN (VPN выключен)";
+                return (st.TunUp && st.NrptActive) ? "Mini-TUN + WebView2 \u2022 чат + голос UDP" : "Запуск Mini-TUN...";
             }
             if (app.Mode == "telegram_tun")
             {
@@ -2091,7 +2096,7 @@ namespace UnityMeshVPNApp
             _diagText.Text = (enable ? "Включаем VPN для " : "Отключаем VPN для ") + app.Name + "...";
             _diagText.Foreground = BrushFromHex("#FBBF24");
 
-            bool heavy = (app.Mode == "discord_tun" || app.Mode == "telegram_tun" || !string.IsNullOrWhiteSpace(app.Domains));
+            bool heavy = (app.Mode == "discord_tun" || app.Mode == "serein_tun" || app.Mode == "telegram_tun" || !string.IsNullOrWhiteSpace(app.Domains));
             if (heavy)
             {
                 RunActionPost("/apps/toggle", body,

@@ -119,6 +119,17 @@ function New-DefaultApps([bool]$discordEnabled) {
             domains   = ""
         },
         [ordered]@{
+            id        = "serein"
+            name      = "Serein"
+            exe       = "serein.exe"
+            mode      = "serein_tun"
+            port      = 10817
+            http_port = 10818
+            enabled   = $true
+            builtin   = $true
+            domains   = ""
+        },
+        [ordered]@{
             id        = "telegram"
             name      = "Telegram"
             exe       = "Telegram.exe"
@@ -390,7 +401,7 @@ function Load-State {
                 }
                 foreach ($custom in $loaded) {
                     $cLeaf = [System.IO.Path]::GetFileName([string]$custom.exe).ToLowerInvariant()
-                    if (-not $custom.builtin -and ($custom.id -notin @("spotify", "discord", "telegram")) -and ($cLeaf -notin @("telegram.exe", "discord.exe", "spotify.exe"))) {
+                    if (-not $custom.builtin -and ($custom.id -notin @("spotify", "discord", "serein", "telegram")) -and ($cLeaf -notin @("telegram.exe", "discord.exe", "serein.exe", "spotify.exe"))) {
                         $final += $custom
                     }
                 }
@@ -828,13 +839,19 @@ function Sync-InstalledBrowsers([switch]$ClearIgnored) {
 
 function Sync-TelegramWebViewPolicy {
     $wvKey = "HKLM:\SOFTWARE\Policies\Microsoft\Edge\WebView2\AdditionalBrowserArguments"
-    $argVal = "--proxy-server=http://127.0.0.1:10816"
+    $wvMap = @{
+        "Telegram.exe"   = "--proxy-server=http://127.0.0.1:10816"
+        "AyuGram.exe"    = "--proxy-server=http://127.0.0.1:10816"
+        "Kotatogram.exe" = "--proxy-server=http://127.0.0.1:10816"
+        "serein.exe"     = "--proxy-server=http://127.0.0.1:10818"
+    }
     try {
         if (-not (Test-Path -LiteralPath $wvKey)) {
             New-Item -Path $wvKey -Force | Out-Null
         }
         $updated = $false
-        foreach ($exeName in @("Telegram.exe", "AyuGram.exe", "Kotatogram.exe")) {
+        foreach ($exeName in $wvMap.Keys) {
+            $argVal = $wvMap[$exeName]
             $curObj = Get-ItemProperty -LiteralPath $wvKey -Name $exeName -ErrorAction SilentlyContinue
             $curVal = if ($curObj) { [string]$curObj.$exeName } else { "" }
             if ($curVal -ne $argVal) {
@@ -843,7 +860,7 @@ function Sync-TelegramWebViewPolicy {
             }
         }
         if ($updated) {
-            Write-DaemonLog "Synced Edge WebView2 proxy policy for Telegram/AyuGram/Kotatogram -> 127.0.0.1:10816"
+            Write-DaemonLog "Synced Edge WebView2 proxy policy for Telegram/AyuGram/Kotatogram (:10816) and Serein (:10818)"
         }
     } catch {
         Write-DaemonLog "WARNING: Failed syncing Edge WebView2 proxy policy: $_"
@@ -878,20 +895,30 @@ function Parse-DomainInput($val) {
 
 function Get-ActiveTunPlan {
     $disc = Get-AppById "discord"
+    $ser  = Get-AppById "serein"
     $spot = Get-AppById "spotify"
     $tg   = Get-AppById "telegram"
     $discordOn  = ($null -ne $disc -and [bool]$disc.enabled)
+    $sereinOn   = ($null -ne $ser -and [bool]$ser.enabled)
     $spotifyOn  = ($null -ne $spot -and [bool]$spot.enabled)
     $telegramOn = ($null -ne $tg -and [bool]$tg.enabled)
+    $discordSuiteOn = ($discordOn -or $sereinOn)
 
     $domains = @()
     $tunProcs = @()
-    if ($discordOn) {
+    if ($discordSuiteOn) {
         foreach ($d in $script:discordDomains) {
             if ($domains -notcontains $d) { $domains += $d }
         }
-        foreach ($pName in @("Discord.exe", "discord.exe", "DiscordSystemHelper.exe", "DiscordPTB.exe", "DiscordCanary.exe")) {
-            if ($tunProcs -notcontains $pName) { $tunProcs += $pName }
+        if ($discordOn) {
+            foreach ($pName in @("Discord.exe", "discord.exe", "DiscordSystemHelper.exe", "DiscordPTB.exe", "DiscordCanary.exe")) {
+                if ($tunProcs -notcontains $pName) { $tunProcs += $pName }
+            }
+        }
+        if ($sereinOn) {
+            foreach ($pName in @("serein.exe", "Serein.exe")) {
+                if ($tunProcs -notcontains $pName) { $tunProcs += $pName }
+            }
         }
         if ($spotifyOn) {
             foreach ($d in $script:spotifyDomains) {
@@ -927,12 +954,13 @@ function Get-ActiveTunPlan {
     }
     return [ordered]@{
         discord_on     = $discordOn
+        serein_on      = $sereinOn
         spotify_on     = $spotifyOn
         telegram_on    = $telegramOn
         custom_domains = $customDomains
         domains        = $domains
         procs          = $tunProcs
-        need_singbox   = ($discordOn -or $telegramOn -or ($customDomains.Count -gt 0))
+        need_singbox   = ($discordOn -or $sereinOn -or $telegramOn -or ($customDomains.Count -gt 0))
     }
 }
 
@@ -1521,7 +1549,7 @@ function Prepare-SingBoxRuntimeConfig($plan) {
         $domJson = Format-JsonStringArray $plan.domains
 
         $routeAddrs = @("172.20.0.2/32", "198.18.0.0/15")
-        if ($plan.discord_on) {
+        if ($plan.discord_on -or $plan.serein_on) {
             foreach ($c in $script:discordVoiceCidrs) {
                 if ($routeAddrs -notcontains $c) { $routeAddrs += $c }
             }
@@ -1557,7 +1585,7 @@ function Prepare-SingBoxRuntimeConfig($plan) {
             ($routeRules -join ",")
 
         [System.IO.File]::WriteAllText($sbRuntimeCfg, $json, $utf8NoBom)
-        Write-DaemonLog "Prepared sing-box runtime config (dns-local=$dnsIp, domains=$($plan.domains.Count), discord=$($plan.discord_on), telegram=$($plan.telegram_on))"
+        Write-DaemonLog "Prepared sing-box runtime config (dns-local=$dnsIp, domains=$($plan.domains.Count), discord=$($plan.discord_on), serein=$($plan.serein_on), telegram=$($plan.telegram_on))"
         return $sbRuntimeCfg
     } catch {
         Write-DaemonLog "WARNING: Failed to build runtime sing-box config, falling back to static sing-box.json: $_"
@@ -2311,7 +2339,7 @@ function Handle-ControlRequest($client) {
                     }
                 }
                 $hasDomains = (-not [string]::IsNullOrWhiteSpace($app.domains))
-                if ($app.id -eq "discord" -or $app.id -eq "telegram" -or $app.id -eq "spotify" -or $hasDomains) {
+                if ($app.id -eq "discord" -or $app.id -eq "serein" -or $app.id -eq "telegram" -or $app.id -eq "spotify" -or $hasDomains) {
                     Sync-SingBoxAndNrpt
                 }
                 Send-HttpResponse $client 200 "OK" (Get-StatusJson)

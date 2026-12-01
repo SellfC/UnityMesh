@@ -52,7 +52,7 @@ foreach ($pk in @(
 
 $wvKey = "HKLM:\SOFTWARE\Policies\Microsoft\Edge\WebView2\AdditionalBrowserArguments"
 if (Test-Path -LiteralPath $wvKey) {
-    foreach ($tgExe in @("Telegram.exe", "AyuGram.exe", "Kotatogram.exe")) {
+    foreach ($tgExe in @("Telegram.exe", "AyuGram.exe", "Kotatogram.exe", "serein.exe")) {
         $wObj = Get-ItemProperty -LiteralPath $wvKey -Name $tgExe -ErrorAction SilentlyContinue
         if ($wObj -and ([string]$wObj.$tgExe -match '127\.0\.0\.1:108\d\d')) {
             Remove-ItemProperty -LiteralPath $wvKey -Name $tgExe -ErrorAction SilentlyContinue
