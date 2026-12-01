@@ -1323,11 +1323,11 @@ namespace UnityMeshVPNApp
             Grid.SetColumn(_tabHomeBtn, 0);
 
             _tabAppsText = new TextBlock { Text = "Программы", FontSize = 11.4 };
-            _tabAppsBtn = CreateTabButton(_tabAppsText, 2);
+            _tabAppsBtn = CreateTabButton(_tabAppsText, 1);
             Grid.SetColumn(_tabAppsBtn, 2);
 
             _tabSettingsText = new TextBlock { Text = "Настройки", FontSize = 11.4 };
-            _tabSettingsBtn = CreateTabButton(_tabSettingsText, 4);
+            _tabSettingsBtn = CreateTabButton(_tabSettingsText, 2);
             Grid.SetColumn(_tabSettingsBtn, 4);
 
             tabGrid.Children.Add(_tabHomeBtn);
@@ -1888,6 +1888,7 @@ namespace UnityMeshVPNApp
 
         private void SelectTab(int idx)
         {
+            if (idx < 0 || idx > 2) idx = 0;
             _activeTabIndex = idx;
             if (_tabHomePanel != null) _tabHomePanel.Visibility = (idx == 0) ? Visibility.Visible : Visibility.Collapsed;
             if (_tabAppsPanel != null) _tabAppsPanel.Visibility = (idx == 1) ? Visibility.Visible : Visibility.Collapsed;

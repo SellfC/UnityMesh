@@ -63,12 +63,42 @@ function Compare-AppVersions([string]$localVer, [string]$remoteVer) {
     return ($rNorm -ne $lNorm)
 }
 
+function Test-LocalProxyListening([string]$hostIp = "127.0.0.1", [int]$port = 10813, [int]$timeoutMs = 150) {
+    $tcp = $null
+    try {
+        $tcp = New-Object System.Net.Sockets.TcpClient
+        $iar = $tcp.BeginConnect($hostIp, $port, $null, $null)
+        if ($iar.AsyncWaitHandle.WaitOne($timeoutMs, $false)) {
+            $tcp.EndConnect($iar)
+            return $true
+        }
+    } catch {}
+    finally {
+        if ($tcp) {
+            try { $tcp.Close() } catch {}
+        }
+    }
+    return $false
+}
+
+function Get-CurlProxyOrder {
+    if (Test-LocalProxyListening "127.0.0.1" 10813 150) {
+        return @(
+            @{ Args = @("-x", "http://127.0.0.1:10813"); Label = "через VPN-прокси 127.0.0.1:10813"; IsProxy = $true },
+            @{ Args = @(); Label = "напрямую"; IsProxy = $false }
+        )
+    }
+    return @(
+        @{ Args = @(); Label = "напрямую"; IsProxy = $false }
+    )
+}
+
 function Get-RemoteVersion([string]$token) {
     if ([string]::IsNullOrWhiteSpace($token)) { return "" }
     $url = "https://api.github.com/repos/$ghRepo/contents/payload/version.txt?ref=$ghBranch"
-    foreach ($proxyArgs in @(@(), @("-x", "http://127.0.0.1:10813"))) {
+    foreach ($route in @(Get-CurlProxyOrder)) {
         try {
-            $curlArgs = @("-fsSL", "--retry", "1", "--connect-timeout", "10", "--max-time", "15") + $proxyArgs + @(
+            $curlArgs = @("-fsSL", "--retry", "1", "--connect-timeout", "10", "--max-time", "15") + $route.Args + @(
                 "-H", "Accept: application/vnd.github.raw+json",
                 "-H", ("Authorization: Bearer " + $token),
                 "-H", "User-Agent: UnityMeshVPN-Updater",
@@ -163,11 +193,22 @@ if (Test-Path -LiteralPath $workDir) {
 New-Item -ItemType Directory -Force -Path $workDir, $srcDir | Out-Null
 
 $downloaded = $false
-foreach ($proxyArgs in @(@(), @("-x", "http://127.0.0.1:10813"))) {
-    if ($proxyArgs.Count -gt 0) {
-        Write-Host "Прямое скачивание не удалось, пробую через прокси 127.0.0.1:10813..." -ForegroundColor Yellow
+$routes = @(Get-CurlProxyOrder)
+for ($i = 0; $i -lt $routes.Count; $i++) {
+    $route = $routes[$i]
+    if ($i -gt 0) {
+        Write-Host ("Не удалось скачать, пробую " + $route.Label + "...") -ForegroundColor Yellow
+        if (Test-Path -LiteralPath $zipFile) {
+            Remove-Item -LiteralPath $zipFile -Force -ErrorAction SilentlyContinue
+        }
+    } else {
+        Write-Host ("Маршрут загрузки: " + $route.Label) -ForegroundColor DarkGray
     }
-    $curlDlArgs = @("-fL", "--retry", "2", "--connect-timeout", "15") + $proxyArgs + @(
+    $speedArgs = @()
+    if ($i -lt ($routes.Count - 1)) {
+        $speedArgs = @("--speed-limit", "65536", "--speed-time", "15")
+    }
+    $curlDlArgs = @("-fL", "--retry", "2", "--connect-timeout", "15") + $speedArgs + $route.Args + @(
         "-H", "Accept: application/vnd.github+json",
         "-H", ("Authorization: Bearer " + $token),
         "-H", "User-Agent: UnityMeshVPN-Updater",

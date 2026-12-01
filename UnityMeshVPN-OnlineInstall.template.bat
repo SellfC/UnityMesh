@@ -31,7 +31,7 @@ if "%GH_TOKEN%"=="PASTE_YOUR_READONLY_GITHUB_TOKEN_HERE" goto :missing_token
 
 if "%FORCE_UPDATE%"=="0" if exist "%LOCAL_VER_FILE%" (
     echo [0/6] Проверка установленной версии...
-    powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "$ErrorActionPreference='SilentlyContinue'; $lvRaw = (Get-Content -LiteralPath $env:LOCAL_VER_FILE -Raw -Encoding UTF8).Trim().TrimStart('v','V'); if ($lvRaw -match '^\d+\.\d+$') { $lvRaw += '.0' }; $url = ('https://api.github.com/repos/{0}/contents/payload/version.txt?ref={1}' -f $env:GH_REPO, $env:GH_BRANCH); $rvRaw = ''; foreach ($px in @(@(), @('-x','http://127.0.0.1:10813'))) { $cargs = @('-fsSL','--retry','1','--connect-timeout','8','--max-time','12') + $px + @('-H','Accept: application/vnd.github.raw+json','-H',('Authorization: Bearer ' + $env:GH_TOKEN),'-H','User-Agent: UnityMeshVPN-Installer','-H','Cache-Control: no-cache',$url); $out = & curl.exe @cargs 2>$null; if ($LASTEXITCODE -eq 0 -and $out) { $rvRaw = ((@($out) -join '').Trim().TrimStart('v','V')); break } }; if ($rvRaw -match '^\d+\.\d+$') { $rvRaw += '.0' }; [version]$lv = $null; [version]$rv = $null; if ([version]::TryParse($lvRaw, [ref]$lv) -and [version]::TryParse($rvRaw, [ref]$rv)) { if ($lv -ge $rv) { Write-Host ('У вас уже установлена актуальная версия UnityMesh VPN (v' + $lv + '). Обновление не требуется (для переустановки: --force).'); exit 10 } else { Write-Host ('Найдена новая версия: v' + $rv + ' (текущая: v' + $lv + ').') } }"
+    powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "$ErrorActionPreference='SilentlyContinue'; $lvRaw = (Get-Content -LiteralPath $env:LOCAL_VER_FILE -Raw -Encoding UTF8).Trim().TrimStart('v','V'); if ($lvRaw -match '^\d+\.\d+$') { $lvRaw += '.0' }; $url = ('https://api.github.com/repos/{0}/contents/payload/version.txt?ref={1}' -f $env:GH_REPO, $env:GH_BRANCH); $pxUp = $false; try { $t = New-Object System.Net.Sockets.TcpClient; $ar = $t.BeginConnect('127.0.0.1', 10813, $null, $null); if ($ar.AsyncWaitHandle.WaitOne(150, $false)) { $t.EndConnect($ar); $pxUp = $true }; $t.Close() } catch {}; $routes = if ($pxUp) { @(@('-x','http://127.0.0.1:10813'), @()) } else { @(@()) }; $rvRaw = ''; foreach ($px in $routes) { $cargs = @('-fsSL','--retry','1','--connect-timeout','8','--max-time','12') + $px + @('-H','Accept: application/vnd.github.raw+json','-H',('Authorization: Bearer ' + $env:GH_TOKEN),'-H','User-Agent: UnityMeshVPN-Installer','-H','Cache-Control: no-cache',$url); $out = & curl.exe @cargs 2>$null; if ($LASTEXITCODE -eq 0 -and $out) { $rvRaw = ((@($out) -join '').Trim().TrimStart('v','V')); break } }; if ($rvRaw -match '^\d+\.\d+$') { $rvRaw += '.0' }; [version]$lv = $null; [version]$rv = $null; if ([version]::TryParse($lvRaw, [ref]$lv) -and [version]::TryParse($rvRaw, [ref]$rv)) { if ($lv -ge $rv) { Write-Host ('У вас уже установлена актуальная версия UnityMesh VPN (v' + $lv + '). Обновление не требуется (для переустановки: --force).'); exit 10 } else { Write-Host ('Найдена новая версия: v' + $rv + ' (текущая: v' + $lv + ').') } }"
     if errorlevel 10 (
         if "%NO_PAUSE%"=="0" timeout /t 4 >nul
         exit /b 0
@@ -42,11 +42,24 @@ echo [1/6] Скачивание актуальной версии с GitHub (%GH
 powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "if (Test-Path -LiteralPath $env:WORK_DIR) { Remove-Item -LiteralPath $env:WORK_DIR -Recurse -Force -ErrorAction SilentlyContinue }; New-Item -ItemType Directory -Force -Path $env:WORK_DIR, $env:SRC_DIR | Out-Null"
 
 set "API_URL=https://api.github.com/repos/%GH_REPO%/zipball/%GH_BRANCH%"
-curl.exe -fL --retry 2 --connect-timeout 15 -H "Accept: application/vnd.github+json" -H "Authorization: Bearer %GH_TOKEN%" -H "User-Agent: UnityMeshVPN-Installer" "%API_URL%" -o "%ZIP_FILE%"
-if errorlevel 1 (
-    echo Прямое скачивание не удалось, пробую через локальный прокси 127.0.0.1:10813...
-    curl.exe -fL --retry 2 --connect-timeout 15 -x http://127.0.0.1:10813 -H "Accept: application/vnd.github+json" -H "Authorization: Bearer %GH_TOKEN%" -H "User-Agent: UnityMeshVPN-Installer" "%API_URL%" -o "%ZIP_FILE%"
-    if errorlevel 1 goto :download_fail
+powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "try { $t = New-Object System.Net.Sockets.TcpClient; $ar = $t.BeginConnect('127.0.0.1', 10813, $null, $null); $ok = $ar.AsyncWaitHandle.WaitOne(150, $false); if ($ok) { $t.EndConnect($ar); $t.Close(); exit 0 }; $t.Close() } catch {}; exit 1" >nul 2>&1
+if not errorlevel 1 (
+    echo Маршрут загрузки: через VPN-прокси 127.0.0.1:10813
+    curl.exe -fL --retry 1 --connect-timeout 15 --speed-limit 65536 --speed-time 15 -x http://127.0.0.1:10813 -H "Accept: application/vnd.github+json" -H "Authorization: Bearer %GH_TOKEN%" -H "User-Agent: UnityMeshVPN-Installer" "%API_URL%" -o "%ZIP_FILE%"
+    if errorlevel 1 (
+        echo Загрузка через прокси не удалась, пробую напрямую...
+        if exist "%ZIP_FILE%" del /f /q "%ZIP_FILE%" >nul 2>&1
+        curl.exe -fL --retry 2 --connect-timeout 15 -H "Accept: application/vnd.github+json" -H "Authorization: Bearer %GH_TOKEN%" -H "User-Agent: UnityMeshVPN-Installer" "%API_URL%" -o "%ZIP_FILE%"
+        if errorlevel 1 goto :download_fail
+    )
+) else (
+    curl.exe -fL --retry 2 --connect-timeout 15 -H "Accept: application/vnd.github+json" -H "Authorization: Bearer %GH_TOKEN%" -H "User-Agent: UnityMeshVPN-Installer" "%API_URL%" -o "%ZIP_FILE%"
+    if errorlevel 1 (
+        echo Прямое скачивание не удалось, пробую через локальный прокси 127.0.0.1:10813...
+        if exist "%ZIP_FILE%" del /f /q "%ZIP_FILE%" >nul 2>&1
+        curl.exe -fL --retry 2 --connect-timeout 15 -x http://127.0.0.1:10813 -H "Accept: application/vnd.github+json" -H "Authorization: Bearer %GH_TOKEN%" -H "User-Agent: UnityMeshVPN-Installer" "%API_URL%" -o "%ZIP_FILE%"
+        if errorlevel 1 goto :download_fail
+    )
 )
 
 echo.
