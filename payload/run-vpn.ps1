@@ -206,8 +206,7 @@ function New-DefaultApps([bool]$discordEnabled) {
 $script:vpnProfiles = @(
     @{ id = "hop-31280";   label = "Relay :31280 -> :443";   port = 31280; network = "hop_vision"; sni = "unitymesh.bond"; flow = "xtls-rprx-vision" },
     @{ id = "xhttp-8443";  label = "XHTTP :8443";            port = 8443;  network = "xhttp";      sni = "www.kone.com";   flow = "" },
-    @{ id = "vision-2083"; label = "Vision :2083 ya.ru";     port = 2083;  network = "tcp";        sni = "ya.ru";          flow = "xtls-rprx-vision" },
-    @{ id = "vision-443";  label = "Vision :443";            port = 443;   network = "tcp";        sni = "unitymesh.bond"; flow = "xtls-rprx-vision" }
+    @{ id = "vision-2083"; label = "Vision :2083 ya.ru";     port = 2083;  network = "tcp";        sni = "ya.ru";          flow = "xtls-rprx-vision" }
 )
 
 $script:state = [ordered]@{
@@ -1099,7 +1098,7 @@ function Update-GeckoProfiles([string]$geckoRel, [int]$port, [bool]$enable, [boo
             $userJs = Join-Path $_.FullName "user.js"
             $existing = if (Test-Path $userJs) { Get-Content -Path $userJs -Raw -Encoding UTF8 -ErrorAction SilentlyContinue } else { "" }
             if ($null -eq $existing) { $existing = "" }
-            if ($isZenBuiltin -and $enable -and ($existing -match 'network\.proxy\.socks_port",\s*10808')) {
+            if ($isZenBuiltin -and $enable -and ($existing -match 'network\.proxy\.socks_port",\s*10808') -and ($existing -match 'media\.peerconnection\.ice\.proxy_only_if_behind_proxy')) {
                 return
             }
             $cleaned = [regex]::Replace($existing, '(?s)\r?\n?// --- UnityMeshVPN Start ---.*?// --- UnityMeshVPN End ---\r?\n?', '')
@@ -1113,6 +1112,10 @@ function Update-GeckoProfiles([string]$geckoRel, [int]$port, [bool]$enable, [boo
                     "user_pref(`"network.proxy.socks_version`", 5);`r`n" +
                     "user_pref(`"network.proxy.socks_remote_dns`", true);`r`n" +
                     "user_pref(`"network.proxy.no_proxies_on`", `"localhost, 127.0.0.1, 192.168.0.0/16, 10.0.0.0/8`");`r`n" +
+                    "user_pref(`"media.peerconnection.ice.default_address_only`", true);`r`n" +
+                    "user_pref(`"media.peerconnection.ice.no_host`", true);`r`n" +
+                    "user_pref(`"media.peerconnection.ice.proxy_only_if_behind_proxy`", true);`r`n" +
+                    "user_pref(`"network.trr.mode`", 5);`r`n" +
                     "// --- UnityMeshVPN End ---`r`n"
                 $targetContent = $cleaned + $block
                 if ($targetContent -ne $existing) {
@@ -1158,6 +1161,14 @@ function Apply-BrowserAutoConfig($app) {
                 Set-ItemProperty -Path $spec.policy_key -Name "ProxySettings" -Value $desired -Type String -ErrorAction Stop
                 Write-DaemonLog "Set Chromium policy ProxySettings ($($spec.name) -> socks5://127.0.0.1:$($app.port))"
             }
+            $curRtcObj = Get-ItemProperty -Path $spec.policy_key -Name "WebRtcIPHandling" -ErrorAction SilentlyContinue
+            if (-not $curRtcObj -or [string]$curRtcObj.WebRtcIPHandling -ne "disable_non_proxied_udp") {
+                Set-ItemProperty -Path $spec.policy_key -Name "WebRtcIPHandling" -Value "disable_non_proxied_udp" -Type String -ErrorAction SilentlyContinue
+            }
+            $curDohObj = Get-ItemProperty -Path $spec.policy_key -Name "DnsOverHttpsMode" -ErrorAction SilentlyContinue
+            if (-not $curDohObj -or [string]$curDohObj.DnsOverHttpsMode -ne "off") {
+                Set-ItemProperty -Path $spec.policy_key -Name "DnsOverHttpsMode" -Value "off" -Type String -ErrorAction SilentlyContinue
+            }
         } catch {
             Write-DaemonLog "ERROR setting Chromium policy for $($spec.name): $_"
         }
@@ -1187,7 +1198,9 @@ function Remove-BrowserAutoConfig($app) {
             $curObj = Get-ItemProperty -Path $spec.policy_key -Name "ProxySettings" -ErrorAction SilentlyContinue
             if ($curObj -and ([string]$curObj.ProxySettings -match '127\.0\.0\.1:108\d\d')) {
                 Remove-ItemProperty -Path $spec.policy_key -Name "ProxySettings" -ErrorAction SilentlyContinue
-                Write-DaemonLog "Removed Chromium policy ProxySettings for $($spec.name)"
+                Remove-ItemProperty -Path $spec.policy_key -Name "WebRtcIPHandling" -ErrorAction SilentlyContinue
+                Remove-ItemProperty -Path $spec.policy_key -Name "DnsOverHttpsMode" -ErrorAction SilentlyContinue
+                Write-DaemonLog "Removed Chromium policy ProxySettings (+WebRTC/DoH) for $($spec.name)"
             }
         } catch {}
     } elseif ($spec.mode -eq "gecko" -and $app.id -ne "zen") {
@@ -1203,7 +1216,9 @@ function Remove-AllManagedChromiumPolicies {
             $curObj = Get-ItemProperty -Path $pk -Name "ProxySettings" -ErrorAction SilentlyContinue
             if ($curObj -and ([string]$curObj.ProxySettings -match '127\.0\.0\.1:108\d\d')) {
                 Remove-ItemProperty -Path $pk -Name "ProxySettings" -ErrorAction SilentlyContinue
-                Write-DaemonLog "Cleaned ProxySettings policy on shutdown: $pk"
+                Remove-ItemProperty -Path $pk -Name "WebRtcIPHandling" -ErrorAction SilentlyContinue
+                Remove-ItemProperty -Path $pk -Name "DnsOverHttpsMode" -ErrorAction SilentlyContinue
+                Write-DaemonLog "Cleaned ProxySettings (+WebRTC/DoH) policy on shutdown: $pk"
             }
         } catch {}
     }
@@ -1512,6 +1527,7 @@ $script:lastDegradeSwitchAt   = [DateTime]::MinValue
 $script:degradeRttThresholdMs = 350
 $script:degradeStreakRequired = 3
 $script:degradeCooldownSec    = 300
+$script:socksDeadStreak       = 0
 
 $script:geodataLastCheckPath = "$base\geodata-lastcheck.txt"
 $script:geodataReadyDir      = "$logDir\geodata-ready"
@@ -1812,7 +1828,9 @@ function Build-XrayOutboundsForProfile($prof) {
     $fp = if ($rl.fingerprint) { [string]$rl.fingerprint } else { "safari" }
     $hopOb = $baseObj.outbounds | Where-Object { $_.tag -eq "http-hop" } | Select-Object -First 1
     if ($prof.network -eq "hop_vision" -and $null -eq $hopOb) {
-        $prof = $script:vpnProfiles | Where-Object { $_.id -eq "vision-443" } | Select-Object -First 1
+        $fallbackProf = $script:vpnProfiles | Where-Object { $_.id -eq "xhttp-8443" } | Select-Object -First 1
+        if ($null -eq $fallbackProf) { $fallbackProf = $script:vpnProfiles[0] }
+        $prof = $fallbackProf
     }
 
     $srvHost = [string]$vn.address
@@ -1841,7 +1859,7 @@ function Build-XrayOutboundsForProfile($prof) {
             ',"users":[{{"user":"{0}","pass":"{1}"}}]' -f (Escape-JsonAscii ([string]$hopUsr.user)), (Escape-JsonAscii ([string]$hopUsr.pass))
         } else { "" }
         $flowStr = if ($prof.flow) { [string]$prof.flow } else { "xtls-rprx-vision" }
-        $outboundsJson = '[{{"tag":"proxy","protocol":"vless","settings":{{"vnext":[{{"address":"{0}","port":443,"users":[{{"id":"{1}","encryption":"none","flow":"{2}"}}]}}]}},"streamSettings":{{"network":"tcp","security":"reality","realitySettings":{{"fingerprint":"{3}","serverName":"{4}","publicKey":"{5}","shortId":"{6}","spiderX":"{7}"}},"sockopt":{{"dialerProxy":"http-hop"}}}}}},{{"tag":"http-hop","protocol":"http","settings":{{"servers":[{{"address":"{8}","port":{9}{10}}}]}},"streamSettings":{{"sockopt":{{"tcpKeepAliveIdle":15,"tcpKeepAliveInterval":5,"tcpNoDelay":true}}}}}},{{"tag":"direct","protocol":"freedom"}}]' -f `
+        $outboundsJson = '[{{"tag":"proxy","protocol":"vless","settings":{{"vnext":[{{"address":"{0}","port":443,"users":[{{"id":"{1}","encryption":"none","flow":"{2}"}}]}}]}},"streamSettings":{{"network":"tcp","security":"reality","realitySettings":{{"fingerprint":"{3}","serverName":"{4}","publicKey":"{5}","shortId":"{6}","spiderX":"{7}"}},"sockopt":{{"dialerProxy":"http-hop","tcpKeepAliveIdle":15,"tcpKeepAliveInterval":5,"tcpNoDelay":true}}}}}},{{"tag":"http-hop","protocol":"http","settings":{{"servers":[{{"address":"{8}","port":{9}{10}}}]}},"streamSettings":{{"sockopt":{{"tcpKeepAliveIdle":15,"tcpKeepAliveInterval":5,"tcpNoDelay":true}}}}}},{{"tag":"direct","protocol":"freedom"}}]' -f `
             (Escape-JsonAscii $prof.sni),
             (Escape-JsonAscii $u.id),
             (Escape-JsonAscii $flowStr),
@@ -1993,6 +2011,121 @@ function Test-ProfileLive($prof) {
     return $ok
 }
 
+function Select-FastestProfileParallel([array]$candidates, [int]$timeoutMs = 4500) {
+    $validCands = @($candidates | Where-Object { $null -ne $_ })
+    if ($validCands.Count -eq 0) { return $null }
+    if ($validCands.Count -eq 1) {
+        if (Test-ProfileLive $validCands[0]) {
+            return @{ prof = $validCands[0]; rtt = [int]$script:lastLiveProbeRttMs }
+        }
+        return $null
+    }
+
+    $slots = New-Object System.Collections.Generic.List[object]
+    $usedPorts = @{}
+    $winner = $null
+
+    try {
+        foreach ($cand in $validCands) {
+            $probePort = 0
+            for ($pPort = 10898; $pPort -le 10910; $pPort++) {
+                if (-not $usedPorts.ContainsKey($pPort) -and (-not (Test-PortListening $pPort))) {
+                    $usedPorts[$pPort] = $true
+                    $probePort = $pPort
+                    break
+                }
+            }
+            if ($probePort -le 0) { continue }
+
+            $built = Build-XrayOutboundsForProfile $cand
+            if ([string]$built.prof.id -ne [string]$cand.id) { continue }
+
+            $cfgPath = "$logDir\probe_$($cand.id).json"
+            $cfgJson = '{{"log":{{"loglevel":"none"}},"inbounds":[{{"tag":"probe-http","listen":"127.0.0.1","port":{0},"protocol":"http"}}],"outbounds":{1},"routing":{{"domainStrategy":"AsIs","rules":[{{"type":"field","inboundTag":["probe-http"],"outboundTag":"proxy"}}]}} }}' -f `
+                $probePort, $built.outboundsJson
+            [System.IO.File]::WriteAllText($cfgPath, $cfgJson, $utf8NoBom)
+
+            $proc = Start-Process -FilePath $xrayExe `
+                -ArgumentList @("run", "-c", $cfgPath) `
+                -WorkingDirectory $binDir `
+                -WindowStyle Hidden `
+                -PassThru
+
+            $slots.Add(@{
+                prof    = $cand
+                port    = $probePort
+                cfg     = $cfgPath
+                proc    = $proc
+                req     = $null
+                iar     = $null
+                reqAt   = [DateTime]::MinValue
+                failed  = $false
+            })
+        }
+
+        if ($slots.Count -eq 0) { return $null }
+
+        $deadline = (Get-Date).AddMilliseconds($timeoutMs)
+        while ((Get-Date) -lt $deadline -and $null -eq $winner) {
+            $activeCount = 0
+            foreach ($s in $slots) {
+                if ($s.failed) { continue }
+                if ($null -eq $s.proc -or $s.proc.HasExited) {
+                    $s.failed = $true
+                    continue
+                }
+                $activeCount++
+
+                if ($null -eq $s.req) {
+                    if (Test-PortListening $s.port) {
+                        try {
+                            $req = [System.Net.HttpWebRequest]::Create("http://www.gstatic.com/generate_204")
+                            $req.Method = "GET"
+                            $req.Proxy = New-Object System.Net.WebProxy("http://127.0.0.1:$($s.port)")
+                            $req.KeepAlive = $false
+                            $req.AllowAutoRedirect = $false
+                            $req.Timeout = 3500
+                            $req.ReadWriteTimeout = 3500
+                            $s.req = $req
+                            $s.reqAt = Get-Date
+                            $s.iar = $req.BeginGetResponse($null, $null)
+                        } catch {
+                            $s.failed = $true
+                        }
+                    }
+                } elseif ($null -ne $s.iar -and $s.iar.IsCompleted) {
+                    try {
+                        $resp = $s.req.EndGetResponse($s.iar)
+                        if ($null -ne $resp) { $resp.Close() }
+                        $rttMs = [int][Math]::Max(1, [Math]::Round(((Get-Date) - $s.reqAt).TotalMilliseconds))
+                        $winner = @{ prof = $s.prof; rtt = $rttMs }
+                        break
+                    } catch {
+                        $s.failed = $true
+                    }
+                }
+            }
+            if ($null -ne $winner -or $activeCount -eq 0) { break }
+            Start-Sleep -Milliseconds 50
+        }
+    } catch {
+    } finally {
+        foreach ($s in $slots) {
+            if ($null -ne $s.req) {
+                try { $s.req.Abort() } catch {}
+            }
+            if ($null -ne $s.proc -and (-not $s.proc.HasExited)) {
+                Stop-Process -Id $s.proc.Id -Force -ErrorAction SilentlyContinue
+                try { $s.proc.WaitForExit(800) | Out-Null } catch {}
+            }
+            if ($s.cfg -and (Test-Path -LiteralPath $s.cfg)) {
+                Remove-Item -LiteralPath $s.cfg -Force -ErrorAction SilentlyContinue
+            }
+        }
+    }
+    return $winner
+}
+
 function Select-WorkingProfile([string]$reason, [bool]$preferDifferent, [bool]$allowSameFirst = $false) {
     $cur = Get-ActiveProfile
     $pref = [string]$script:state.preferred_profile
@@ -2024,6 +2157,7 @@ function Select-WorkingProfile([string]$reason, [bool]$preferDifferent, [bool]$a
         }
     }
 
+    $memProf = $null
     $candidates = @()
     if ($preferDifferent) {
         if ($allowSameFirst) {
@@ -2038,7 +2172,6 @@ function Select-WorkingProfile([string]$reason, [bool]$preferDifferent, [bool]$a
             }
         }
     } else {
-        $memProf = $null
         $netKey = Get-CurrentNetworkKey
         if (-not [string]::IsNullOrWhiteSpace($netKey) -and $null -ne $script:state.network_profiles -and $script:state.network_profiles.Contains($netKey)) {
             $memId = [string]$script:state.network_profiles[$netKey]
@@ -2057,19 +2190,35 @@ function Select-WorkingProfile([string]$reason, [bool]$preferDifferent, [bool]$a
         }
     }
 
-    foreach ($cand in $candidates) {
-        if (Test-ProfileLive $cand) {
+    if (-not $preferDifferent -and $null -ne $memProf) {
+        if (Test-ProfileLive $memProf) {
             $script:lastProbeRttMs = $script:lastLiveProbeRttMs
-            if ($cand.id -ne $cur.id) {
-                $script:state.active_profile = $cand.id
+            if ($memProf.id -ne $cur.id) {
+                $script:state.active_profile = $memProf.id
                 Save-State
-                Write-DaemonLog "Selected working VPN profile ($($cur.id) -> $($cand.id)): $reason"
+                Write-DaemonLog "Selected remembered VPN profile ($($cur.id) -> $($memProf.id)): $reason"
             } else {
-                Write-DaemonLog "Verified active VPN profile ($($cand.id)): $reason"
+                Write-DaemonLog "Verified remembered VPN profile ($($memProf.id)): $reason"
             }
-            Remember-NetworkProfile $cand.id
+            Remember-NetworkProfile $memProf.id
             return $true
         }
+        $candidates = @($candidates | Where-Object { $_.id -ne $memProf.id })
+    }
+
+    $raceRes = Select-FastestProfileParallel $candidates 4500
+    if ($null -ne $raceRes -and $null -ne $raceRes.prof) {
+        $winProf = $raceRes.prof
+        $script:lastProbeRttMs = [int]$raceRes.rtt
+        if ($winProf.id -ne $cur.id) {
+            $script:state.active_profile = $winProf.id
+            Save-State
+            Write-DaemonLog "Selected fastest VPN profile via parallel race ($($cur.id) -> $($winProf.id), $($raceRes.rtt)ms): $reason"
+        } else {
+            Write-DaemonLog "Verified active VPN profile via parallel race ($($winProf.id), $($raceRes.rtt)ms): $reason"
+        }
+        Remember-NetworkProfile $winProf.id
+        return $true
     }
 
     Write-DaemonLog "WARNING: No working VPN profile found during probe ($reason); keeping $($cur.id)"
@@ -2082,34 +2231,28 @@ function Try-SwitchToFasterProfile([int]$currentRtt) {
     if ($pref -and $pref -ne "auto") { return $false }
 
     $cur = Get-ActiveProfile
-    $bestProf = $null
-    $bestRtt = [int]::MaxValue
-    foreach ($cand in $script:vpnProfiles) {
-        if ($cand.id -eq $cur.id) { continue }
-        $script:lastLiveProbeRttMs = -1
-        if (Test-ProfileLive $cand) {
-            $r = [int]$script:lastLiveProbeRttMs
-            if ($r -gt 0 -and $r -lt $bestRtt) {
-                $bestRtt = $r
-                $bestProf = $cand
-            }
-        }
-    }
+    $alts = @($script:vpnProfiles | Where-Object { $_.id -ne $cur.id })
+    $raceRes = Select-FastestProfileParallel $alts 4500
 
     $maxAllowed = [int][Math]::Round($currentRtt * 0.65)
-    if ($null -ne $bestProf -and $bestRtt -le $maxAllowed -and (($currentRtt - $bestRtt) -ge 80)) {
-        $script:state.active_profile = $bestProf.id
-        Save-State
-        Remember-NetworkProfile $bestProf.id
-        Write-DaemonLog "Smart failover (degraded): $($cur.id) (${currentRtt}ms) -> $($bestProf.id) (${bestRtt}ms)"
-        Start-Xray $true | Out-Null
-        Flush-SystemDnsCache
-        $script:lastProbeRttMs = $bestRtt
-        return $true
+    if ($null -ne $raceRes -and $null -ne $raceRes.prof) {
+        $bestProf = $raceRes.prof
+        $bestRtt = [int]$raceRes.rtt
+        if ($bestRtt -gt 0 -and $bestRtt -le $maxAllowed -and (($currentRtt - $bestRtt) -ge 80)) {
+            $script:state.active_profile = $bestProf.id
+            Save-State
+            Remember-NetworkProfile $bestProf.id
+            Write-DaemonLog "Smart failover (degraded): $($cur.id) (${currentRtt}ms) -> $($bestProf.id) (${bestRtt}ms)"
+            Start-Xray $true | Out-Null
+            Flush-SystemDnsCache
+            $script:lastProbeRttMs = $bestRtt
+            return $true
+        }
+        Write-DaemonLog "Degraded probe (${currentRtt}ms on $($cur.id)): keeping active profile (best alt: $($bestProf.id) ${bestRtt}ms)"
+        return $false
     }
 
-    $bestStr = if ($bestProf) { "$($bestProf.id) ${bestRtt}ms" } else { "none" }
-    Write-DaemonLog "Degraded probe (${currentRtt}ms on $($cur.id)): keeping active profile (best alt: $bestStr)"
+    Write-DaemonLog "Degraded probe (${currentRtt}ms on $($cur.id)): keeping active profile (no faster alternative)"
     return $false
 }
 
@@ -2344,6 +2487,7 @@ function Start-Xray([bool]$vpnOn) {
     $script:xrayMode = $mode
     $script:lastXrayStartedAt = Get-Date
     $script:lastHealthProbeAt = (Get-Date).AddSeconds(-42)
+    $script:socksDeadStreak = 0
     Write-DaemonLog "Started xray.exe PID=$($p.Id) mode=$mode"
 
     $deadline = (Get-Date).AddSeconds(15)
@@ -3362,6 +3506,10 @@ function Handle-ControlRequest($client) {
                 }
                 Send-HttpResponse $client 200 "OK" (Diagnose-AppTraffic $app)
             }
+            "POST /service/repair" {
+                Invoke-SelfHeal -FullRepair
+                Send-HttpResponse $client 200 "OK" (Get-StatusJson)
+            }
             "POST /browsers/rescan" {
                 $added = Sync-InstalledBrowsers -ClearIgnored
                 if ($added) {
@@ -3492,11 +3640,64 @@ function Handle-ControlRequest($client) {
     }
 }
 
+function Invoke-SelfHeal([switch]$FullRepair) {
+    foreach ($reqBin in @($xrayExe, $sbExe, $xrayCfg)) {
+        if (-not (Test-Path -LiteralPath $reqBin)) {
+            Write-DaemonLog "WARNING (self-heal): missing core file $reqBin"
+        }
+    }
+
+    if ([string]::IsNullOrWhiteSpace($script:authToken) -or -not (Test-Path -LiteralPath $tokenPath)) {
+        try {
+            $rngBytes = New-Object byte[] 24
+            $rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
+            $rng.GetBytes($rngBytes)
+            $rng.Dispose()
+            $newTok = (($rngBytes | ForEach-Object { $_.ToString("x2") }) -join "")
+            [System.IO.File]::WriteAllText($tokenPath, $newTok, $utf8NoBom)
+            $script:authToken = $newTok
+            Write-DaemonLog "Self-heal: regenerated missing auth.token"
+        } catch {
+            Write-DaemonLog "WARNING (self-heal): failed regenerating auth.token: $_"
+        }
+    }
+
+    Get-ChildItem -LiteralPath $logDir -Filter "probe*.json" -File -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
+    if (-not $FullRepair) {
+        Remove-DiscordNrpt
+        return
+    }
+
+    Write-DaemonLog "Self-heal FULL REPAIR requested..."
+    $wasEnabled = [bool]$script:vpnEnabled
+    Reset-HealthProbe
+    $script:healthFailCount = 0
+    $script:failoverStreak = 0
+    $script:highRttStreak = 0
+    $script:socksDeadStreak = 0
+    Stop-UnityMeshProcesses
+    Remove-DiscordNrpt
+    foreach ($a in $script:state.apps) {
+        if ([bool]$a.enabled) {
+            Apply-BrowserAutoConfig $a
+        }
+    }
+    Sync-WebViewProxyPolicies
+    Flush-SystemDnsCache
+    if ($wasEnabled) {
+        Enable-Vpn
+    } else {
+        Disable-Vpn
+    }
+    Write-DaemonLog "Self-heal FULL REPAIR finished."
+}
+
 $listener = $null
 try {
     Stop-UnityMeshProcesses
     Start-Sleep -Milliseconds 300
     Load-State
+    Invoke-SelfHeal
     Sync-StartupApprovedState
     Sync-InstalledBrowsers | Out-Null
     Sync-TelegramWebViewPolicy
@@ -3586,7 +3787,19 @@ try {
             if ($null -eq $script:xrayProc -or $script:xrayProc.HasExited) {
                 $ec = if ($script:xrayProc) { $script:xrayProc.ExitCode } else { "null" }
                 Write-DaemonLog "Watchdog: xray.exe stopped (exit=$ec), restarting..."
+                $script:socksDeadStreak = 0
                 Start-Xray $script:vpnEnabled | Out-Null
+            } elseif (((Get-Date) - $script:lastXrayStartedAt).TotalSeconds -ge 20) {
+                if (Test-SocksListening) {
+                    $script:socksDeadStreak = 0
+                } else {
+                    $script:socksDeadStreak++
+                    if ($script:socksDeadStreak -ge 3) {
+                        Write-DaemonLog "Watchdog: xray.exe alive (PID=$($script:xrayProc.Id)) but SOCKS :10808 unresponsive 3x; restarting..."
+                        $script:socksDeadStreak = 0
+                        Start-Xray $script:vpnEnabled | Out-Null
+                    }
+                }
             }
             $plan = Get-ActiveTunPlan
             if ($script:vpnEnabled -and $plan.need_singbox) {

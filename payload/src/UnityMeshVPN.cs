@@ -1235,6 +1235,7 @@ namespace UnityMeshVPNApp
         private WpfButton _copyReportBtn;
         private WpfButton _logsBtn;
         private WpfButton _updateBtn;
+        private WpfButton _repairBtn;
 
         private WinForms.NotifyIcon _trayIcon;
         private WinForms.ToolStripMenuItem _trayToggleItem;
@@ -2120,8 +2121,8 @@ namespace UnityMeshVPNApp
             toolsCard.BorderBrush = BrushFromHex("#1D263A");
             toolsCard.BorderThickness = new Thickness(1);
             toolsCard.CornerRadius = new CornerRadius(11);
-            toolsCard.Padding = new Thickness(11, 9, 11, 9);
-            toolsCard.Margin = new Thickness(0, 9, 0, 0);
+            toolsCard.Padding = new Thickness(11, 8, 11, 8);
+            toolsCard.Margin = new Thickness(0, 7, 0, 0);
 
             StackPanel toolsStack = new StackPanel();
             TextBlock toolsTitle = new TextBlock();
@@ -2129,7 +2130,7 @@ namespace UnityMeshVPNApp
             toolsTitle.Foreground = BrushFromHex("#7C88A1");
             toolsTitle.FontSize = 10.8;
             toolsTitle.FontWeight = FontWeights.SemiBold;
-            toolsTitle.Margin = new Thickness(0, 0, 0, 7);
+            toolsTitle.Margin = new Thickness(0, 0, 0, 6);
             toolsStack.Children.Add(toolsTitle);
 
             Grid utilGrid = new Grid();
@@ -2137,7 +2138,9 @@ namespace UnityMeshVPNApp
             utilGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(7) });
             utilGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
             utilGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-            utilGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(7) });
+            utilGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(6) });
+            utilGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            utilGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(6) });
             utilGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
 
             _copyProxyBtn = CreateCompactBottomButton("Прокси :10813", _flatBtnTemplate);
@@ -2163,10 +2166,18 @@ namespace UnityMeshVPNApp
             Grid.SetRow(_updateBtn, 2);
             Grid.SetColumn(_updateBtn, 2);
 
+            _repairBtn = CreateCompactBottomButton("Починить сеть и службу", _flatBtnTemplate);
+            _repairBtn.ToolTip = "Сбросить зависшие правила NRPT/DNS, политики браузеров и перезапустить VPN-службу";
+            _repairBtn.Click += RepairBtn_Click;
+            Grid.SetRow(_repairBtn, 4);
+            Grid.SetColumn(_repairBtn, 0);
+            Grid.SetColumnSpan(_repairBtn, 3);
+
             utilGrid.Children.Add(_copyProxyBtn);
             utilGrid.Children.Add(_copyReportBtn);
             utilGrid.Children.Add(_logsBtn);
             utilGrid.Children.Add(_updateBtn);
+            utilGrid.Children.Add(_repairBtn);
             toolsStack.Children.Add(utilGrid);
             toolsCard.Child = toolsStack;
             settingsPanel.Children.Add(toolsCard);
@@ -2345,7 +2356,6 @@ namespace UnityMeshVPNApp
             if (pref == "hop-31280") return "Relay :31280 \u25BE";
             if (pref == "xhttp-8443") return "XHTTP :8443 \u25BE";
             if (pref == "vision-2083") return "Vision :2083 \u25BE";
-            if (pref == "vision-443") return "Vision :443 \u25BE";
             return "Авто \u25BE";
         }
 
@@ -2364,8 +2374,7 @@ namespace UnityMeshVPNApp
                 { "auto",        "Авто (приоритет Relay :31280)" },
                 { "hop-31280",   "Только Relay :31280 -> :443" },
                 { "xhttp-8443",  "Только XHTTP :8443" },
-                { "vision-2083", "Только Vision :2083 ya.ru" },
-                { "vision-443",  "Только Vision :443" }
+                { "vision-2083", "Только Vision :2083 ya.ru" }
             };
             for (int i = 0; i < opts.GetLength(0); i++)
             {
@@ -3029,6 +3038,10 @@ namespace UnityMeshVPNApp
                         block.Append("user_pref(\"network.proxy.socks_version\", 5);\r\n");
                         block.Append("user_pref(\"network.proxy.socks_remote_dns\", true);\r\n");
                         block.Append("user_pref(\"network.proxy.no_proxies_on\", \"localhost, 127.0.0.1, 192.168.0.0/16, 10.0.0.0/8\");\r\n");
+                        block.Append("user_pref(\"media.peerconnection.ice.default_address_only\", true);\r\n");
+                        block.Append("user_pref(\"media.peerconnection.ice.no_host\", true);\r\n");
+                        block.Append("user_pref(\"media.peerconnection.ice.proxy_only_if_behind_proxy\", true);\r\n");
+                        block.Append("user_pref(\"network.trr.mode\", 5);\r\n");
                         block.Append("// --- UnityMeshVPN End ---\r\n");
                         File.WriteAllText(userJs, cleaned + block.ToString(), utf8);
                     }
@@ -3633,6 +3646,7 @@ namespace UnityMeshVPNApp
                     _domainsBtn.IsEnabled = false;
                     _domainsBtnText.Text = "Настроить";
                     _reconnectBtn.IsEnabled = false;
+                    if (_repairBtn != null) _repairBtn.IsEnabled = false;
                     _rescanBrowsersBtn.IsEnabled = false;
                     _addAppBtn.IsEnabled = false;
 
@@ -3680,6 +3694,7 @@ namespace UnityMeshVPNApp
                               ((st.CustomProxyDomains != null) ? st.CustomProxyDomains.Count : 0);
             _domainsBtnText.Text = (domRulesCnt > 0) ? ("Настроить (" + domRulesCnt + ")") : "Настроить";
             if (!_reconnectBtn.IsEnabled) _reconnectBtn.IsEnabled = true;
+            if (_repairBtn != null && !_repairBtn.IsEnabled) _repairBtn.IsEnabled = true;
             if (!_rescanBrowsersBtn.IsEnabled) _rescanBrowsersBtn.IsEnabled = true;
             if (!_addAppBtn.IsEnabled) _addAppBtn.IsEnabled = true;
 
@@ -3844,6 +3859,7 @@ namespace UnityMeshVPNApp
             _profileBtn.IsEnabled = false;
             _domainsBtn.IsEnabled = false;
             _reconnectBtn.IsEnabled = false;
+            if (_repairBtn != null) _repairBtn.IsEnabled = false;
             _rescanBrowsersBtn.IsEnabled = false;
             _addAppBtn.IsEnabled = false;
 
@@ -3932,6 +3948,12 @@ namespace UnityMeshVPNApp
         private void ReconnectBtn_Click(object sender, RoutedEventArgs e)
         {
             TriggerReconnect();
+        }
+
+        private void RepairBtn_Click(object sender, RoutedEventArgs e)
+        {
+            if (_lastStatus == null || !_lastStatus.Online || _actionInFlight) return;
+            RunActionPost("/service/repair", null, "Восстановление...", "Сбрасываем NRPT/DNS, политики и перезапускаем службу");
         }
 
         private void DiagBtn_Click(object sender, RoutedEventArgs e)
