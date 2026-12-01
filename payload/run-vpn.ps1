@@ -265,7 +265,7 @@ function Format-AppsJson($appsList) {
     $b = { param([bool]$v) if ($v) { "true" } else { "false" } }
     $parts = @()
     foreach ($a in $appsList) {
-        $parts += ('{{"id":"{0}","name":"{1}","exe":"{2}","mode":"{3}","port":{4},"http_port":{5},"enabled":{6},"builtin":{7},"domains":"{8}"}}' -f `
+        $parts += ('{{"id":"{0}","name":"{1}","exe":"{2}","mode":"{3}","port":{4},"http_port":{5},"enabled":{6},"builtin":{7},"domains":"{8}","extra_cidrs":"{9}"}}' -f `
             (Escape-JsonAscii ([string]$a.id)),
             (Escape-JsonAscii ([string]$a.name)),
             (Escape-JsonAscii ([string]$a.exe)),
@@ -274,7 +274,8 @@ function Format-AppsJson($appsList) {
             ([int]$a.http_port),
             (& $b ([bool]$a.enabled)),
             (& $b ([bool]$a.builtin)),
-            (Escape-JsonAscii ([string]$a.domains)))
+            (Escape-JsonAscii ([string]$a.domains)),
+            (Escape-JsonAscii ([string]$a.extra_cidrs)))
     }
     return "[" + ($parts -join ",") + "]"
 }
@@ -632,15 +633,16 @@ function Load-State {
                 foreach ($item in @($obj.apps)) {
                     if ($null -eq $item -or [string]::IsNullOrWhiteSpace($item.id)) { continue }
                     $loaded += [ordered]@{
-                        id        = [string]$item.id
-                        name      = [string]$item.name
-                        exe       = [string]$item.exe
-                        mode      = if ($item.mode) { [string]$item.mode } else { "proxy_env" }
-                        port      = if ($null -ne $item.port) { [int]$item.port } else { 0 }
-                        http_port = if ($null -ne $item.http_port) { [int]$item.http_port } else { 0 }
-                        enabled   = if ($null -ne $item.enabled) { [bool]$item.enabled } else { $true }
-                        builtin   = if ($null -ne $item.builtin) { [bool]$item.builtin } else { $false }
-                        domains   = if ($null -ne $item.domains) { [string]$item.domains } else { "" }
+                        id          = [string]$item.id
+                        name        = [string]$item.name
+                        exe         = [string]$item.exe
+                        mode        = if ($item.mode) { [string]$item.mode } else { "proxy_env" }
+                        port        = if ($null -ne $item.port) { [int]$item.port } else { 0 }
+                        http_port   = if ($null -ne $item.http_port) { [int]$item.http_port } else { 0 }
+                        enabled     = if ($null -ne $item.enabled) { [bool]$item.enabled } else { $true }
+                        builtin     = if ($null -ne $item.builtin) { [bool]$item.builtin } else { $false }
+                        domains     = if ($null -ne $item.domains) { [string]$item.domains } else { "" }
+                        extra_cidrs = if ($null -ne $item.extra_cidrs) { [string]$item.extra_cidrs } else { "" }
                     }
                 }
                 # Ensure ONLY installed built-ins exist in canonical order
@@ -1463,6 +1465,7 @@ function Get-ActiveTunPlan {
         }
     }
     $customDomains = @()
+    $extraCidrs = @()
     $customDiscordVoice = $false
     $customTelegramCidrs = $false
     foreach ($a in $script:state.apps) {
@@ -1484,7 +1487,17 @@ function Get-ActiveTunPlan {
                     if ($d -eq "telegram.org") { $customTelegramCidrs = $true }
                 }
             }
-            if ($appDoms.Count -gt 0 -or $customDiscordVoice -or $customTelegramCidrs -or ($a.mode -in @("proxy_env", "chromium"))) {
+            $appHasExtraCidrs = $false
+            if (-not [string]::IsNullOrWhiteSpace([string]$a.extra_cidrs)) {
+                foreach ($tok in ([string]$a.extra_cidrs -split '[,;\s]+')) {
+                    $c = $tok.Trim()
+                    if ($c -match '^\d{1,3}(\.\d{1,3}){3}/\d{1,2}$') {
+                        $appHasExtraCidrs = $true
+                        if ($extraCidrs -notcontains $c) { $extraCidrs += $c }
+                    }
+                }
+            }
+            if ($appDoms.Count -gt 0 -or $appHasExtraCidrs -or $customDiscordVoice -or $customTelegramCidrs -or ($a.mode -in @("proxy_env", "chromium"))) {
                 $leaf = [System.IO.Path]::GetFileName([string]$a.exe)
                 if (-not [string]::IsNullOrWhiteSpace($leaf)) {
                     if ($tunProcs -notcontains $leaf) { $tunProcs += $leaf }
@@ -1495,16 +1508,17 @@ function Get-ActiveTunPlan {
         }
     }
     return [ordered]@{
-        discord_on           = $discordOn
-        serein_on            = $sereinOn
-        spotify_on           = $spotifyOn
-        telegram_on          = $telegramOn
-        custom_discord_voice = $customDiscordVoice
+        discord_on            = $discordOn
+        serein_on             = $sereinOn
+        spotify_on            = $spotifyOn
+        telegram_on           = $telegramOn
+        custom_discord_voice  = $customDiscordVoice
         custom_telegram_cidrs = $customTelegramCidrs
-        custom_domains       = $customDomains
-        domains              = $domains
-        procs                = $tunProcs
-        need_singbox         = ($discordOn -or $sereinOn -or $telegramOn -or $customDiscordVoice -or $customTelegramCidrs -or ($customDomains.Count -gt 0))
+        custom_domains        = $customDomains
+        extra_cidrs           = $extraCidrs
+        domains               = $domains
+        procs                 = $tunProcs
+        need_singbox          = ($discordOn -or $sereinOn -or $telegramOn -or $customDiscordVoice -or $customTelegramCidrs -or ($customDomains.Count -gt 0) -or ($extraCidrs.Count -gt 0))
     }
 }
 
@@ -1516,6 +1530,7 @@ $script:connectedAt    = $null
 $script:vpnServerHost  = ""
 $script:vpnServerPort  = 0
 $script:lastXrayStartedAt = [DateTime]::MinValue
+$script:lastWakeAt        = [DateTime]::MinValue
 $script:lastHasNet        = $false
 $script:lastNetFingerprint = ""
 $script:healthProbeReq    = $null
@@ -1529,9 +1544,9 @@ $script:lastProbeRttMs     = -1
 $script:lastLiveProbeRttMs = -1
 $script:highRttStreak      = 0
 $script:lastDegradeSwitchAt   = [DateTime]::MinValue
-$script:degradeRttThresholdMs = 350
+$script:degradeRttThresholdMs = 900
 $script:degradeStreakRequired = 3
-$script:degradeCooldownSec    = 300
+$script:degradeCooldownSec    = 600
 $script:socksDeadStreak       = 0
 
 $script:geodataLastCheckPath = "$base\geodata-lastcheck.txt"
@@ -2243,7 +2258,7 @@ function Try-SwitchToFasterProfile([int]$currentRtt) {
     if ($null -ne $raceRes -and $null -ne $raceRes.prof) {
         $bestProf = $raceRes.prof
         $bestRtt = [int]$raceRes.rtt
-        if ($bestRtt -gt 0 -and $bestRtt -le $maxAllowed -and (($currentRtt - $bestRtt) -ge 80)) {
+        if ($bestRtt -gt 0 -and $bestRtt -le $maxAllowed -and (($currentRtt - $bestRtt) -ge 250)) {
             $script:state.active_profile = $bestProf.id
             Save-State
             Remember-NetworkProfile $bestProf.id
@@ -2333,6 +2348,7 @@ function Prepare-SingBoxRuntimeConfig($plan) {
         }
         if ($plan.domains -contains "spotify.com") {
             if ($routeAddrs -notcontains "35.186.224.0/24") { $routeAddrs += "35.186.224.0/24" }
+            if ($routeAddrs -notcontains "104.199.64.0/22") { $routeAddrs += "104.199.64.0/22" }
             foreach ($spHost in @("ap.spotify.com", "apresolve.spotify.com", "api.spotify.com", "accounts.spotify.com", "login5.spotify.com", "spclient.wg.spotify.com")) {
                 $resolved = @(Resolve-Ipv4UdpDirect $spHost $dnsIp 350)
                 if ($resolved.Count -eq 0) {
@@ -2345,6 +2361,11 @@ function Prepare-SingBoxRuntimeConfig($plan) {
                         if ($routeAddrs -notcontains $cidr) { $routeAddrs += $cidr }
                     }
                 }
+            }
+        }
+        if ($plan.extra_cidrs -and $plan.extra_cidrs.Count -gt 0) {
+            foreach ($ecidr in $plan.extra_cidrs) {
+                if ($routeAddrs -notcontains $ecidr) { $routeAddrs += $ecidr }
             }
         }
         $routeAddrsJson = Format-JsonStringArray $routeAddrs
@@ -2577,8 +2598,8 @@ function Start-HealthProbe {
         $req.Proxy = New-Object System.Net.WebProxy("http://127.0.0.1:10813")
         $req.KeepAlive = $false
         $req.AllowAutoRedirect = $false
-        $req.Timeout = 10000
-        $req.ReadWriteTimeout = 10000
+        $req.Timeout = 5000
+        $req.ReadWriteTimeout = 5000
         $script:healthProbeReq = $req
         $script:healthProbeStartedAt = Get-Date
         $script:healthProbeIar = $req.BeginGetResponse($null, $null)
@@ -2600,7 +2621,7 @@ function Step-HealthProbe {
         } catch {
             $ok = $false
         }
-    } elseif (((Get-Date) - $script:healthProbeStartedAt).TotalSeconds -ge 10) {
+    } elseif (((Get-Date) - $script:healthProbeStartedAt).TotalSeconds -ge 6) {
         $done = $true
         $ok = $false
         try { $script:healthProbeReq.Abort() } catch {}
@@ -2637,18 +2658,16 @@ function Step-HealthProbe {
     }
 
     $script:healthFailCount++
-    if ($script:healthFailCount -ge 2) {
-        $script:lastProbeRttMs = -1
-    }
-    if ($script:healthFailCount -lt 3) {
-        $script:lastHealthProbeAt = (Get-Date).AddSeconds(-48)
+    if ($script:healthFailCount -lt 2) {
+        $script:lastHealthProbeAt = (Get-Date).AddSeconds(-56)
         return
     }
 
-    if ($script:healthFailCount -ge 3) {
-        $cooldownSec = if ($script:failoverStreak -lt $script:vpnProfiles.Count) { 35 } else { 180 }
+    if ($script:healthFailCount -ge 2) {
+        $script:lastProbeRttMs = -1
+        $cooldownSec = if ($script:failoverStreak -lt $script:vpnProfiles.Count) { 20 } else { 180 }
         if (((Get-Date) - $script:lastXrayStartedAt).TotalSeconds -lt $cooldownSec) {
-            $script:lastHealthProbeAt = (Get-Date).AddSeconds(-45)
+            $script:lastHealthProbeAt = (Get-Date).AddSeconds(-55)
             return
         }
         if (Test-VpnServerReachable) {
@@ -2657,6 +2676,7 @@ function Step-HealthProbe {
             if ($found) {
                 $script:failoverStreak = 0
                 Start-Xray $true | Out-Null
+                Flush-SystemDnsCache
             } else {
                 $script:failoverStreak++
             }
@@ -2808,25 +2828,57 @@ function Disable-Vpn {
 }
 
 function Invoke-WakeRecovery([string]$reason) {
+    if (((Get-Date) - $script:lastWakeAt).TotalSeconds -lt 12) {
+        try { [UnityMeshNetWatcher]::ConsumeWake() | Out-Null } catch {}
+        return
+    }
+    $script:lastWakeAt = Get-Date
     Write-DaemonLog "Wake/resume recovery ($reason)..."
     Reset-HealthProbe
     $script:healthFailCount = 0
+    $script:failoverStreak = 0
     $script:highRttStreak = 0
-    Start-Sleep -Milliseconds 900
+    try { [UnityMeshNetWatcher]::ConsumeWake() | Out-Null } catch {}
+    try { [UnityMeshNetWatcher]::ConsumeNetChange(0) | Out-Null } catch {}
+
+    Start-Sleep -Milliseconds 700
+    $netReady = $false
+    $wakeFp = $null
+    $deadline = (Get-Date).AddSeconds(10)
+    while ((Get-Date) -lt $deadline) {
+        $wakeFp = Get-NetFingerprint
+        if ($wakeFp.has_net -and (Test-VpnServerReachable)) {
+            $netReady = $true
+            break
+        }
+        Start-Sleep -Milliseconds 500
+    }
     Refresh-NetCache -Force
-    $wakeFp = Get-NetFingerprint
+
+    if (-not $netReady) {
+        Write-DaemonLog "Wake: Wi-Fi/VPN server not reachable yet after 10s; deferring recovery until network returns."
+        $script:lastHasNet = $false
+        $script:lastNetFingerprint = ""
+        $script:lastHealthProbeAt = (Get-Date).AddSeconds(-52)
+        try { [UnityMeshNetWatcher]::ConsumeWake() | Out-Null } catch {}
+        return
+    }
+
     $script:lastHasNet = $wakeFp.has_net
     $script:lastNetFingerprint = $wakeFp.fingerprint
     $plan = Get-ActiveTunPlan
     if ($script:vpnEnabled) {
         if ($null -eq $script:xrayProc -or $script:xrayProc.HasExited -or (-not (Test-ActiveTunnelFast))) {
-            $null = Select-WorkingProfile $reason $false
+            $found = Select-WorkingProfile $reason $false
             Start-Xray $true | Out-Null
+            if (-not $found) {
+                $script:lastHealthProbeAt = (Get-Date).AddSeconds(-55)
+            }
         } else {
             Write-DaemonLog "Active xray tunnel survived sleep; keeping PID=$($script:xrayProc.Id)."
         }
         if ($plan.need_singbox) {
-            if (-not $script:cachedTunUp -or ($script:cachedLocalDns -and $script:cachedLocalDns -ne $script:activeSingBoxLocalDns)) {
+            if (-not $script:cachedTunUp -or $null -eq $script:sbProc -or $script:sbProc.HasExited -or ($script:cachedLocalDns -and $script:cachedLocalDns -ne $script:activeSingBoxLocalDns)) {
                 Sync-SingBoxAndNrpt
             } else {
                 Enforce-DiscordTunClean
@@ -2836,6 +2888,8 @@ function Invoke-WakeRecovery([string]$reason) {
             Flush-SystemDnsCache
         }
     }
+    try { [UnityMeshNetWatcher]::ConsumeWake() | Out-Null } catch {}
+    try { [UnityMeshNetWatcher]::ConsumeNetChange(0) | Out-Null } catch {}
 }
 
 function Invoke-NetChangeRecovery([string]$reason, $fp) {
@@ -2847,10 +2901,13 @@ function Invoke-NetChangeRecovery([string]$reason, $fp) {
         $script:healthFailCount = 0
         $script:failoverStreak = 0
         $script:highRttStreak = 0
-        $null = Select-WorkingProfile $reason $false
+        $found = Select-WorkingProfile $reason $false
         Start-Xray $true | Out-Null
+        if (-not $found) {
+            $script:lastHealthProbeAt = (Get-Date).AddSeconds(-55)
+        }
         if ($plan.need_singbox) {
-            if (-not $script:cachedTunUp -or ($script:cachedLocalDns -and $script:cachedLocalDns -ne $script:activeSingBoxLocalDns)) {
+            if (-not $script:cachedTunUp -or $null -eq $script:sbProc -or $script:sbProc.HasExited -or ($script:cachedLocalDns -and $script:cachedLocalDns -ne $script:activeSingBoxLocalDns)) {
                 Sync-SingBoxAndNrpt
             } else {
                 Enforce-DiscordTunClean
@@ -2864,7 +2921,8 @@ function Invoke-NetChangeRecovery([string]$reason, $fp) {
 
 function Start-GeodataAutoUpdateIfDue {
     if (-not $script:vpnEnabled -or -not $script:lastHasNet -or $null -eq $script:connectedAt) { return }
-    if (((Get-Date) - $script:connectedAt).TotalSeconds -lt 120) { return }
+    if (((Get-Date) - $script:connectedAt).TotalSeconds -lt 300) { return }
+    if (((Get-Date) - $script:lastWakeAt).TotalSeconds -lt 300) { return }
     if ($null -ne $script:geodataWorkerProc -and (-not $script:geodataWorkerProc.HasExited)) { return }
 
     $due = $true
@@ -2981,6 +3039,7 @@ try {
 function Apply-PendingGeodataUpdate {
     $flagPath = Join-Path $script:geodataReadyDir "ready.flag"
     if (-not (Test-Path -LiteralPath $flagPath)) { return }
+    if (((Get-Date) - $script:lastWakeAt).TotalSeconds -lt 300 -or ((Get-Date) - $script:lastXrayStartedAt).TotalSeconds -lt 120) { return }
 
     Write-DaemonLog "Applying validated geodata update..."
     $applied = @()
@@ -3119,8 +3178,8 @@ function Diagnose-AppTraffic($app) {
     if ($viaProxy -gt 0 -or $viaTun -gt 0) {
         if ($direct -gt 0 -and -not $isTunApp) {
             $status = "warn"
-            $summary = "Часть соединений идёт через VPN ($viaProxy/$viaTun), но найдено $direct прямых."
-            $hint = "Закройте все окна программы (включая фон в трее) и запустите её заново через кнопку ▶."
+            $summary = "Часть идёт через VPN (прокси: $viaProxy, Mini-TUN: $viaTun), но ещё $direct напрямую."
+            $hint = "Старые сокеты остались в обход VPN до обновления маршрутов. Нажмите «Починить» ниже."
         } else {
             $status = "ok"
             $summary = "Трафик программы идёт через VPN (прокси: $viaProxy, Mini-TUN: $viaTun)."
@@ -3130,13 +3189,13 @@ function Diagnose-AppTraffic($app) {
         $status = "warn"
         $summary = "Все $direct активных соединений идут НАПРЯМУЮ в обход VPN!"
         if ($mode -in @("chromium_policy", "gecko")) {
-            $hint = "Полностью закройте браузер (проверьте фон в трее) и откройте заново — либо добавьте домены сайта в «Исключения»."
+            $hint = "Нажмите «Починить» — мы закроем фоновые процессы браузера, обновим политики/DNS и перезапустим его."
         } elseif ($mode -in @("chromium", "chromium_lnk")) {
-            $hint = "Закройте все окна программы и запускайте её с обновлённого ярлыка или кнопкой ▶ (флаги --proxy-server)."
+            $hint = "Нажмите «Починить» — мы перезапустим программу с прокси-флагами --proxy-server и очистим DNS."
         } elseif ($isTunApp) {
-            $hint = "Проверьте, активны ли Mini-TUN и NRPT, и перезапустите программу (после отключения прямых CDN/голоса часть сокетов может идти напрямую — это нормально)."
+            $hint = "Проверьте Mini-TUN и NRPT или нажмите «Починить» для перезапуска клиента через туннель."
         } else {
-            $hint = "Программа игнорирует системный прокси: запускайте её кнопкой ▶ (--launch-proxy) или добавьте её домены в карточку программы для Mini-TUN."
+            $hint = "Нажмите «Починить» — мы добавим маршруты для прямых IP в Mini-TUN и перезапустим программу с прокси."
         }
     } else {
         $status = "idle"
@@ -3148,6 +3207,182 @@ function Diagnose-AppTraffic($app) {
         (Escape-JsonAscii $status), (Escape-JsonAscii $appName), (Escape-JsonAscii $mode), $appPort, $pids.Count,
         $viaProxy, $viaTun, $direct, $udpCount, (Escape-JsonAscii $summary), (Escape-JsonAscii $hint),
         (Format-JsonStringArray $directSamples.ToArray()))
+}
+
+function Test-Ipv4InCidr([string]$ipStr, [string]$cidr) {
+    try {
+        $parts = $cidr.Split('/')
+        if ($parts.Length -ne 2) { return $false }
+        $prefix = [int]$parts[1]
+        if ($prefix -lt 0 -or $prefix -gt 32) { return $false }
+        [System.Net.IPAddress]$ipObj = $null
+        [System.Net.IPAddress]$netObj = $null
+        if (-not [System.Net.IPAddress]::TryParse($ipStr, [ref]$ipObj)) { return $false }
+        if (-not [System.Net.IPAddress]::TryParse($parts[0], [ref]$netObj)) { return $false }
+        $ib = $ipObj.GetAddressBytes()
+        $nb = $netObj.GetAddressBytes()
+        if ($ib.Length -ne 4 -or $nb.Length -ne 4) { return $false }
+        [int64]$ipU = ([int64]$ib[0] -shl 24) -bor ([int64]$ib[1] -shl 16) -bor ([int64]$ib[2] -shl 8) -bor [int64]$ib[3]
+        [int64]$netU = ([int64]$nb[0] -shl 24) -bor ([int64]$nb[1] -shl 16) -bor ([int64]$nb[2] -shl 8) -bor [int64]$nb[3]
+        [int64]$mask = if ($prefix -eq 0) { [int64]0 } else { (([int64]0xFFFFFFFFL) -shl (32 - $prefix)) -band [int64]0xFFFFFFFFL }
+        return (($ipU -band $mask) -eq ($netU -band $mask))
+    } catch {
+        return $false
+    }
+}
+
+function Invoke-AppAutoFix($app) {
+    $appName = [string]$app.name
+    $mode = [string]$app.mode
+    $appPort = [int]$app.port
+    $appHttpPort = [int]$app.http_port
+    $exePath = [string]$app.exe
+    $exeLeaf = if ([string]::IsNullOrWhiteSpace($exePath)) { "" } else { [System.IO.Path]::GetFileName($exePath).ToLowerInvariant() }
+
+    $stateDirty = $false
+    if (-not $script:vpnEnabled) {
+        Enable-Vpn
+    }
+    if (-not [bool]$app.enabled) {
+        $app.enabled = $true
+        if ($app.id -eq "discord") { $script:state.discord_tun_enabled = $true }
+        $stateDirty = $true
+        if ([int]$app.port -gt 0) {
+            if (-not (Hot-UpdateXrayRouting)) {
+                Start-Xray $true | Out-Null
+            }
+        }
+    }
+
+    $procs = @()
+    $resolvedExe = ""
+    if (-not [string]::IsNullOrWhiteSpace($exeLeaf)) {
+        try {
+            $procs = @(Get-CimInstance Win32_Process -Filter ("Name='" + $exeLeaf.Replace("'", "''") + "'") -ErrorAction SilentlyContinue)
+            if (-not [string]::IsNullOrWhiteSpace($exePath) -and $procs.Count -gt 1) {
+                $exact = @($procs | Where-Object { $_.ExecutablePath -and ($_.ExecutablePath.ToLowerInvariant() -eq $exePath.ToLowerInvariant()) })
+                if ($exact.Count -gt 0) { $procs = $exact }
+            }
+            foreach ($pr in $procs) {
+                if ([string]::IsNullOrWhiteSpace($resolvedExe) -and $pr.ExecutablePath -and (Test-Path -LiteralPath ([string]$pr.ExecutablePath) -PathType Leaf)) {
+                    $resolvedExe = [string]$pr.ExecutablePath
+                }
+            }
+        } catch {}
+    }
+    $pids = @($procs | ForEach-Object { [int]$_.ProcessId } | Where-Object { $_ -gt 0 })
+
+    $addedCidrs = New-Object System.Collections.Generic.List[string]
+    if (-not [bool]$app.builtin -and ($mode -in @("proxy_env", "chromium")) -and $pids.Count -gt 0) {
+        $existingRoutes = @()
+        try {
+            $existingRoutes = @(Get-NetRoute -InterfaceAlias "unitymesh-discord" -AddressFamily IPv4 -ErrorAction SilentlyContinue | ForEach-Object { [string]$_.DestinationPrefix })
+        } catch {}
+        $currentExtra = New-Object System.Collections.Generic.List[string]
+        if (-not [string]::IsNullOrWhiteSpace([string]$app.extra_cidrs)) {
+            foreach ($tok in ([string]$app.extra_cidrs -split '[,;\s]+')) {
+                $c = $tok.Trim()
+                if ($c -match '^\d{1,3}(\.\d{1,3}){3}/\d{1,2}$' -and ($currentExtra -notcontains $c)) {
+                    $currentExtra.Add($c)
+                }
+            }
+        }
+
+        try {
+            $conns = @(Get-NetTCPConnection -OwningProcess $pids -ErrorAction SilentlyContinue)
+            foreach ($c in $conns) {
+                $stStr = [string]$c.State
+                if ($stStr -eq "Listen" -or $stStr -eq "Bound") { continue }
+                $remIp = [string]$c.RemoteAddress
+                $remPort = [int]$c.RemotePort
+                $locIp = [string]$c.LocalAddress
+                if ($remIp -notmatch '^\d{1,3}(\.\d{1,3}){3}$') { continue }
+                if ($locIp -eq "172.20.0.1") { continue }
+                if ($remIp -match '^(127\.|10\.|192\.168\.|169\.254\.|0\.|198\.1[89]\.)') { continue }
+                if ($remIp -match '^172\.(1[6-9]|2\d|3[01])\.') { continue }
+
+                $covered = $false
+                foreach ($er in $existingRoutes) {
+                    if (Test-Ipv4InCidr $remIp $er) { $covered = $true; break }
+                }
+                if (-not $covered) {
+                    foreach ($ce in $currentExtra) {
+                        if (Test-Ipv4InCidr $remIp $ce) { $covered = $true; break }
+                    }
+                }
+                if (-not $covered -and $currentExtra.Count -lt 16) {
+                    $octs = $remIp.Split('.')
+                    $subnet24 = "$($octs[0]).$($octs[1]).$($octs[2]).0/24"
+                    if ($currentExtra -notcontains $subnet24) {
+                        $currentExtra.Add($subnet24)
+                        $addedCidrs.Add($subnet24)
+                    }
+                }
+            }
+        } catch {}
+
+        if ($addedCidrs.Count -gt 0) {
+            $app.extra_cidrs = ($currentExtra -join ", ")
+            $stateDirty = $true
+            Write-DaemonLog "AutoFix learned CIDRs for '$appName': $($addedCidrs -join ', ')"
+        }
+    }
+
+    if ($stateDirty) {
+        Save-State
+    }
+
+    Apply-BrowserAutoConfig $app
+    Sync-WebViewProxyPolicies
+    if ($addedCidrs.Count -gt 0 -or $stateDirty) {
+        Sync-SingBoxAndNrpt
+    }
+    Flush-SystemDnsCache
+
+    $killedCount = 0
+    if ($pids.Count -gt 0) {
+        foreach ($procId in $pids) {
+            try {
+                Stop-Process -Id $procId -Force -ErrorAction SilentlyContinue
+                $killedCount++
+            } catch {}
+        }
+        $waitDeadline = (Get-Date).AddMilliseconds(1500)
+        while ((Get-Date) -lt $waitDeadline) {
+            $stillAlive = $false
+            foreach ($procId in $pids) {
+                if (Get-Process -Id $procId -ErrorAction SilentlyContinue) {
+                    $stillAlive = $true
+                    break
+                }
+            }
+            if (-not $stillAlive) { break }
+            Start-Sleep -Milliseconds 100
+        }
+    }
+
+    $launchExe = ""
+    if (-not [string]::IsNullOrWhiteSpace($exePath) -and (Test-Path -LiteralPath $exePath -PathType Leaf)) {
+        $launchExe = $exePath
+    } elseif (-not [string]::IsNullOrWhiteSpace($resolvedExe)) {
+        $launchExe = $resolvedExe
+    }
+
+    $relaunch = (-not [string]::IsNullOrWhiteSpace($launchExe))
+    $msg = "Готово: закрыто процессов=$killedCount"
+    if ($addedCidrs.Count -gt 0) { $msg += ", добавлено подсетей=$($addedCidrs.Count)" }
+    if ($relaunch) { $msg += ", перезапуск..." }
+
+    Write-DaemonLog "AutoFix app='$appName' killed=$killedCount addedCidrs=$($addedCidrs.Count) relaunch=$relaunch exe='$launchExe'"
+    return ('{{"ok":true,"relaunch":{0},"exe":"{1}","mode":"{2}","port":{3},"http_port":{4},"killed":{5},"added_cidrs":{6},"message":"{7}"}}' -f `
+        (if ($relaunch) { "true" } else { "false" }),
+        (Escape-JsonAscii $launchExe),
+        (Escape-JsonAscii $mode),
+        $appPort,
+        $appHttpPort,
+        $killedCount,
+        (Format-JsonStringArray $addedCidrs.ToArray()),
+        (Escape-JsonAscii $msg))
 }
 
 function Allocate-CustomPort {
@@ -3511,6 +3746,15 @@ function Handle-ControlRequest($client) {
                 }
                 Send-HttpResponse $client 200 "OK" (Diagnose-AppTraffic $app)
             }
+            "POST /apps/autofix" {
+                $payload = $req.body | ConvertFrom-Json
+                $app = Get-AppById ([string]$payload.id)
+                if ($null -eq $app) {
+                    Send-HttpResponse $client 404 "Not Found" '{"error":"app_not_found"}'
+                    return
+                }
+                Send-HttpResponse $client 200 "OK" (Invoke-AppAutoFix $app)
+            }
             "POST /service/repair" {
                 Invoke-SelfHeal -FullRepair
                 Send-HttpResponse $client 200 "OK" (Get-StatusJson)
@@ -3594,9 +3838,10 @@ function Handle-ControlRequest($client) {
                     mode      = $mode
                     port      = $port
                     http_port = $httpPort
-                    enabled   = $true
-                    builtin   = $false
-                    domains   = $cleanDoms
+                    enabled     = $true
+                    builtin     = $false
+                    domains     = $cleanDoms
+                    extra_cidrs = ""
                 }
                 $script:state.apps = @($script:state.apps) + @($newApp)
                 Save-State
@@ -3756,10 +4001,14 @@ try {
 
         if ($wakeEvt) {
             Invoke-WakeRecovery "system PowerMode Resume event"
+            $lastLoopTick = Get-Date
+            $lastUnbiasedSec = Get-UnbiasedSeconds
         } elseif ($netEvt) {
             $fpEvt = Get-NetFingerprint
             if ($script:vpnEnabled -and $fpEvt.has_net -and ((-not $script:lastHasNet) -or ($fpEvt.fingerprint -ne $script:lastNetFingerprint))) {
                 Invoke-NetChangeRecovery "system NetworkChange event" $fpEvt
+                $lastLoopTick = Get-Date
+                $lastUnbiasedSec = Get-UnbiasedSeconds
             }
             $script:lastHasNet = $fpEvt.has_net
             $script:lastNetFingerprint = $fpEvt.fingerprint

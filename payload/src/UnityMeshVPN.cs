@@ -849,12 +849,15 @@ namespace UnityMeshVPNApp
         private TextBlock _hintText;
         private TextBlock _samplesLbl;
         private TextBlock _samplesText;
+        private WpfButton _fixBtn;
         private WpfButton _refreshBtn;
         private Func<AppDiagResult> _onRefresh;
+        private Func<AppDiagResult> _onAutoFix;
 
-        public AppDiagDialog(Window owner, AppDiagResult initial, ControlTemplate flatBtnTemplate, Func<AppDiagResult> onRefresh)
+        public AppDiagDialog(Window owner, AppDiagResult initial, ControlTemplate flatBtnTemplate, Func<AppDiagResult> onRefresh, Func<AppDiagResult> onAutoFix)
         {
             _onRefresh = onRefresh;
+            _onAutoFix = onAutoFix;
             this.Owner = owner;
             this.Title = "Диагностика приложения";
             this.Width = 416;
@@ -992,6 +995,18 @@ namespace UnityMeshVPNApp
             _samplesText.Margin = new Thickness(0, 0, 0, 10);
             stack.Children.Add(_samplesText);
 
+            _fixBtn = new WpfButton();
+            _fixBtn.Template = flatBtnTemplate;
+            _fixBtn.Content = new TextBlock { Text = "Починить и перезапустить через VPN", Foreground = MainWindow.BrushFromHex("#DCFCE7"), FontSize = 12, FontWeight = FontWeights.SemiBold };
+            _fixBtn.Background = MainWindow.BrushFromHex("#15402B");
+            _fixBtn.BorderBrush = MainWindow.BrushFromHex("#22C55E");
+            _fixBtn.BorderThickness = new Thickness(1);
+            _fixBtn.Padding = new Thickness(10, 8, 10, 8);
+            _fixBtn.Margin = new Thickness(0, 0, 0, 8);
+            _fixBtn.Cursor = System.Windows.Input.Cursors.Hand;
+            _fixBtn.Click += FixBtn_Click;
+            stack.Children.Add(_fixBtn);
+
             Grid btnGrid = new Grid();
             btnGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
             btnGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(8) });
@@ -1123,19 +1138,29 @@ namespace UnityMeshVPNApp
                 _samplesLbl.Visibility = Visibility.Collapsed;
                 _samplesText.Visibility = Visibility.Collapsed;
             }
+
+            bool showFix = (_onAutoFix != null && r.Ok && (r.Status == "warn" || r.Status == "off" || r.Direct > 0));
+            _fixBtn.Visibility = showFix ? Visibility.Visible : Visibility.Collapsed;
         }
 
-        private void RefreshBtn_Click(object sender, RoutedEventArgs e)
+        private void FixBtn_Click(object sender, RoutedEventArgs e)
         {
-            if (_onRefresh == null) return;
+            if (_onAutoFix == null) return;
+            _fixBtn.IsEnabled = false;
             _refreshBtn.IsEnabled = false;
+            _statusBadge.Background = MainWindow.BrushFromHex("#132033");
+            _statusBadge.BorderBrush = MainWindow.BrushFromHex("#38BDF8");
+            _statusBadgeText.Text = "Чиним маршруты и перезапускаем программу...";
+            _statusBadgeText.Foreground = MainWindow.BrushFromHex("#7DD3FC");
+
             Task.Factory.StartNew(delegate()
             {
-                return _onRefresh();
+                return _onAutoFix();
             }).ContinueWith(delegate(Task<AppDiagResult> t)
             {
                 this.Dispatcher.BeginInvoke(new Action(delegate()
                 {
+                    _fixBtn.IsEnabled = true;
                     _refreshBtn.IsEnabled = true;
                     if (t.Exception == null && t.Result != null)
                     {
@@ -1144,6 +1169,40 @@ namespace UnityMeshVPNApp
                 }));
             });
         }
+
+        private void RefreshBtn_Click(object sender, RoutedEventArgs e)
+        {
+            if (_onRefresh == null) return;
+            _refreshBtn.IsEnabled = false;
+            if (_fixBtn != null) _fixBtn.IsEnabled = false;
+            Task.Factory.StartNew(delegate()
+            {
+                return _onRefresh();
+            }).ContinueWith(delegate(Task<AppDiagResult> t)
+            {
+                this.Dispatcher.BeginInvoke(new Action(delegate()
+                {
+                    _refreshBtn.IsEnabled = true;
+                    if (_fixBtn != null) _fixBtn.IsEnabled = true;
+                    if (t.Exception == null && t.Result != null)
+                    {
+                        ApplyDiagResult(t.Result);
+                    }
+                }));
+            });
+        }
+    }
+
+    public class AppAutoFixResult
+    {
+        public bool Ok;
+        public bool Relaunch;
+        public string Exe = "";
+        public string Mode = "";
+        public int Port;
+        public int HttpPort;
+        public int Killed;
+        public string Message = "";
     }
 
     public class MainWindow : Window
@@ -2890,6 +2949,48 @@ namespace UnityMeshVPNApp
             });
         }
 
+        private static void LaunchAppProcess(string exePath, string mode, int port, int httpPort)
+        {
+            ProcessStartInfo psi = new ProcessStartInfo();
+            psi.FileName = exePath;
+            string wd = System.IO.Path.GetDirectoryName(exePath);
+            if (!string.IsNullOrEmpty(wd) && Directory.Exists(wd))
+            {
+                psi.WorkingDirectory = wd;
+            }
+
+            if (mode == "proxy_env" || mode == "chromium" || mode == "chromium_lnk")
+            {
+                psi.UseShellExecute = false;
+                if (port > 0)
+                {
+                    string sp = "socks5h://127.0.0.1:" + port;
+                    psi.EnvironmentVariables["ALL_PROXY"] = sp;
+                    psi.EnvironmentVariables["all_proxy"] = sp;
+                }
+                if (httpPort > 0)
+                {
+                    string hp = "http://127.0.0.1:" + httpPort;
+                    psi.EnvironmentVariables["HTTP_PROXY"] = hp;
+                    psi.EnvironmentVariables["http_proxy"] = hp;
+                    psi.EnvironmentVariables["HTTPS_PROXY"] = hp;
+                    psi.EnvironmentVariables["https_proxy"] = hp;
+                }
+                psi.EnvironmentVariables["NO_PROXY"] = "localhost,127.0.0.1,192.168.0.0/16,10.0.0.0/8,172.16.0.0/12";
+                psi.EnvironmentVariables["no_proxy"] = "localhost,127.0.0.1,192.168.0.0/16,10.0.0.0/8,172.16.0.0/12";
+
+                if ((mode == "chromium" || mode == "chromium_lnk") && port > 0)
+                {
+                    psi.Arguments = "--proxy-server=\"socks5://127.0.0.1:" + port + "\" --host-resolver-rules=\"MAP * ~NOTFOUND , EXCLUDE 127.0.0.1\"";
+                }
+            }
+            else
+            {
+                psi.UseShellExecute = true;
+            }
+            Process.Start(psi);
+        }
+
         private void LaunchCustomApp(AppEntry app)
         {
             if (string.IsNullOrEmpty(app.Exe)) return;
@@ -2910,34 +3011,7 @@ namespace UnityMeshVPNApp
                 }
                 catch { }
 
-                ProcessStartInfo psi = new ProcessStartInfo();
-                psi.FileName = app.Exe;
-                psi.WorkingDirectory = System.IO.Path.GetDirectoryName(app.Exe);
-                psi.UseShellExecute = false;
-
-                if (app.Port > 0)
-                {
-                    string sp = "socks5h://127.0.0.1:" + app.Port;
-                    psi.EnvironmentVariables["ALL_PROXY"] = sp;
-                    psi.EnvironmentVariables["all_proxy"] = sp;
-                }
-                if (app.HttpPort > 0)
-                {
-                    string hp = "http://127.0.0.1:" + app.HttpPort;
-                    psi.EnvironmentVariables["HTTP_PROXY"] = hp;
-                    psi.EnvironmentVariables["http_proxy"] = hp;
-                    psi.EnvironmentVariables["HTTPS_PROXY"] = hp;
-                    psi.EnvironmentVariables["https_proxy"] = hp;
-                }
-                psi.EnvironmentVariables["NO_PROXY"] = "localhost,127.0.0.1,192.168.0.0/16,10.0.0.0/8,172.16.0.0/12";
-                psi.EnvironmentVariables["no_proxy"] = "localhost,127.0.0.1,192.168.0.0/16,10.0.0.0/8,172.16.0.0/12";
-
-                if ((app.Mode == "chromium" || app.Mode == "chromium_lnk") && app.Port > 0)
-                {
-                    psi.Arguments = "--proxy-server=\"socks5://127.0.0.1:" + app.Port + "\" --host-resolver-rules=\"MAP * ~NOTFOUND , EXCLUDE 127.0.0.1\"";
-                }
-
-                Process.Start(psi);
+                LaunchAppProcess(app.Exe, app.Mode, app.Port, app.HttpPort);
 
                 if ((app.Mode == "chromium" || app.Mode == "chromium_lnk") && alreadyRunning)
                 {
@@ -2964,6 +3038,7 @@ namespace UnityMeshVPNApp
             _diagText.Foreground = BrushFromHex("#FBBF24");
 
             string appId = app.Id;
+            string appName = app.Name;
             Task.Factory.StartNew(delegate()
             {
                 return CallAppDiagnose(appId);
@@ -2975,16 +3050,43 @@ namespace UnityMeshVPNApp
                     AppDiagResult res = (t.Exception == null && t.Result != null) ? t.Result : new AppDiagResult();
                     if (!res.Ok)
                     {
-                        _diagText.Text = "Не удалось проверить трафик " + app.Name + " (служба не отвечает)";
+                        _diagText.Text = "Не удалось проверить трафик " + appName + " (служба не отвечает)";
                         _diagText.Foreground = BrushFromHex("#F87171");
                         return;
                     }
-                    _diagText.Text = app.Name + ": " + res.Summary;
+                    _diagText.Text = appName + ": " + res.Summary;
                     if (res.Status == "ok") _diagText.Foreground = BrushFromHex("#4ADE80");
                     else if (res.Status == "warn") _diagText.Foreground = BrushFromHex("#FBBF24");
                     else _diagText.Foreground = BrushFromHex("#38BDF8");
 
-                    AppDiagDialog dlg = new AppDiagDialog(this, res, _flatBtnTemplate, delegate() { return CallAppDiagnose(appId); });
+                    AppDiagDialog dlg = new AppDiagDialog(
+                        this,
+                        res,
+                        _flatBtnTemplate,
+                        delegate() { return CallAppDiagnose(appId); },
+                        delegate()
+                        {
+                            AppAutoFixResult fix = CallAppAutoFix(appId);
+                            if (fix != null && fix.Ok && fix.Relaunch && !string.IsNullOrEmpty(fix.Exe) && File.Exists(fix.Exe))
+                            {
+                                try { LaunchAppProcess(fix.Exe, fix.Mode, fix.Port, fix.HttpPort); } catch { }
+                                Thread.Sleep(2500);
+                            }
+                            AppDiagResult after = CallAppDiagnose(appId);
+                            this.Dispatcher.BeginInvoke(new Action(delegate()
+                            {
+                                if (_allowClose) return;
+                                if (after != null && after.Ok)
+                                {
+                                    _diagText.Text = appName + ": " + after.Summary;
+                                    if (after.Status == "ok") _diagText.Foreground = BrushFromHex("#4ADE80");
+                                    else if (after.Status == "warn") _diagText.Foreground = BrushFromHex("#FBBF24");
+                                    else _diagText.Foreground = BrushFromHex("#38BDF8");
+                                }
+                                PollStatusAsync();
+                            }));
+                            return after;
+                        });
                     dlg.ShowDialog();
                 }));
             });
@@ -3453,6 +3555,35 @@ namespace UnityMeshVPNApp
                 }
             }
             return null;
+        }
+
+        private static AppAutoFixResult CallAppAutoFix(string appId)
+        {
+            AppAutoFixResult res = new AppAutoFixResult();
+            try
+            {
+                string body = "{\"id\":\"" + EscapeJson(appId) + "\"}";
+                string json = CallDaemonRawJson("POST", "/apps/autofix", body, 25000);
+                if (string.IsNullOrEmpty(json)) return res;
+
+                JavaScriptSerializer ser = new JavaScriptSerializer();
+                Dictionary<string, object> d = ser.Deserialize<Dictionary<string, object>>(json);
+                if (d == null) return res;
+
+                res.Ok = GetBool(d, "ok");
+                res.Relaunch = GetBool(d, "relaunch");
+                res.Exe = GetStr(d, "exe");
+                res.Mode = GetStr(d, "mode");
+                res.Port = GetInt(d, "port");
+                res.HttpPort = GetInt(d, "http_port");
+                res.Killed = GetInt(d, "killed");
+                res.Message = GetStr(d, "message");
+            }
+            catch
+            {
+                res.Ok = false;
+            }
+            return res;
         }
 
         private static AppDiagResult CallAppDiagnose(string appId)
