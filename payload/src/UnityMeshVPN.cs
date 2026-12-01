@@ -2355,7 +2355,6 @@ namespace UnityMeshVPNApp
         {
             if (pref == "hop-31280") return "Relay :31280 \u25BE";
             if (pref == "xhttp-8443") return "XHTTP :8443 \u25BE";
-            if (pref == "vision-2083") return "Vision :2083 \u25BE";
             return "Авто \u25BE";
         }
 
@@ -2373,8 +2372,7 @@ namespace UnityMeshVPNApp
             {
                 { "auto",        "Авто (приоритет Relay :31280)" },
                 { "hop-31280",   "Только Relay :31280 -> :443" },
-                { "xhttp-8443",  "Только XHTTP :8443" },
-                { "vision-2083", "Только Vision :2083 ya.ru" }
+                { "xhttp-8443",  "Только XHTTP :8443" }
             };
             for (int i = 0; i < opts.GetLength(0); i++)
             {

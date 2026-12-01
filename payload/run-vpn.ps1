@@ -52,27 +52,18 @@ $utf8NoBom      = New-Object System.Text.UTF8Encoding($false)
 
 try { [System.Diagnostics.Process]::GetCurrentProcess().PriorityClass = [System.Diagnostics.ProcessPriorityClass]::Normal } catch {}
 
-if (-not ("Win32.TimeUtil" -as [type])) {
-    Add-Type -Namespace Win32 -Name TimeUtil -MemberDefinition '[System.Runtime.InteropServices.DllImport("kernel32.dll")] public static extern bool QueryUnbiasedInterruptTime(out ulong UnbiasedTime);' -ErrorAction SilentlyContinue
-}
-function Get-UnbiasedSeconds {
-    try {
-        [uint64]$t = 0
-        if ([Win32.TimeUtil]::QueryUnbiasedInterruptTime([ref]$t)) {
-            return ([double]$t / 10000000.0)
-        }
-    } catch {}
-    return -1.0
-}
-
 if (-not ("UnityMeshNetWatcher" -as [type])) {
     $watcherCs = @'
 using System;
 using System.Net.NetworkInformation;
+using System.Runtime.InteropServices;
 using System.Threading;
 using Microsoft.Win32;
 
 public static class UnityMeshNetWatcher {
+    [DllImport("kernel32.dll")]
+    public static extern bool QueryUnbiasedInterruptTime(out ulong UnbiasedTime);
+
     private static int _started = 0;
     private static int _wakePending = 0;
     private static int _netPending = 0;
@@ -90,6 +81,15 @@ public static class UnityMeshNetWatcher {
     private static void OnAvailChanged(object s, NetworkAvailabilityEventArgs e) {
         Interlocked.Exchange(ref _lastNetTicks, DateTime.UtcNow.Ticks);
         Interlocked.Exchange(ref _netPending, 1);
+    }
+    public static double GetUnbiasedSeconds() {
+        try {
+            ulong t = 0;
+            if (QueryUnbiasedInterruptTime(out t)) {
+                return ((double)t / 10000000.0);
+            }
+        } catch {}
+        return -1.0;
     }
     public static void Start() {
         if (Interlocked.Exchange(ref _started, 1) != 0) return;
@@ -115,6 +115,12 @@ public static class UnityMeshNetWatcher {
 }
 '@
     Add-Type -TypeDefinition $watcherCs -Language CSharp -ErrorAction SilentlyContinue
+}
+function Get-UnbiasedSeconds {
+    try {
+        return [UnityMeshNetWatcher]::GetUnbiasedSeconds()
+    } catch {}
+    return -1.0
 }
 
 function Flush-SystemDnsCache {
@@ -205,8 +211,7 @@ function New-DefaultApps([bool]$discordEnabled) {
 
 $script:vpnProfiles = @(
     @{ id = "hop-31280";   label = "Relay :31280 -> :443";   port = 31280; network = "hop_vision"; sni = "unitymesh.bond"; flow = "xtls-rprx-vision" },
-    @{ id = "xhttp-8443";  label = "XHTTP :8443";            port = 8443;  network = "xhttp";      sni = "www.kone.com";   flow = "" },
-    @{ id = "vision-2083"; label = "Vision :2083 ya.ru";     port = 2083;  network = "tcp";        sni = "ya.ru";          flow = "xtls-rprx-vision" }
+    @{ id = "xhttp-8443";  label = "XHTTP :8443";            port = 8443;  network = "xhttp";      sni = "www.kone.com";   flow = "" }
 )
 
 $script:state = [ordered]@{
@@ -1839,7 +1844,7 @@ function Build-XrayOutboundsForProfile($prof) {
     if ($prof.network -eq "xhttp") {
         $xhPath = if ($xh -and $xh.path) { [string]$xh.path } else { "/cdn/v2/stream" }
         $xhMode = if ($xh -and $xh.mode) { [string]$xh.mode } else { "auto" }
-        $outboundsJson = '[{{"tag":"proxy","protocol":"vless","settings":{{"vnext":[{{"address":"{0}","port":{1},"users":[{{"id":"{2}","encryption":"none"}}]}}]}},"streamSettings":{{"network":"xhttp","xhttpSettings":{{"path":"{3}","mode":"{4}","extra":{{"xmux":{{"maxConcurrency":"4-8","maxConnections":0,"cMaxReuseTimes":"16-32","hMaxRequestTimes":"300-600","hMaxReusableSecs":"1800-3000","hKeepAlivePeriod":15}}}}}},"security":"reality","realitySettings":{{"fingerprint":"{5}","serverName":"{6}","publicKey":"{7}","shortId":"{8}","spiderX":"{9}"}},"sockopt":{{"tcpKeepAliveIdle":15,"tcpKeepAliveInterval":5,"tcpNoDelay":true}}}}}},{{"tag":"direct","protocol":"freedom"}}]' -f `
+        $outboundsJson = '[{{"tag":"proxy","protocol":"vless","settings":{{"vnext":[{{"address":"{0}","port":{1},"users":[{{"id":"{2}","encryption":"none"}}]}}]}},"streamSettings":{{"network":"xhttp","xhttpSettings":{{"path":"{3}","mode":"{4}"}},"security":"reality","realitySettings":{{"fingerprint":"{5}","serverName":"{6}","publicKey":"{7}","shortId":"{8}","spiderX":"{9}"}},"sockopt":{{"tcpKeepAliveIdle":15,"tcpKeepAliveInterval":5,"tcpNoDelay":true}}}}}},{{"tag":"direct","protocol":"freedom"}}]' -f `
             (Escape-JsonAscii $vn.address),
             ([int]$prof.port),
             (Escape-JsonAscii $u.id),
@@ -2690,9 +2695,9 @@ function Configure-DiscordTun {
         Start-Sleep -Milliseconds 50
     }
     if ($configured) {
-        Start-Sleep -Seconds 1
+        Start-Sleep -Milliseconds 400
         Enforce-DiscordTunClean
-        Start-Sleep -Seconds 2
+        Start-Sleep -Milliseconds 800
         Enforce-DiscordTunClean
         $checkIf = Get-NetIPInterface -InterfaceAlias "unitymesh-discord" -AddressFamily IPv4 -ErrorAction SilentlyContinue
         $checkDns = Get-DnsClientServerAddress -InterfaceAlias "unitymesh-discord" -AddressFamily IPv4 -ErrorAction SilentlyContinue

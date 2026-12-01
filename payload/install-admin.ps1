@@ -118,7 +118,7 @@ Register-ScheduledTask -TaskName $taskName -Action $action -Trigger $trigger -Pr
 Write-InstallLog "Registered Scheduled Task '$taskName' (SYSTEM, AtStartup)."
 
 Start-ScheduledTask -TaskName $taskName
-Write-InstallLog "Started Scheduled Task '$taskName'. Waiting up to 25s for 127.0.0.1:10808 and 127.0.0.1:10810..."
+Write-InstallLog "Started Scheduled Task '$taskName'. Waiting up to 45s for 127.0.0.1:10808 and 127.0.0.1:10810..."
 
 function Test-LocalPort([int]$port) {
     try {
@@ -135,7 +135,10 @@ function Test-LocalPort([int]$port) {
 }
 
 $ready = $false
-$deadline = (Get-Date).AddSeconds(25)
+$socksOk = $false
+$apiOk = $false
+$tunOk = $true
+$deadline = (Get-Date).AddSeconds(45)
 while ((Get-Date) -lt $deadline) {
     $socksOk = Test-LocalPort 10808
     $apiOk   = Test-LocalPort 10810
@@ -161,6 +164,6 @@ if ($ready) {
     Write-InstallLog "SUCCESS: 127.0.0.1:10808 & 127.0.0.1:10810 listening (autostart_vpn=$($stateObj.autostart_vpn), discord_tun=$($stateObj.discord_tun_enabled))."
     exit 0
 } else {
-    Write-InstallLog "WARNING: Readiness check did not fully match within 25s."
+    Write-InstallLog "WARNING: Readiness check did not fully match within 45s (socks=$socksOk, api=$apiOk, tun=$tunOk)."
     exit 2
 }
