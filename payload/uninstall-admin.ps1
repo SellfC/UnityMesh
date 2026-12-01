@@ -52,11 +52,15 @@ foreach ($pk in @(
 
 $wvKey = "HKLM:\SOFTWARE\Policies\Microsoft\Edge\WebView2\AdditionalBrowserArguments"
 if (Test-Path -LiteralPath $wvKey) {
-    foreach ($tgExe in @("Telegram.exe", "AyuGram.exe", "Kotatogram.exe", "serein.exe")) {
-        $wObj = Get-ItemProperty -LiteralPath $wvKey -Name $tgExe -ErrorAction SilentlyContinue
-        if ($wObj -and ([string]$wObj.$tgExe -match '127\.0\.0\.1:108\d\d')) {
-            Remove-ItemProperty -LiteralPath $wvKey -Name $tgExe -ErrorAction SilentlyContinue
-            Write-Output "Removed UnityMeshVPN WebView2 policy for $tgExe"
+    $wvItem = Get-Item -LiteralPath $wvKey -ErrorAction SilentlyContinue
+    if ($wvItem) {
+        foreach ($propName in @($wvItem.GetValueNames())) {
+            if ([string]::IsNullOrWhiteSpace($propName)) { continue }
+            $wVal = [string]$wvItem.GetValue($propName)
+            if ($wVal -match '127\.0\.0\.1:10[89]\d\d') {
+                Remove-ItemProperty -LiteralPath $wvKey -Name $propName -ErrorAction SilentlyContinue
+                Write-Output "Removed UnityMeshVPN WebView2 policy for $propName"
+            }
         }
     }
 }

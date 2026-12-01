@@ -275,6 +275,199 @@ function Save-State {
     }
 }
 
+function Get-AllExistingShortcutTargets {
+    $targets = @()
+    $seen = @{}
+    try {
+        $wsh = New-Object -ComObject WScript.Shell
+        foreach ($dir in (Get-ShortcutDirs)) {
+            if (-not (Test-Path -LiteralPath $dir)) { continue }
+            Get-ChildItem -LiteralPath $dir -Filter "*.lnk" -Recurse -ErrorAction SilentlyContinue | ForEach-Object {
+                try {
+                    $sc = $wsh.CreateShortcut($_.FullName)
+                    $t = [string]$sc.TargetPath
+                    if (-not [string]::IsNullOrWhiteSpace($t)) {
+                        $t = $t.Trim().Trim('"')
+                        if ($t -match '\.exe$' -and (Test-Path -LiteralPath $t -PathType Leaf)) {
+                            $low = $t.ToLowerInvariant()
+                            if (-not $seen.ContainsKey($low)) {
+                                $seen[$low] = $true
+                                $targets += $t
+                            }
+                        }
+                    }
+                } catch {}
+            }
+        }
+    } catch {}
+    return $targets
+}
+
+function Get-InstalledUninstallHints {
+    $hints = @()
+    $seen = @{}
+    $regPaths = @(
+        "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*",
+        "HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*"
+    )
+    Get-ChildItem "Registry::HKEY_USERS" -ErrorAction SilentlyContinue | Where-Object {
+        $_.PSChildName -match '^S-1-5-21-' -and $_.PSChildName -notmatch '_Classes$'
+    } | ForEach-Object {
+        $regPaths += (Join-Path $_.PSPath "Software\Microsoft\Windows\CurrentVersion\Uninstall\*")
+    }
+    foreach ($rp in $regPaths) {
+        try {
+            Get-ItemProperty -Path $rp -ErrorAction SilentlyContinue | ForEach-Object {
+                foreach ($cand in @([string]$_.DisplayIcon, [string]$_.InstallLocation)) {
+                    if ([string]::IsNullOrWhiteSpace($cand)) { continue }
+                    $clean = ($cand -replace ',\d+$', '').Trim().Trim('"')
+                    if ($clean -match '(?i)(spotify|discord|serein|telegram|ayugram|kotatogram|unigram)') {
+                        if ($clean -match '\.exe$' -and (Test-Path -LiteralPath $clean -PathType Leaf)) {
+                            $low = $clean.ToLowerInvariant()
+                            if (-not $seen.ContainsKey($low)) {
+                                $seen[$low] = $true
+                                $hints += $clean
+                            }
+                        } elseif (Test-Path -LiteralPath $clean -PathType Container) {
+                            $low = $clean.ToLowerInvariant()
+                            if (-not $seen.ContainsKey($low)) {
+                                $seen[$low] = $true
+                                $hints += $clean
+                            }
+                        }
+                    }
+                }
+            }
+        } catch {}
+    }
+    return $hints
+}
+
+function Sync-SpotifyPrefs {
+    try {
+        Get-ChildItem "C:\Users" -Directory -ErrorAction SilentlyContinue | ForEach-Object {
+            $u = $_.FullName
+            $prefPaths = @("$u\AppData\Roaming\Spotify\prefs")
+            Get-ChildItem "$u\AppData\Local\Packages\SpotifyAB.SpotifyMusic_*\LocalState\Spotify\prefs" -ErrorAction SilentlyContinue | ForEach-Object {
+                $prefPaths += $_.FullName
+            }
+            foreach ($spPrefs in $prefPaths) {
+                $spDir = Split-Path -Parent $spPrefs
+                if (-not (Test-Path -LiteralPath $spDir)) { continue }
+                $lines = if (Test-Path -LiteralPath $spPrefs) { Get-Content -Path $spPrefs -Encoding UTF8 -ErrorAction SilentlyContinue } else { @() }
+                if ($null -eq $lines) { $lines = @() }
+                $hasAddr = ($lines -contains 'network.proxy.addr="127.0.0.1:10811@socks5"')
+                $hasMode = ($lines -contains 'network.proxy.mode=4')
+                if ($hasAddr -and $hasMode) { continue }
+                $kept = @($lines | Where-Object { $_ -notmatch '^network\.proxy\.(addr|mode|type)=' })
+                $kept += 'network.proxy.addr="127.0.0.1:10811@socks5"'
+                $kept += 'network.proxy.mode=4'
+                [System.IO.File]::WriteAllLines($spPrefs, [string[]]$kept, $utf8NoBom)
+                Write-DaemonLog "Synced Spotify proxy prefs -> :10811 ($spPrefs)"
+            }
+        }
+    } catch {}
+}
+
+function Test-BuiltinAppInstalled([string]$appId, [string[]]$shortcutTargets, [string[]]$uninstallHints) {
+    $userDirs = @(Get-ChildItem "C:\Users" -Directory -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName })
+    switch ($appId) {
+        "spotify" {
+            if (Get-Process -Name "Spotify" -ErrorAction SilentlyContinue) { return $true }
+            foreach ($u in $userDirs) {
+                if (Test-Path -LiteralPath "$u\AppData\Roaming\Spotify\Spotify.exe") { return $true }
+                if (Test-Path -LiteralPath "$u\AppData\Local\Microsoft\WindowsApps\Spotify.exe") { return $true }
+                if (Get-ChildItem "$u\AppData\Local\Packages\SpotifyAB.SpotifyMusic_*" -ErrorAction SilentlyContinue | Select-Object -First 1) { return $true }
+            }
+            foreach ($t in $shortcutTargets) {
+                if ($t -match '(?i)\\Spotify\.exe$') { return $true }
+            }
+            foreach ($h in $uninstallHints) {
+                if ($h -match '(?i)\\Spotify(\.exe)?$') { return $true }
+            }
+            return $false
+        }
+        "discord" {
+            if (Get-Process -Name "Discord", "DiscordPTB", "DiscordCanary" -ErrorAction SilentlyContinue) { return $true }
+            foreach ($u in $userDirs) {
+                foreach ($sub in @("Discord", "DiscordPTB", "DiscordCanary")) {
+                    $dir = "$u\AppData\Local\$sub"
+                    if ((Test-Path -LiteralPath $dir) -and -not (Test-Path -LiteralPath "$dir\.dead")) {
+                        $exe = Get-ChildItem "$dir\app-*\Discord*.exe" -File -ErrorAction SilentlyContinue | Select-Object -First 1
+                        if ($exe) { return $true }
+                    }
+                }
+            }
+            foreach ($t in $shortcutTargets) {
+                if ($t -match '(?i)\\Discord(PTB|Canary)?\.exe$') {
+                    $pDir = Split-Path -Parent $t
+                    $gpDir = if ($pDir) { Split-Path -Parent $pDir } else { "" }
+                    if (-not ($gpDir -and (Test-Path -LiteralPath "$gpDir\.dead"))) {
+                        return $true
+                    }
+                }
+            }
+            return $false
+        }
+        "serein" {
+            if (Get-Process -Name "serein" -ErrorAction SilentlyContinue) { return $true }
+            foreach ($u in $userDirs) {
+                if (Test-Path -LiteralPath "$u\AppData\Local\Programs\Serein\serein.exe") { return $true }
+            }
+            if ($env:ProgramFiles -and (Test-Path -LiteralPath "$env:ProgramFiles\Serein\serein.exe")) { return $true }
+            if (${env:ProgramFiles(x86)} -and (Test-Path -LiteralPath "${env:ProgramFiles(x86)}\Serein\serein.exe")) { return $true }
+            foreach ($t in $shortcutTargets) {
+                if ($t -match '(?i)\\serein\.exe$') { return $true }
+            }
+            foreach ($h in $uninstallHints) {
+                if ($h -match '(?i)\\serein(\.exe)?$') { return $true }
+            }
+            return $false
+        }
+        "telegram" {
+            if (Get-Process -Name "Telegram", "AyuGram", "Kotatogram", "Unigram" -ErrorAction SilentlyContinue) { return $true }
+            foreach ($u in $userDirs) {
+                if (Test-Path -LiteralPath "$u\AppData\Roaming\Telegram Desktop\Telegram.exe") { return $true }
+                if (Test-Path -LiteralPath "$u\AppData\Local\Programs\Telegram Desktop\Telegram.exe") { return $true }
+                if (Test-Path -LiteralPath "$u\AppData\Local\Microsoft\WindowsApps\Telegram.exe") { return $true }
+                if (Get-ChildItem "$u\AppData\Local\Packages\TelegramMessengerLLP.TelegramDesktop_*" -ErrorAction SilentlyContinue | Select-Object -First 1) { return $true }
+            }
+            if ($env:ProgramFiles -and (Test-Path -LiteralPath "$env:ProgramFiles\Telegram Desktop\Telegram.exe")) { return $true }
+            foreach ($t in $shortcutTargets) {
+                if ($t -match '(?i)\\(Telegram|AyuGram|Kotatogram|Unigram)\.exe$') { return $true }
+            }
+            foreach ($h in $uninstallHints) {
+                if ($h -match '(?i)\\Telegram Desktop\\?(Telegram\.exe)?$' -or $h -match '(?i)\\(AyuGram|Kotatogram|Unigram)\.exe$') { return $true }
+            }
+            return $false
+        }
+    }
+    return $true
+}
+
+function Get-InstalledBuiltinApps([bool]$discFlag, $existingApps) {
+    $scTargets = @(Get-AllExistingShortcutTargets)
+    $unHints   = @(Get-InstalledUninstallHints)
+    $defaults  = New-DefaultApps $discFlag
+    $res = @()
+    foreach ($def in $defaults) {
+        $match = $null
+        if ($existingApps) {
+            $match = $existingApps | Where-Object { $_.id -eq $def.id } | Select-Object -First 1
+        }
+        $explicitExists = ($null -ne $match -and -not [string]::IsNullOrWhiteSpace([string]$match.exe) -and ([string]$match.exe -match '[\\/]') -and (Test-Path -LiteralPath ([string]$match.exe) -PathType Leaf))
+        if ($explicitExists -or (Test-BuiltinAppInstalled $def.id $scTargets $unHints)) {
+            if ($match) {
+                $def.enabled = [bool]$match.enabled
+                if ($explicitExists) { $def.exe = [string]$match.exe }
+            }
+            if ($def.id -eq "discord") { $script:state.discord_tun_enabled = [bool]$def.enabled }
+            $res += $def
+        }
+    }
+    return $res
+}
+
 function Load-State {
     $needsSave = $false
     $discFlag = $true
@@ -383,21 +576,18 @@ function Load-State {
                         domains   = if ($null -ne $item.domains) { [string]$item.domains } else { "" }
                     }
                 }
-                # Ensure built-ins exist in canonical order
-                $defaults = New-DefaultApps $discFlag
-                $final = @()
-                foreach ($def in $defaults) {
-                    $match = $loaded | Where-Object { $_.id -eq $def.id } | Select-Object -First 1
-                    if ($match) {
-                        $def.enabled = [bool]$match.enabled
-                        if ([int]$match.port -ne [int]$def.port -or [int]$match.http_port -ne [int]$def.http_port) {
+                # Ensure ONLY installed built-ins exist in canonical order
+                $final = @(Get-InstalledBuiltinApps $discFlag $loaded)
+                if ($loaded.Count -ne $final.Count) {
+                    $needsSave = $true
+                } else {
+                    foreach ($fItem in $final) {
+                        $m = $loaded | Where-Object { $_.id -eq $fItem.id } | Select-Object -First 1
+                        if (-not $m -or ([int]$m.port -ne [int]$fItem.port) -or ([int]$m.http_port -ne [int]$fItem.http_port)) {
                             $needsSave = $true
+                            break
                         }
-                        if ($def.id -eq "discord") { $script:state.discord_tun_enabled = [bool]$def.enabled }
-                    } else {
-                        $needsSave = $true
                     }
-                    $final += $def
                 }
                 foreach ($custom in $loaded) {
                     $cLeaf = [System.IO.Path]::GetFileName([string]$custom.exe).ToLowerInvariant()
@@ -407,16 +597,16 @@ function Load-State {
                 }
                 $script:state.apps = $final
             } else {
-                $script:state.apps = New-DefaultApps $discFlag
+                $script:state.apps = @(Get-InstalledBuiltinApps $discFlag $null)
                 $needsSave = $true
             }
         } catch {
             Write-DaemonLog "WARNING: Failed to parse state.json, using defaults: $_"
-            $script:state.apps = New-DefaultApps $true
+            $script:state.apps = @(Get-InstalledBuiltinApps $true $null)
             $needsSave = $true
         }
     } else {
-        $script:state.apps = New-DefaultApps $true
+        $script:state.apps = @(Get-InstalledBuiltinApps $true $null)
         $needsSave = $true
     }
     if ($needsSave) { Save-State }
@@ -617,11 +807,80 @@ function Get-ShortcutDirs {
     return $dirs
 }
 
+function Test-IsChromiumApp([string]$exePath) {
+    if ([string]::IsNullOrWhiteSpace($exePath)) { return $false }
+    try {
+        $dir = [System.IO.Path]::GetDirectoryName($exePath.Trim().Trim('"'))
+        if ([string]::IsNullOrWhiteSpace($dir) -or -not (Test-Path -LiteralPath $dir)) { return $false }
+        foreach ($marker in @("chrome_elf.dll", "icudtl.dat", "resources.pak", "v8_context_snapshot.bin", "chrome_100_percent.pak")) {
+            if (Test-Path -LiteralPath (Join-Path $dir $marker)) { return $true }
+        }
+    } catch {}
+    return $false
+}
+
+function Resolve-CustomAppPreset([string]$exePath) {
+    if ([string]::IsNullOrWhiteSpace($exePath)) { return $null }
+    $leaf = [System.IO.Path]::GetFileName($exePath.Trim().Trim('"')).ToLowerInvariant()
+    switch -Regex ($leaf) {
+        '^(vesktop|equibop|legcord|armcord|dorion)\.exe$' {
+            return @{ domains = ($script:discordDomains -join ", "); is_discord_fork = $true; is_telegram_fork = $false }
+        }
+        '^spotube\.exe$' {
+            return @{ domains = "spotify.com, scdn.co, spotifycdn.com, youtube.com, googlevideo.com, ytimg.com, music.youtube.com, googleapis.com"; is_discord_fork = $false; is_telegram_fork = $false }
+        }
+        '^(youtubemusic|youtube music|ytmdesktop.*)\.exe$' {
+            return @{ domains = "youtube.com, music.youtube.com, googlevideo.com, ytimg.com, googleusercontent.com, googleapis.com, ggpht.com"; is_discord_fork = $false; is_telegram_fork = $false }
+        }
+        '^(cider|applemusic)\.exe$' {
+            return @{ domains = "apple.com, mzstatic.com"; is_discord_fork = $false; is_telegram_fork = $false }
+        }
+        '^tidal\.exe$' {
+            return @{ domains = "tidal.com, tidalhifi.com"; is_discord_fork = $false; is_telegram_fork = $false }
+        }
+        '^deezer\.exe$' {
+            return @{ domains = "deezer.com, dzcdn.net"; is_discord_fork = $false; is_telegram_fork = $false }
+        }
+        '^soundcloud\.exe$' {
+            return @{ domains = "soundcloud.com, sndcdn.com"; is_discord_fork = $false; is_telegram_fork = $false }
+        }
+        '^nuclear\.exe$' {
+            return @{ domains = "youtube.com, googlevideo.com, ytimg.com, soundcloud.com, bandcamp.com, last.fm"; is_discord_fork = $false; is_telegram_fork = $false }
+        }
+        '^(ayugram|kotatogram|unigram|64gram|materialgram)\.exe$' {
+            return @{ domains = ($script:telegramDomains -join ", "); is_discord_fork = $false; is_telegram_fork = $true }
+        }
+        '^chatgpt\.exe$' {
+            return @{ domains = "chatgpt.com, openai.com, oaistatic.com, oaiusercontent.com, auth0.com"; is_discord_fork = $false; is_telegram_fork = $false }
+        }
+        '^claude\.exe$' {
+            return @{ domains = "claude.ai, anthropic.com"; is_discord_fork = $false; is_telegram_fork = $false }
+        }
+        '^notion\.exe$' {
+            return @{ domains = "notion.so, notion.site, notion-static.com"; is_discord_fork = $false; is_telegram_fork = $false }
+        }
+        '^twitch\.exe$' {
+            return @{ domains = "twitch.tv, ttvnw.net, jtvnw.net, twitchcdn.net"; is_discord_fork = $false; is_telegram_fork = $false }
+        }
+        '^slack\.exe$' {
+            return @{ domains = "slack.com, slack-edge.com, slack-imgs.com"; is_discord_fork = $false; is_telegram_fork = $false }
+        }
+        '^whatsapp\.exe$' {
+            return @{ domains = "whatsapp.com, whatsapp.net"; is_discord_fork = $false; is_telegram_fork = $false }
+        }
+        '^cursor\.exe$' {
+            return @{ domains = "cursor.sh, cursor.com, openai.com, anthropic.com, googleapis.com"; is_discord_fork = $false; is_telegram_fork = $false }
+        }
+    }
+    return $null
+}
+
 function Update-BrowserShortcuts([string]$exePath, [int]$port, [bool]$enable) {
     try {
         $targetDir = [System.IO.Path]::GetDirectoryName($exePath)
         if ([string]::IsNullOrWhiteSpace($targetDir)) { return }
         $specTarget = Resolve-BrowserSpec $exePath ""
+        $targetLeaf = [System.IO.Path]::GetFileName($exePath)
         $wsh = New-Object -ComObject WScript.Shell
         $flagArgs = "--proxy-server=`"socks5://127.0.0.1:$port`" --proxy-bypass-list=`"localhost;127.0.0.1;192.168.*;10.*;<local>`""
 
@@ -636,6 +895,9 @@ function Update-BrowserShortcuts([string]$exePath, [int]$port, [bool]$enable) {
                     if ($specTarget) {
                         $scSpec = Resolve-BrowserSpec $sc.TargetPath ""
                         if (-not $scSpec -or $scSpec.key -ne $specTarget.key) { continue }
+                    } else {
+                        $scLeaf = [System.IO.Path]::GetFileName($sc.TargetPath)
+                        if (-not [string]::Equals($scLeaf, $targetLeaf, [System.StringComparison]::OrdinalIgnoreCase)) { continue }
                     }
                     $oldArgs = [string]$sc.Arguments
                     $cleaned = [regex]::Replace($oldArgs, '--proxy-server="socks5://127\.0\.0\.1:108\d\d"\s*', '')
@@ -704,7 +966,12 @@ function Update-GeckoProfiles([string]$geckoRel, [int]$port, [bool]$enable, [boo
 function Apply-BrowserAutoConfig($app) {
     if ($null -eq $app -or [int]$app.port -le 0) { return }
     $spec = Resolve-BrowserSpec ([string]$app.exe) ""
-    if ($null -eq $spec) { return }
+    if ($null -eq $spec) {
+        if ($app.mode -eq "chromium" -or (Test-IsChromiumApp ([string]$app.exe))) {
+            Update-BrowserShortcuts ([string]$app.exe) ([int]$app.port) $true
+        }
+        return
+    }
 
     if ($spec.mode -eq "chromium_policy" -and -not [string]::IsNullOrWhiteSpace($spec.policy_key)) {
         try {
@@ -731,7 +998,12 @@ function Apply-BrowserAutoConfig($app) {
 function Remove-BrowserAutoConfig($app) {
     if ($null -eq $app) { return }
     $spec = Resolve-BrowserSpec ([string]$app.exe) ""
-    if ($null -eq $spec) { return }
+    if ($null -eq $spec) {
+        if ($app.mode -eq "chromium" -or (Test-IsChromiumApp ([string]$app.exe))) {
+            Update-BrowserShortcuts ([string]$app.exe) 0 $false
+        }
+        return
+    }
 
     if ($spec.mode -eq "chromium_policy" -and -not [string]::IsNullOrWhiteSpace($spec.policy_key)) {
         try {
@@ -767,11 +1039,31 @@ function Sync-InstalledBrowsers([switch]$ClearIgnored) {
         $changed = $true
     }
 
-    # Upgrade existing apps if they match a known browser spec
+    # Sync installed built-in apps (remove uninstalled ones, add newly installed ones)
+    $disc = Get-AppById "discord"
+    $discFlag = if ($null -ne $disc) { [bool]$disc.enabled } else { [bool]$script:state.discord_tun_enabled }
+    $desiredBuiltins = @(Get-InstalledBuiltinApps $discFlag $script:state.apps)
+    $oldBuiltins = @($script:state.apps | Where-Object { [bool]$_.builtin })
+    $oldIds = @($oldBuiltins | ForEach-Object { [string]$_.id })
+    $newIds = @($desiredBuiltins | ForEach-Object { [string]$_.id })
+    if (($oldIds -join ',') -ne ($newIds -join ',')) {
+        $customApps = @($script:state.apps | Where-Object { -not [bool]$_.builtin })
+        $script:state.apps = @($desiredBuiltins) + @($customApps)
+        $changed = $true
+        Write-DaemonLog "Synced installed built-in apps: [$($oldIds -join ',')] -> [$($newIds -join ',')]"
+    }
+    if ($newIds -contains "spotify") {
+        Sync-SpotifyPrefs
+    }
+
+    # Upgrade existing apps if they match a known browser spec or Chromium layout
     foreach ($a in $script:state.apps) {
         $sp = Resolve-BrowserSpec ([string]$a.exe) ""
         if ($sp -and $a.mode -ne $sp.mode) {
             $a.mode = $sp.mode
+            $changed = $true
+        } elseif (-not $sp -and -not [bool]$a.builtin -and $a.mode -eq "proxy_env" -and (Test-IsChromiumApp ([string]$a.exe))) {
+            $a.mode = "chromium"
             $changed = $true
         }
     }
@@ -833,23 +1125,47 @@ function Sync-InstalledBrowsers([switch]$ClearIgnored) {
     foreach ($a in $script:state.apps) {
         Apply-BrowserAutoConfig $a
     }
+    Sync-WebViewProxyPolicies
 
     return $changed
 }
 
-function Sync-TelegramWebViewPolicy {
+function Sync-WebViewProxyPolicies {
     $wvKey = "HKLM:\SOFTWARE\Policies\Microsoft\Edge\WebView2\AdditionalBrowserArguments"
-    $wvMap = @{
-        "Telegram.exe"   = "--proxy-server=http://127.0.0.1:10816"
-        "AyuGram.exe"    = "--proxy-server=http://127.0.0.1:10816"
-        "Kotatogram.exe" = "--proxy-server=http://127.0.0.1:10816"
-        "serein.exe"     = "--proxy-server=http://127.0.0.1:10818"
+    $wvMap = @{}
+    if ($null -ne (Get-AppById "telegram")) {
+        $wvMap["Telegram.exe"]   = "--proxy-server=http://127.0.0.1:10816"
+        $wvMap["AyuGram.exe"]    = "--proxy-server=http://127.0.0.1:10816"
+        $wvMap["Kotatogram.exe"] = "--proxy-server=http://127.0.0.1:10816"
+    }
+    if ($null -ne (Get-AppById "serein")) {
+        $wvMap["serein.exe"] = "--proxy-server=http://127.0.0.1:10818"
+    }
+    foreach ($a in $script:state.apps) {
+        if (-not [bool]$a.builtin -and ($a.mode -in @("proxy_env", "chromium")) -and [int]$a.http_port -gt 0) {
+            $leaf = [System.IO.Path]::GetFileName([string]$a.exe)
+            if (-not [string]::IsNullOrWhiteSpace($leaf)) {
+                $wvMap[$leaf] = "--proxy-server=http://127.0.0.1:" + ([int]$a.http_port)
+            }
+        }
     }
     try {
         if (-not (Test-Path -LiteralPath $wvKey)) {
+            if ($wvMap.Count -eq 0) { return }
             New-Item -Path $wvKey -Force | Out-Null
         }
         $updated = $false
+        $curItem = Get-Item -LiteralPath $wvKey -ErrorAction SilentlyContinue
+        if ($curItem) {
+            foreach ($propName in @($curItem.GetValueNames())) {
+                if ([string]::IsNullOrWhiteSpace($propName)) { continue }
+                $curVal = [string]$curItem.GetValue($propName)
+                if ($curVal -match '^--proxy-server=http://127\.0\.0\.1:10[89]\d\d$' -and (-not $wvMap.ContainsKey($propName))) {
+                    Remove-ItemProperty -LiteralPath $wvKey -Name $propName -ErrorAction SilentlyContinue
+                    $updated = $true
+                }
+            }
+        }
         foreach ($exeName in $wvMap.Keys) {
             $argVal = $wvMap[$exeName]
             $curObj = Get-ItemProperty -LiteralPath $wvKey -Name $exeName -ErrorAction SilentlyContinue
@@ -860,11 +1176,15 @@ function Sync-TelegramWebViewPolicy {
             }
         }
         if ($updated) {
-            Write-DaemonLog "Synced Edge WebView2 proxy policy for Telegram/AyuGram/Kotatogram (:10816) and Serein (:10818)"
+            Write-DaemonLog "Synced Edge WebView2 proxy policies ($($wvMap.Count) managed app(s))"
         }
     } catch {
-        Write-DaemonLog "WARNING: Failed syncing Edge WebView2 proxy policy: $_"
+        Write-DaemonLog "WARNING: Failed syncing Edge WebView2 proxy policies: $_"
     }
+}
+
+function Sync-TelegramWebViewPolicy {
+    Sync-WebViewProxyPolicies
 }
 
 function Parse-CleanDomains([string]$rawDomains) {
@@ -938,29 +1258,48 @@ function Get-ActiveTunPlan {
         }
     }
     $customDomains = @()
+    $customDiscordVoice = $false
+    $customTelegramCidrs = $false
     foreach ($a in $script:state.apps) {
-        if (-not $a.builtin -and [bool]$a.enabled -and -not [string]::IsNullOrWhiteSpace($a.domains)) {
-            foreach ($d in (Parse-CleanDomains $a.domains)) {
-                if ($customDomains -notcontains $d) { $customDomains += $d }
-                if ($domains -notcontains $d) { $domains += $d }
+        if (-not $a.builtin -and [bool]$a.enabled) {
+            $preset = Resolve-CustomAppPreset ([string]$a.exe)
+            if ($preset) {
+                if ($preset.is_discord_fork) { $customDiscordVoice = $true }
+                if ($preset.is_telegram_fork) { $customTelegramCidrs = $true }
             }
-            $leaf = [System.IO.Path]::GetFileName([string]$a.exe)
-            if (-not [string]::IsNullOrWhiteSpace($leaf)) {
-                if ($tunProcs -notcontains $leaf) { $tunProcs += $leaf }
-                $lowLeaf = $leaf.ToLowerInvariant()
-                if ($tunProcs -notcontains $lowLeaf) { $tunProcs += $lowLeaf }
+            $appDoms = @(Parse-CleanDomains ([string]$a.domains))
+            if ($appDoms.Count -eq 0 -and $preset -and $preset.domains) {
+                $appDoms = @(Parse-CleanDomains ([string]$preset.domains))
+            }
+            if ($appDoms.Count -gt 0) {
+                foreach ($d in $appDoms) {
+                    if ($customDomains -notcontains $d) { $customDomains += $d }
+                    if ($domains -notcontains $d) { $domains += $d }
+                    if ($d -eq "discord.com") { $customDiscordVoice = $true }
+                    if ($d -eq "telegram.org") { $customTelegramCidrs = $true }
+                }
+            }
+            if ($appDoms.Count -gt 0 -or $customDiscordVoice -or $customTelegramCidrs -or ($a.mode -in @("proxy_env", "chromium"))) {
+                $leaf = [System.IO.Path]::GetFileName([string]$a.exe)
+                if (-not [string]::IsNullOrWhiteSpace($leaf)) {
+                    if ($tunProcs -notcontains $leaf) { $tunProcs += $leaf }
+                    $lowLeaf = $leaf.ToLowerInvariant()
+                    if ($tunProcs -notcontains $lowLeaf) { $tunProcs += $lowLeaf }
+                }
             }
         }
     }
     return [ordered]@{
-        discord_on     = $discordOn
-        serein_on      = $sereinOn
-        spotify_on     = $spotifyOn
-        telegram_on    = $telegramOn
-        custom_domains = $customDomains
-        domains        = $domains
-        procs          = $tunProcs
-        need_singbox   = ($discordOn -or $sereinOn -or $telegramOn -or ($customDomains.Count -gt 0))
+        discord_on           = $discordOn
+        serein_on            = $sereinOn
+        spotify_on           = $spotifyOn
+        telegram_on          = $telegramOn
+        custom_discord_voice = $customDiscordVoice
+        custom_telegram_cidrs = $customTelegramCidrs
+        custom_domains       = $customDomains
+        domains              = $domains
+        procs                = $tunProcs
+        need_singbox         = ($discordOn -or $sereinOn -or $telegramOn -or $customDiscordVoice -or $customTelegramCidrs -or ($customDomains.Count -gt 0))
     }
 }
 
@@ -1549,12 +1888,12 @@ function Prepare-SingBoxRuntimeConfig($plan) {
         $domJson = Format-JsonStringArray $plan.domains
 
         $routeAddrs = @("172.20.0.2/32", "198.18.0.0/15")
-        if ($plan.discord_on -or $plan.serein_on) {
+        if ($plan.discord_on -or $plan.serein_on -or $plan.custom_discord_voice) {
             foreach ($c in $script:discordVoiceCidrs) {
                 if ($routeAddrs -notcontains $c) { $routeAddrs += $c }
             }
         }
-        if ($plan.telegram_on) {
+        if ($plan.telegram_on -or $plan.custom_telegram_cidrs) {
             foreach ($c in $script:telegramCidrs) {
                 if ($routeAddrs -notcontains $c) { $routeAddrs += $c }
             }
@@ -2339,7 +2678,8 @@ function Handle-ControlRequest($client) {
                     }
                 }
                 $hasDomains = (-not [string]::IsNullOrWhiteSpace($app.domains))
-                if ($app.id -eq "discord" -or $app.id -eq "serein" -or $app.id -eq "telegram" -or $app.id -eq "spotify" -or $hasDomains) {
+                $isNonBrowser = ($app.mode -in @("proxy_env", "chromium"))
+                if ($app.id -eq "discord" -or $app.id -eq "serein" -or $app.id -eq "telegram" -or $app.id -eq "spotify" -or $hasDomains -or $isNonBrowser) {
                     Sync-SingBoxAndNrpt
                 }
                 Send-HttpResponse $client 200 "OK" (Get-StatusJson)
@@ -2348,6 +2688,7 @@ function Handle-ControlRequest($client) {
                 $added = Sync-InstalledBrowsers -ClearIgnored
                 if ($added) {
                     Start-Xray $script:vpnEnabled | Out-Null
+                    Sync-SingBoxAndNrpt
                 }
                 Send-HttpResponse $client 200 "OK" (Get-StatusJson)
             }
@@ -2366,7 +2707,11 @@ function Handle-ControlRequest($client) {
                 $normExe = $exe.ToLowerInvariant()
                 $script:state.ignored_exes = @($script:state.ignored_exes | Where-Object { $_ -ne $normExe })
                 $bSpec = Resolve-BrowserSpec $exe ""
-                if ($bSpec) { $mode = $bSpec.mode }
+                if ($bSpec) {
+                    $mode = $bSpec.mode
+                } elseif (Test-IsChromiumApp $exe) {
+                    $mode = "chromium"
+                }
 
                 # Reject duplicate by exe leaf or full path
                 $exeLeaf = [System.IO.Path]::GetFileName($exe).ToLowerInvariant()
@@ -2374,16 +2719,42 @@ function Handle-ControlRequest($client) {
                     $exLeaf = [System.IO.Path]::GetFileName([string]$existing.exe).ToLowerInvariant()
                     if ($exLeaf -eq $exeLeaf -or ([string]$existing.exe).ToLowerInvariant() -eq $normExe) {
                         Apply-BrowserAutoConfig $existing
+                        Sync-WebViewProxyPolicies
                         Save-State
                         Send-HttpResponse $client 200 "OK" (Get-StatusJson)
                         return
                     }
                 }
 
+                # Promote matching built-in entry if manually added after being hidden/newly installed
+                $builtinMap = @{ "discord.exe" = "discord"; "serein.exe" = "serein"; "spotify.exe" = "spotify"; "telegram.exe" = "telegram" }
+                if ($builtinMap.ContainsKey($exeLeaf)) {
+                    $bId = $builtinMap[$exeLeaf]
+                    $defEntry = (New-DefaultApps $true | Where-Object { $_.id -eq $bId } | Select-Object -First 1)
+                    if ($defEntry) {
+                        $defEntry.exe = $exe
+                        $defEntry.enabled = $true
+                        $script:state.apps = @($defEntry) + @($script:state.apps)
+                        Save-State
+                        if ($bId -eq "spotify") { Sync-SpotifyPrefs }
+                        Sync-WebViewProxyPolicies
+                        Start-Xray $script:vpnEnabled | Out-Null
+                        Sync-SingBoxAndNrpt
+                        Send-HttpResponse $client 200 "OK" (Get-StatusJson)
+                        return
+                    }
+                }
+
+                $preset = Resolve-CustomAppPreset $exe
+                $parsedDoms = @(Parse-CleanDomains $doms)
+                if ($parsedDoms.Count -eq 0 -and $preset -and $preset.domains) {
+                    $parsedDoms = @(Parse-CleanDomains ([string]$preset.domains))
+                }
+                $cleanDoms = $parsedDoms -join ", "
+
                 $port = Allocate-CustomPort
                 $httpPort = $port + 100
                 $newId = "app-" + [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
-                $cleanDoms = (Parse-CleanDomains $doms) -join ", "
 
                 $newApp = [ordered]@{
                     id        = $newId
@@ -2399,12 +2770,11 @@ function Handle-ControlRequest($client) {
                 $script:state.apps = @($script:state.apps) + @($newApp)
                 Save-State
                 Apply-BrowserAutoConfig $newApp
+                Sync-WebViewProxyPolicies
                 Write-DaemonLog "Added custom app id=$newId name='$name' exe='$exe' mode=$mode port=$port http=$httpPort domains='$cleanDoms'"
 
                 Start-Xray $script:vpnEnabled | Out-Null
-                if (-not [string]::IsNullOrWhiteSpace($cleanDoms)) {
-                    Sync-SingBoxAndNrpt
-                }
+                Sync-SingBoxAndNrpt
                 Send-HttpResponse $client 200 "OK" (Get-StatusJson)
             }
             "POST /apps/remove" {
@@ -2416,17 +2786,19 @@ function Handle-ControlRequest($client) {
                     return
                 }
                 $hadDomains = (-not [string]::IsNullOrWhiteSpace($app.domains))
+                $wasNonBrowser = ($app.mode -in @("proxy_env", "chromium"))
                 $remExe = ([string]$app.exe).Trim().ToLowerInvariant()
                 if (-not [string]::IsNullOrWhiteSpace($remExe) -and ($script:state.ignored_exes -notcontains $remExe)) {
                     $script:state.ignored_exes = @($script:state.ignored_exes) + @($remExe)
                 }
                 Remove-BrowserAutoConfig $app
                 $script:state.apps = @($script:state.apps | Where-Object { $_.id -ne $targetId })
+                Sync-WebViewProxyPolicies
                 Save-State
                 Write-DaemonLog "Removed custom app id=$targetId name='$($app.name)'"
 
                 Start-Xray $script:vpnEnabled | Out-Null
-                if ($hadDomains) {
+                if ($hadDomains -or $wasNonBrowser) {
                     Sync-SingBoxAndNrpt
                 }
                 Send-HttpResponse $client 200 "OK" (Get-StatusJson)
@@ -2531,6 +2903,7 @@ try {
             Sync-StartupApprovedState
             if (Sync-InstalledBrowsers) {
                 Start-Xray $script:vpnEnabled | Out-Null
+                Sync-SingBoxAndNrpt
             }
         }
 

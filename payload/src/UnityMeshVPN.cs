@@ -107,6 +107,7 @@ namespace UnityMeshVPNApp
         private TextBlock _modeHint;
         private TextBlock _errorText;
         private List<DiscoveredApp> _discovered;
+        private string _lastAutoDomains = "";
 
         public string ResultName;
         public string ResultExe;
@@ -354,9 +355,61 @@ namespace UnityMeshVPNApp
             }
         }
 
+        private static string ResolvePresetDomains(string exePath)
+        {
+            if (string.IsNullOrEmpty(exePath)) return "";
+            string leaf = System.IO.Path.GetFileName(exePath.Trim().Trim('"')).ToLowerInvariant();
+            if (leaf == "vesktop.exe" || leaf == "equibop.exe" || leaf == "legcord.exe" || leaf == "armcord.exe" || leaf == "dorion.exe")
+                return "discord.com, discord.gg, discordapp.com, discordapp.net, discord.media, discordcdn.com, tenor.com";
+            if (leaf == "spotube.exe")
+                return "spotify.com, scdn.co, spotifycdn.com, youtube.com, googlevideo.com, ytimg.com, music.youtube.com";
+            if (leaf == "youtubemusic.exe" || leaf == "youtube music.exe" || leaf.StartsWith("ytmdesktop"))
+                return "youtube.com, music.youtube.com, googlevideo.com, ytimg.com, googleusercontent.com, googleapis.com";
+            if (leaf == "cider.exe" || leaf == "applemusic.exe")
+                return "apple.com, mzstatic.com";
+            if (leaf == "tidal.exe")
+                return "tidal.com, tidalhifi.com";
+            if (leaf == "deezer.exe")
+                return "deezer.com, dzcdn.net";
+            if (leaf == "soundcloud.exe")
+                return "soundcloud.com, sndcdn.com";
+            if (leaf == "nuclear.exe")
+                return "youtube.com, googlevideo.com, ytimg.com, soundcloud.com, bandcamp.com";
+            if (leaf == "ayugram.exe" || leaf == "kotatogram.exe" || leaf == "unigram.exe" || leaf == "64gram.exe" || leaf == "materialgram.exe")
+                return "telegram.org, t.me, telegra.ph, tdesktop.com, telesco.pe, telegram.me, tg.dev";
+            if (leaf == "chatgpt.exe")
+                return "chatgpt.com, openai.com, oaistatic.com, oaiusercontent.com, auth0.com";
+            if (leaf == "claude.exe")
+                return "claude.ai, anthropic.com";
+            if (leaf == "notion.exe")
+                return "notion.so, notion.site, notion-static.com";
+            if (leaf == "twitch.exe")
+                return "twitch.tv, ttvnw.net, jtvnw.net, twitchcdn.net";
+            if (leaf == "slack.exe")
+                return "slack.com, slack-edge.com, slack-imgs.com";
+            if (leaf == "whatsapp.exe")
+                return "whatsapp.com, whatsapp.net";
+            if (leaf == "cursor.exe")
+                return "cursor.sh, cursor.com, openai.com, anthropic.com, googleapis.com";
+            return "";
+        }
+
         private void UpdateAutoModeHint()
         {
             string exe = _pathBox.Text.Trim();
+            string curDom = _domainsBox.Text.Trim();
+            string preset = ResolvePresetDomains(exe);
+            if (!string.IsNullOrEmpty(preset) && (string.IsNullOrEmpty(curDom) || curDom == _lastAutoDomains))
+            {
+                _lastAutoDomains = preset;
+                _domainsBox.Text = preset;
+            }
+            else if (string.IsNullOrEmpty(preset) && curDom == _lastAutoDomains && !string.IsNullOrEmpty(_lastAutoDomains))
+            {
+                _lastAutoDomains = "";
+                _domainsBox.Text = "";
+            }
+
             if (string.IsNullOrEmpty(exe))
             {
                 _modeHint.Text = "Выберите .exe — способ проксирования определится автоматически";
@@ -373,7 +426,7 @@ namespace UnityMeshVPNApp
             }
             else if (mode == "chromium")
             {
-                _modeHint.Text = "Режим: Chromium / Electron — отдельный SOCKS5-порт + запуск с флагом --proxy-server (кнопка \u25B6 в списке).";
+                _modeHint.Text = "Режим: Chromium / Electron — ярлыки, WebView2 и Mini-TUN настроятся автоматически (если уже открыто — перезапустите 1 раз).";
             }
             else if (mode == "gecko")
             {
@@ -381,7 +434,7 @@ namespace UnityMeshVPNApp
             }
             else
             {
-                _modeHint.Text = "Режим: Прокси SOCKS5/HTTP — выделенный порт + запуск с HTTP_PROXY/ALL_PROXY (или добавьте домены выше).";
+                _modeHint.Text = "Режим: Авто-прокси + WebView2 + Mini-TUN — выделится порт и настроятся домены/WebView2 автоматически.";
             }
         }
 
@@ -472,6 +525,16 @@ namespace UnityMeshVPNApp
                 { "Telegram Desktop", System.IO.Path.Combine(local, @"Telegram Desktop\Telegram.exe") },
                 { "VS Code", System.IO.Path.Combine(local, @"Programs\Microsoft VS Code\Code.exe") },
                 { "Obsidian", System.IO.Path.Combine(local, @"Programs\Obsidian\Obsidian.exe") },
+                { "Serein", System.IO.Path.Combine(local, @"Programs\Serein\serein.exe") },
+                { "Vesktop", System.IO.Path.Combine(local, @"Programs\Vesktop\Vesktop.exe") },
+                { "Equibop", System.IO.Path.Combine(local, @"Programs\Equibop\Equibop.exe") },
+                { "Legcord", System.IO.Path.Combine(local, @"Programs\Legcord\Legcord.exe") },
+                { "Spotube", System.IO.Path.Combine(local, @"Programs\Spotube\spotube.exe") },
+                { "Cider", System.IO.Path.Combine(local, @"Programs\Cider\Cider.exe") },
+                { "Tidal", System.IO.Path.Combine(local, @"TIDAL\TIDAL.exe") },
+                { "ChatGPT", System.IO.Path.Combine(local, @"Programs\ChatGPT\ChatGPT.exe") },
+                { "Claude", System.IO.Path.Combine(local, @"Programs\Claude\Claude.exe") },
+                { "Cursor", System.IO.Path.Combine(local, @"Programs\cursor\Cursor.exe") },
                 { "Notion", System.IO.Path.Combine(local, @"Programs\Notion\Notion.exe") },
                 { "qBittorrent", System.IO.Path.Combine(pf, @"qBittorrent\qbittorrent.exe") }
             };
@@ -1339,13 +1402,13 @@ namespace UnityMeshVPNApp
 
             _rescanBrowsersBtn = new WpfButton();
             _rescanBrowsersBtn.Template = _flatBtnTemplate;
-            _rescanBrowsersBtn.Content = new TextBlock { Text = "\u21BB Браузеры", Foreground = BrushFromHex("#CBD5E1"), FontSize = 11.2, FontWeight = FontWeights.Medium };
+            _rescanBrowsersBtn.Content = new TextBlock { Text = "\u21BB Найти", Foreground = BrushFromHex("#CBD5E1"), FontSize = 11.2, FontWeight = FontWeights.Medium };
             _rescanBrowsersBtn.Background = BrushFromHex("#1D2436");
             _rescanBrowsersBtn.BorderBrush = BrushFromHex("#2E3852");
             _rescanBrowsersBtn.BorderThickness = new Thickness(1);
             _rescanBrowsersBtn.Padding = new Thickness(8, 4, 8, 4);
             _rescanBrowsersBtn.Margin = new Thickness(0, 0, 6, 0);
-            _rescanBrowsersBtn.ToolTip = "Найти и автоматически настроить все установленные браузеры";
+            _rescanBrowsersBtn.ToolTip = "Найти установленные браузеры и программы (Discord, Serein, Spotify, Telegram) и скрыть удалённые";
             _rescanBrowsersBtn.Cursor = System.Windows.Input.Cursors.Hand;
             _rescanBrowsersBtn.Click += RescanBrowsersBtn_Click;
 
@@ -1981,9 +2044,11 @@ namespace UnityMeshVPNApp
             }
             if (app.Mode == "chromium")
             {
-                return "Chromium прокси • :" + app.Port + domNote;
+                return "Ярлыки + WebView2 \u2022 :" + app.Port + domNote;
             }
-            return "SOCKS5 :" + app.Port + " • HTTP :" + app.HttpPort + domNote;
+            return string.IsNullOrWhiteSpace(app.Domains)
+                ? ("WebView2 + прокси \u2022 :" + app.Port)
+                : ("Mini-TUN + WebView2 \u2022 :" + app.Port);
         }
 
         private void RescanBrowsersBtn_Click(object sender, RoutedEventArgs e)
@@ -2007,13 +2072,13 @@ namespace UnityMeshVPNApp
                     DaemonStatus st = (t.Exception == null) ? t.Result : new DaemonStatus();
                     if (st.Online)
                     {
-                        _diagText.Text = "Все установленные браузеры найдены и настроены автоматически";
+                        _diagText.Text = "Список программ и браузеров обновлён по установленным на ПК";
                         _diagText.Foreground = BrushFromHex("#4ADE80");
                         ApplyStatus(st);
                     }
                     else
                     {
-                        _diagText.Text = "Не удалось обновить браузеры (служба не отвечает)";
+                        _diagText.Text = "Не удалось обновить список программ (служба не отвечает)";
                         _diagText.Foreground = BrushFromHex("#F87171");
                     }
                 }));
@@ -2069,7 +2134,7 @@ namespace UnityMeshVPNApp
                             }
                             else if (added != null)
                             {
-                                _diagText.Text = added.Name + " добавлен (порт :" + added.Port + ") — нажмите \u25B6 для запуска";
+                                _diagText.Text = added.Name + " добавлен и настроен автоматически (:" + added.Port + ")";
                             }
                             _diagText.Foreground = BrushFromHex("#4ADE80");
                             ApplyStatus(st);
