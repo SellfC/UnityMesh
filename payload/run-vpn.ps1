@@ -1,4 +1,4 @@
-$ErrorActionPreference = 'Continue'
+﻿$ErrorActionPreference = 'Continue'
 $base = "C:\Users\Public\Documents\UnityMeshVPN"
 $binDir = "$base\bin"
 $logDir = "$base\logs"
@@ -63,6 +63,66 @@ function Get-UnbiasedSeconds {
         }
     } catch {}
     return -1.0
+}
+
+if (-not ("UnityMeshNetWatcher" -as [type])) {
+    $watcherCs = @'
+using System;
+using System.Net.NetworkInformation;
+using System.Threading;
+using Microsoft.Win32;
+
+public static class UnityMeshNetWatcher {
+    private static int _started = 0;
+    private static int _wakePending = 0;
+    private static int _netPending = 0;
+    private static long _lastNetTicks = 0;
+
+    private static void OnPowerMode(object s, PowerModeChangedEventArgs e) {
+        if (e.Mode == PowerModes.Resume) {
+            Interlocked.Exchange(ref _wakePending, 1);
+        }
+    }
+    private static void OnNetChanged(object s, EventArgs e) {
+        Interlocked.Exchange(ref _lastNetTicks, DateTime.UtcNow.Ticks);
+        Interlocked.Exchange(ref _netPending, 1);
+    }
+    private static void OnAvailChanged(object s, NetworkAvailabilityEventArgs e) {
+        Interlocked.Exchange(ref _lastNetTicks, DateTime.UtcNow.Ticks);
+        Interlocked.Exchange(ref _netPending, 1);
+    }
+    public static void Start() {
+        if (Interlocked.Exchange(ref _started, 1) != 0) return;
+        try { SystemEvents.PowerModeChanged += OnPowerMode; } catch {}
+        try { NetworkChange.NetworkAddressChanged += OnNetChanged; } catch {}
+        try { NetworkChange.NetworkAvailabilityChanged += OnAvailChanged; } catch {}
+    }
+    public static void Stop() {
+        if (Interlocked.Exchange(ref _started, 0) == 0) return;
+        try { SystemEvents.PowerModeChanged -= OnPowerMode; } catch {}
+        try { NetworkChange.NetworkAddressChanged -= OnNetChanged; } catch {}
+        try { NetworkChange.NetworkAvailabilityChanged -= OnAvailChanged; } catch {}
+    }
+    public static bool ConsumeWake() {
+        return Interlocked.Exchange(ref _wakePending, 0) != 0;
+    }
+    public static bool ConsumeNetChange(int debounceMs) {
+        if (Volatile.Read(ref _netPending) == 0) return false;
+        long last = Interlocked.Read(ref _lastNetTicks);
+        if ((DateTime.UtcNow.Ticks - last) < ((long)debounceMs * 10000L)) return false;
+        return Interlocked.Exchange(ref _netPending, 0) != 0;
+    }
+}
+'@
+    Add-Type -TypeDefinition $watcherCs -Language CSharp -ErrorAction SilentlyContinue
+}
+
+function Flush-SystemDnsCache {
+    try {
+        Clear-DnsClientCache -ErrorAction Stop
+    } catch {
+        try { ipconfig /flushdns | Out-Null } catch {}
+    }
 }
 
 $authToken = ""
@@ -1447,6 +1507,17 @@ $script:healthProbeToggle = $false
 $script:lastHealthProbeAt = [DateTime]::MinValue
 $script:lastProbeRttMs     = -1
 $script:lastLiveProbeRttMs = -1
+$script:highRttStreak      = 0
+$script:lastDegradeSwitchAt   = [DateTime]::MinValue
+$script:degradeRttThresholdMs = 350
+$script:degradeStreakRequired = 3
+$script:degradeCooldownSec    = 300
+
+$script:geodataLastCheckPath = "$base\geodata-lastcheck.txt"
+$script:geodataReadyDir      = "$logDir\geodata-ready"
+$script:geodataWorkerScript  = "$logDir\geodata-worker.ps1"
+$script:geodataWorkerProc    = $null
+$script:geodataIntervalDays  = 7
 
 $script:cacheLastAt    = [DateTime]::MinValue
 $script:cachedTunUp    = $false
@@ -2005,6 +2076,43 @@ function Select-WorkingProfile([string]$reason, [bool]$preferDifferent, [bool]$a
     return $false
 }
 
+function Try-SwitchToFasterProfile([int]$currentRtt) {
+    if (-not $script:vpnEnabled) { return $false }
+    $pref = [string]$script:state.preferred_profile
+    if ($pref -and $pref -ne "auto") { return $false }
+
+    $cur = Get-ActiveProfile
+    $bestProf = $null
+    $bestRtt = [int]::MaxValue
+    foreach ($cand in $script:vpnProfiles) {
+        if ($cand.id -eq $cur.id) { continue }
+        $script:lastLiveProbeRttMs = -1
+        if (Test-ProfileLive $cand) {
+            $r = [int]$script:lastLiveProbeRttMs
+            if ($r -gt 0 -and $r -lt $bestRtt) {
+                $bestRtt = $r
+                $bestProf = $cand
+            }
+        }
+    }
+
+    $maxAllowed = [int][Math]::Round($currentRtt * 0.65)
+    if ($null -ne $bestProf -and $bestRtt -le $maxAllowed -and (($currentRtt - $bestRtt) -ge 80)) {
+        $script:state.active_profile = $bestProf.id
+        Save-State
+        Remember-NetworkProfile $bestProf.id
+        Write-DaemonLog "Smart failover (degraded): $($cur.id) (${currentRtt}ms) -> $($bestProf.id) (${bestRtt}ms)"
+        Start-Xray $true | Out-Null
+        Flush-SystemDnsCache
+        $script:lastProbeRttMs = $bestRtt
+        return $true
+    }
+
+    $bestStr = if ($bestProf) { "$($bestProf.id) ${bestRtt}ms" } else { "none" }
+    Write-DaemonLog "Degraded probe (${currentRtt}ms on $($cur.id)): keeping active profile (best alt: $bestStr)"
+    return $false
+}
+
 function Resolve-Ipv4UdpDirect([string]$name, [string]$server, [int]$timeoutMs = 350) {
     $ips = @()
     if ([string]::IsNullOrWhiteSpace($name) -or [string]::IsNullOrWhiteSpace($server)) { return $ips }
@@ -2363,6 +2471,19 @@ function Step-HealthProbe {
         $script:healthFailCount = 0
         $script:failoverStreak = 0
         $script:lastProbeRttMs = $probeMs
+        $prefMode = [string]$script:state.preferred_profile
+        if (($prefMode -eq "" -or $prefMode -eq "auto") -and $probeMs -ge $script:degradeRttThresholdMs) {
+            $script:highRttStreak++
+            if ($script:highRttStreak -ge $script:degradeStreakRequired -and (((Get-Date) - $script:lastDegradeSwitchAt).TotalSeconds -ge $script:degradeCooldownSec)) {
+                $script:highRttStreak = 0
+                $script:lastDegradeSwitchAt = Get-Date
+                $null = Try-SwitchToFasterProfile $probeMs
+            } elseif ($script:highRttStreak -lt $script:degradeStreakRequired) {
+                $script:lastHealthProbeAt = (Get-Date).AddSeconds(-40)
+            }
+        } else {
+            $script:highRttStreak = 0
+        }
         return
     }
 
@@ -2498,6 +2619,7 @@ function Enable-Vpn {
     Reset-HealthProbe
     $script:healthFailCount = 0
     $script:failoverStreak = 0
+    $script:highRttStreak = 0
     $plan = Get-ActiveTunPlan
     Write-DaemonLog "Enable-Vpn requested (discord=$($plan.discord_on), domains=$($plan.domains.Count))"
     $null = Select-WorkingProfile "vpn enable" $false
@@ -2509,7 +2631,7 @@ function Enable-Vpn {
         Stop-SingBox
         Remove-DiscordNrpt
     }
-    ipconfig /flushdns | Out-Null
+    Flush-SystemDnsCache
     $script:vpnEnabled = $true
     $script:connectedAt = Get-Date
     Refresh-NetCache -Force
@@ -2527,12 +2649,356 @@ function Disable-Vpn {
     Reset-HealthProbe
     $script:healthFailCount = 0
     $script:failoverStreak = 0
+    $script:highRttStreak = 0
     Stop-SingBox
     Remove-DiscordNrpt
     Start-Xray $false | Out-Null
-    ipconfig /flushdns | Out-Null
+    Flush-SystemDnsCache
     Refresh-NetCache -Force
     Write-DaemonLog "Disable-Vpn complete (xray running in direct pass-through mode)."
+}
+
+function Invoke-WakeRecovery([string]$reason) {
+    Write-DaemonLog "Wake/resume recovery ($reason)..."
+    Reset-HealthProbe
+    $script:healthFailCount = 0
+    $script:highRttStreak = 0
+    Start-Sleep -Milliseconds 900
+    Refresh-NetCache -Force
+    $wakeFp = Get-NetFingerprint
+    $script:lastHasNet = $wakeFp.has_net
+    $script:lastNetFingerprint = $wakeFp.fingerprint
+    $plan = Get-ActiveTunPlan
+    if ($script:vpnEnabled) {
+        if ($null -eq $script:xrayProc -or $script:xrayProc.HasExited -or (-not (Test-ActiveTunnelFast))) {
+            $null = Select-WorkingProfile $reason $false
+            Start-Xray $true | Out-Null
+        } else {
+            Write-DaemonLog "Active xray tunnel survived sleep; keeping PID=$($script:xrayProc.Id)."
+        }
+        if ($plan.need_singbox) {
+            if (-not $script:cachedTunUp -or ($script:cachedLocalDns -and $script:cachedLocalDns -ne $script:activeSingBoxLocalDns)) {
+                Sync-SingBoxAndNrpt
+            } else {
+                Enforce-DiscordTunClean
+                Flush-SystemDnsCache
+            }
+        } else {
+            Flush-SystemDnsCache
+        }
+    }
+}
+
+function Invoke-NetChangeRecovery([string]$reason, $fp) {
+    Refresh-NetCache -Force
+    $plan = Get-ActiveTunPlan
+    if ($script:vpnEnabled -and $fp.has_net) {
+        Write-DaemonLog "Network change recovery ($reason): $($script:lastNetFingerprint) -> $($fp.fingerprint)"
+        Reset-HealthProbe
+        $script:healthFailCount = 0
+        $script:failoverStreak = 0
+        $script:highRttStreak = 0
+        $null = Select-WorkingProfile $reason $false
+        Start-Xray $true | Out-Null
+        if ($plan.need_singbox) {
+            if (-not $script:cachedTunUp -or ($script:cachedLocalDns -and $script:cachedLocalDns -ne $script:activeSingBoxLocalDns)) {
+                Sync-SingBoxAndNrpt
+            } else {
+                Enforce-DiscordTunClean
+                Flush-SystemDnsCache
+            }
+        } else {
+            Flush-SystemDnsCache
+        }
+    }
+}
+
+function Start-GeodataAutoUpdateIfDue {
+    if (-not $script:vpnEnabled -or -not $script:lastHasNet -or $null -eq $script:connectedAt) { return }
+    if (((Get-Date) - $script:connectedAt).TotalSeconds -lt 120) { return }
+    if ($null -ne $script:geodataWorkerProc -and (-not $script:geodataWorkerProc.HasExited)) { return }
+
+    $due = $true
+    if (Test-Path -LiteralPath $script:geodataLastCheckPath) {
+        try {
+            $rawTs = ([System.IO.File]::ReadAllText($script:geodataLastCheckPath, $utf8NoBom)).Trim()
+            [DateTime]$lastDt = [DateTime]::MinValue
+            if ([DateTime]::TryParse($rawTs, [System.Globalization.CultureInfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::RoundtripKind, [ref]$lastDt)) {
+                if (([DateTime]::UtcNow - $lastDt.ToUniversalTime()).TotalDays -lt $script:geodataIntervalDays) {
+                    $due = $false
+                }
+            }
+        } catch {}
+    }
+    if (-not $due) { return }
+
+    $workerBody = @'
+$ErrorActionPreference = 'Stop'
+$base      = '__BASE__'
+$binDir    = '__BINDIR__'
+$logDir    = '__LOGDIR__'
+$lastPath  = '__LASTPATH__'
+$readyDir  = '__READYDIR__'
+$stageDir  = Join-Path $logDir 'geodata-stage'
+$utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+
+try {
+    [System.IO.File]::WriteAllText($lastPath, ([DateTime]::UtcNow.ToString('o')), $utf8NoBom)
+    if (Test-Path -LiteralPath $stageDir) { Remove-Item -LiteralPath $stageDir -Recurse -Force -ErrorAction SilentlyContinue }
+    New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
+
+    $baseUrl = 'https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download'
+    $changedNames = New-Object System.Collections.Generic.List[string]
+    $expectedHashes = @{}
+
+    foreach ($name in @('geosite.dat', 'geoip.dat')) {
+        $sumText = & curl.exe -fsSL -x http://127.0.0.1:10813 --connect-timeout 15 --max-time 20 ($baseUrl + '/' + $name + '.sha256sum') 2>$null
+        if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($sumText)) { continue }
+        $firstTok = ((@($sumText) -join ' ').Trim() -split '\s+')[0].Trim().ToLowerInvariant()
+        if ($firstTok -notmatch '^[0-9a-f]{64}$') { continue }
+
+        $localFile = Join-Path $binDir $name
+        $localHash = ''
+        if (Test-Path -LiteralPath $localFile) {
+            $localHash = (Get-FileHash -LiteralPath $localFile -Algorithm SHA256).Hash.ToLowerInvariant()
+        }
+        if ($localHash -ne $firstTok) {
+            $expectedHashes[$name] = $firstTok
+            $changedNames.Add($name)
+        }
+    }
+
+    if ($changedNames.Count -eq 0) {
+        Remove-Item -LiteralPath $stageDir -Recurse -Force -ErrorAction SilentlyContinue
+        exit 0
+    }
+
+    foreach ($name in $changedNames) {
+        $dst = Join-Path $stageDir $name
+        & curl.exe -fsSL -x http://127.0.0.1:10813 --connect-timeout 15 --max-time 60 ($baseUrl + '/' + $name) -o $dst 2>$null
+        if ($LASTEXITCODE -ne 0 -or (-not (Test-Path -LiteralPath $dst))) { throw "Download failed for $name" }
+        if ((Get-Item -LiteralPath $dst).Length -lt 500000) { throw "Downloaded $name too small" }
+        $gotHash = (Get-FileHash -LiteralPath $dst -Algorithm SHA256).Hash.ToLowerInvariant()
+        if ($gotHash -ne $expectedHashes[$name]) { throw "SHA256 mismatch for $name" }
+    }
+
+    foreach ($name in @('geosite.dat', 'geoip.dat')) {
+        $stageFile = Join-Path $stageDir $name
+        if (-not (Test-Path -LiteralPath $stageFile)) {
+            $curFile = Join-Path $binDir $name
+            if (Test-Path -LiteralPath $curFile) {
+                Copy-Item -LiteralPath $curFile -Destination $stageFile -Force
+            }
+        }
+    }
+
+    $testCfg = Join-Path $base 'xray.runtime.json'
+    if (-not (Test-Path -LiteralPath $testCfg)) { $testCfg = Join-Path $base 'xray.json' }
+    if (Test-Path -LiteralPath $testCfg) {
+        $prevAsset = $env:XRAY_LOCATION_ASSET
+        $env:XRAY_LOCATION_ASSET = $stageDir
+        & (Join-Path $binDir 'xray.exe') run -test -c $testCfg *> $null
+        $rc = $LASTEXITCODE
+        $env:XRAY_LOCATION_ASSET = $prevAsset
+        if ($rc -ne 0) { throw "xray -test failed with code $rc" }
+    }
+
+    if (Test-Path -LiteralPath $readyDir) { Remove-Item -LiteralPath $readyDir -Recurse -Force -ErrorAction SilentlyContinue }
+    New-Item -ItemType Directory -Force -Path $readyDir | Out-Null
+    foreach ($name in $changedNames) {
+        Move-Item -LiteralPath (Join-Path $stageDir $name) -Destination (Join-Path $readyDir $name) -Force
+    }
+    [System.IO.File]::WriteAllText((Join-Path $readyDir 'ready.flag'), ($changedNames -join ','), $utf8NoBom)
+    Remove-Item -LiteralPath $stageDir -Recurse -Force -ErrorAction SilentlyContinue
+    exit 0
+} catch {
+    if (Test-Path -LiteralPath $stageDir) { Remove-Item -LiteralPath $stageDir -Recurse -Force -ErrorAction SilentlyContinue }
+    exit 1
+}
+'@
+    $workerBody = $workerBody.Replace('__BASE__', $base).Replace('__BINDIR__', $binDir).Replace('__LOGDIR__', $logDir).Replace('__LASTPATH__', $script:geodataLastCheckPath).Replace('__READYDIR__', $script:geodataReadyDir)
+    try {
+        [System.IO.File]::WriteAllText($script:geodataWorkerScript, $workerBody, [System.Text.Encoding]::UTF8)
+        $script:geodataWorkerProc = Start-Process -FilePath "powershell.exe" `
+            -ArgumentList @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $script:geodataWorkerScript) `
+            -WindowStyle Hidden `
+            -PassThru
+        Write-DaemonLog "Started background geodata update check (PID=$($script:geodataWorkerProc.Id))."
+    } catch {
+        Write-DaemonLog "WARNING: Failed to start geodata worker: $_"
+    }
+}
+
+function Apply-PendingGeodataUpdate {
+    $flagPath = Join-Path $script:geodataReadyDir "ready.flag"
+    if (-not (Test-Path -LiteralPath $flagPath)) { return }
+
+    Write-DaemonLog "Applying validated geodata update..."
+    $applied = @()
+    $backups = @{}
+    try {
+        if ($script:xrayProc -and -not $script:xrayProc.HasExited) {
+            Stop-Process -Id $script:xrayProc.Id -Force -ErrorAction SilentlyContinue
+            try { $script:xrayProc.WaitForExit(2000) | Out-Null } catch {}
+        }
+        Stop-ByExactPath $xrayExe
+        $stopDeadline = (Get-Date).AddSeconds(3)
+        while ((Get-Date) -lt $stopDeadline) {
+            $stillXray = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { $_.ExecutablePath -eq $xrayExe }
+            if (-not $stillXray -and -not (Test-PortListening 10808)) { break }
+            Start-Sleep -Milliseconds 100
+        }
+
+        foreach ($name in @("geosite.dat", "geoip.dat")) {
+            $readyFile = Join-Path $script:geodataReadyDir $name
+            if (Test-Path -LiteralPath $readyFile) {
+                $dstFile = Join-Path $binDir $name
+                $bakFile = "$dstFile.bak"
+                if (Test-Path -LiteralPath $dstFile) {
+                    Copy-Item -LiteralPath $dstFile -Destination $bakFile -Force -ErrorAction Stop
+                    $backups[$dstFile] = $bakFile
+                }
+                Copy-Item -LiteralPath $readyFile -Destination $dstFile -Force -ErrorAction Stop
+                $applied += $name
+            }
+        }
+        foreach ($bak in $backups.Values) {
+            if (Test-Path -LiteralPath $bak) { Remove-Item -LiteralPath $bak -Force -ErrorAction SilentlyContinue }
+        }
+        Write-DaemonLog ("Geodata updated successfully: " + ($applied -join ", "))
+    } catch {
+        Write-DaemonLog "ERROR applying geodata update, rolling back: $_"
+        foreach ($dstFile in $backups.Keys) {
+            $bak = $backups[$dstFile]
+            if (Test-Path -LiteralPath $bak) {
+                try { Copy-Item -LiteralPath $bak -Destination $dstFile -Force -ErrorAction SilentlyContinue } catch {}
+                try { Remove-Item -LiteralPath $bak -Force -ErrorAction SilentlyContinue } catch {}
+            }
+        }
+    } finally {
+        if (Test-Path -LiteralPath $script:geodataReadyDir) {
+            Remove-Item -LiteralPath $script:geodataReadyDir -Recurse -Force -ErrorAction SilentlyContinue
+        }
+        Start-Xray $script:vpnEnabled | Out-Null
+        Flush-SystemDnsCache
+    }
+}
+
+function Diagnose-AppTraffic($app) {
+    $appName = [string]$app.name
+    $mode = [string]$app.mode
+    $appPort = [int]$app.port
+    $appHttpPort = [int]$app.http_port
+    $exePath = [string]$app.exe
+    $exeLeaf = if ([string]::IsNullOrWhiteSpace($exePath)) { "" } else { [System.IO.Path]::GetFileName($exePath).ToLowerInvariant() }
+
+    $pids = @()
+    if (-not [string]::IsNullOrWhiteSpace($exeLeaf)) {
+        try {
+            $procs = @(Get-CimInstance Win32_Process -Filter ("Name='" + $exeLeaf.Replace("'", "''") + "'") -ErrorAction SilentlyContinue)
+            if (-not [string]::IsNullOrWhiteSpace($exePath) -and $procs.Count -gt 1) {
+                $exact = @($procs | Where-Object { $_.ExecutablePath -and ($_.ExecutablePath.ToLowerInvariant() -eq $exePath.ToLowerInvariant()) })
+                if ($exact.Count -gt 0) { $procs = $exact }
+            }
+            $pids = @($procs | ForEach-Object { [int]$_.ProcessId } | Where-Object { $_ -gt 0 })
+        } catch {}
+    }
+
+    if (-not $script:vpnEnabled) {
+        return ('{{"ok":true,"status":"off","app_name":"{0}","mode":"{1}","port":{2},"pids":{3},"via_proxy":0,"via_tun":0,"direct":0,"udp":0,"summary":"{4}","hint":"{5}","sample_direct":[]}}' -f `
+            (Escape-JsonAscii $appName), (Escape-JsonAscii $mode), $appPort, $pids.Count,
+            (Escape-JsonAscii "VPN сейчас выключен — весь трафик идёт напрямую."),
+            (Escape-JsonAscii "Включите главный тумблер VPN на вкладке «Главная» и повторите проверку."))
+    }
+
+    if (-not [bool]$app.enabled) {
+        return ('{{"ok":true,"status":"off","app_name":"{0}","mode":"{1}","port":{2},"pids":{3},"via_proxy":0,"via_tun":0,"direct":0,"udp":0,"summary":"{4}","hint":"{5}","sample_direct":[]}}' -f `
+            (Escape-JsonAscii $appName), (Escape-JsonAscii $mode), $appPort, $pids.Count,
+            (Escape-JsonAscii "Для этой программы VPN отключён в списке."),
+            (Escape-JsonAscii "Включите переключатель рядом с программой и перезапустите её."))
+    }
+
+    if ($pids.Count -eq 0) {
+        return ('{{"ok":true,"status":"idle","app_name":"{0}","mode":"{1}","port":{2},"pids":0,"via_proxy":0,"via_tun":0,"direct":0,"udp":0,"summary":"{3}","hint":"{4}","sample_direct":[]}}' -f `
+            (Escape-JsonAscii $appName), (Escape-JsonAscii $mode), $appPort,
+            (Escape-JsonAscii "Процесс не запущен."),
+            (Escape-JsonAscii "Откройте программу (или нажмите ▶ рядом с ней) и нажмите «Повторить»."))
+    }
+
+    $viaProxy = 0
+    $viaTun = 0
+    $direct = 0
+    $udpCount = 0
+    $directSamples = New-Object System.Collections.Generic.List[string]
+
+    try {
+        $conns = @(Get-NetTCPConnection -OwningProcess $pids -ErrorAction SilentlyContinue)
+        foreach ($c in $conns) {
+            $stStr = [string]$c.State
+            if ($stStr -eq "Listen" -or $stStr -eq "Bound") { continue }
+            $remIp = [string]$c.RemoteAddress
+            $remPort = [int]$c.RemotePort
+            $locIp = [string]$c.LocalAddress
+
+            $isLoop = ($remIp -eq "127.0.0.1" -or $remIp -eq "::1" -or $remIp -eq "0.0.0.0" -or $remIp -eq "::")
+            $isLan = ($remIp -like "192.168.*" -or $remIp -like "10.*" -or $remIp -like "fe80:*" -or $remIp -like "169.254.*")
+            if (-not $isLan -and $remIp -match '^172\.(1[6-9]|2[0-9]|3[0-1])\.') { $isLan = $true }
+
+            if (($remIp -eq "127.0.0.1" -or $remIp -eq "::1") -and (($remPort -ge 10808 -and $remPort -le 10899) -or ($appPort -gt 0 -and $remPort -eq $appPort) -or ($appHttpPort -gt 0 -and $remPort -eq $appHttpPort))) {
+                $viaProxy++
+            } elseif ($locIp -eq "172.20.0.1" -or $remIp -like "198.18.*" -or $remIp -like "198.19.*") {
+                $viaTun++
+            } elseif ($isLoop -or $isLan) {
+                continue
+            } else {
+                $direct++
+                $ep = "${remIp}:${remPort}"
+                if ($directSamples.Count -lt 5 -and ($directSamples -notcontains $ep)) {
+                    $directSamples.Add($ep)
+                }
+            }
+        }
+        $udps = @(Get-NetUDPEndpoint -OwningProcess $pids -ErrorAction SilentlyContinue)
+        $udpCount = $udps.Count
+    } catch {}
+
+    $status = "idle"
+    $summary = ""
+    $hint = ""
+    $isTunApp = ($mode -in @("discord_tun", "serein_tun", "telegram_tun"))
+
+    if ($viaProxy -gt 0 -or $viaTun -gt 0) {
+        if ($direct -gt 0 -and -not $isTunApp) {
+            $status = "warn"
+            $summary = "Часть соединений идёт через VPN ($viaProxy/$viaTun), но найдено $direct прямых."
+            $hint = "Закройте все окна программы (включая фон в трее) и запустите её заново через кнопку ▶."
+        } else {
+            $status = "ok"
+            $summary = "Трафик программы идёт через VPN (прокси: $viaProxy, Mini-TUN: $viaTun)."
+            $hint = "Соединения маршрутизируются корректно."
+        }
+    } elseif ($direct -gt 0) {
+        $status = "warn"
+        $summary = "Все $direct активных соединений идут НАПРЯМУЮ в обход VPN!"
+        if ($mode -in @("chromium_policy", "gecko")) {
+            $hint = "Полностью закройте браузер (проверьте фон в трее) и откройте заново — либо добавьте домены сайта в «Исключения»."
+        } elseif ($mode -in @("chromium", "chromium_lnk")) {
+            $hint = "Закройте все окна программы и запускайте её с обновлённого ярлыка или кнопкой ▶ (флаги --proxy-server)."
+        } elseif ($isTunApp) {
+            $hint = "Проверьте, активны ли Mini-TUN и NRPT, и перезапустите программу (после отключения прямых CDN/голоса часть сокетов может идти напрямую — это нормально)."
+        } else {
+            $hint = "Программа игнорирует системный прокси: запускайте её кнопкой ▶ (--launch-proxy) или добавьте её домены в карточку программы для Mini-TUN."
+        }
+    } else {
+        $status = "idle"
+        $summary = "Активных внешних TCP-соединений сейчас нет (процессов: $($pids.Count))."
+        $hint = "Откройте страницу или запустите загрузку внутри программы и нажмите «Повторить»."
+    }
+
+    return ('{{"ok":true,"status":"{0}","app_name":"{1}","mode":"{2}","port":{3},"pids":{4},"via_proxy":{5},"via_tun":{6},"direct":{7},"udp":{8},"summary":"{9}","hint":"{10}","sample_direct":{11}}}' -f `
+        (Escape-JsonAscii $status), (Escape-JsonAscii $appName), (Escape-JsonAscii $mode), $appPort, $pids.Count,
+        $viaProxy, $viaTun, $direct, $udpCount, (Escape-JsonAscii $summary), (Escape-JsonAscii $hint),
+        (Format-JsonStringArray $directSamples.ToArray()))
 }
 
 function Allocate-CustomPort {
@@ -2720,6 +3186,7 @@ function Handle-ControlRequest($client) {
             "POST /vpn/reconnect" {
                 Write-DaemonLog "Reconnect requested"
                 $script:failoverStreak = 0
+                $script:highRttStreak = 0
                 Reset-HealthProbe
                 $script:healthFailCount = 0
                 $found = Select-WorkingProfile "manual reconnect" $true
@@ -2736,11 +3203,12 @@ function Handle-ControlRequest($client) {
                         Start-SingBox $plan | Out-Null
                     } else {
                         Enforce-DiscordTunClean
-                        ipconfig /flushdns | Out-Null
+                        Flush-SystemDnsCache
                     }
                 } else {
                     Stop-SingBox
                     Remove-DiscordNrpt
+                    Flush-SystemDnsCache
                 }
                 $script:vpnEnabled = $true
                 if ($null -eq $script:connectedAt) { $script:connectedAt = Get-Date }
@@ -2779,7 +3247,9 @@ function Handle-ControlRequest($client) {
                     Reset-HealthProbe
                     $script:healthFailCount = 0
                     $script:failoverStreak = 0
+                    $script:highRttStreak = 0
                     Start-Xray $true | Out-Null
+                    Flush-SystemDnsCache
                 }
                 Send-HttpResponse $client 200 "OK" (Get-StatusJson)
             }
@@ -2801,6 +3271,7 @@ function Handle-ControlRequest($client) {
                     if (-not (Hot-UpdateXrayRouting)) {
                         Start-Xray $true | Out-Null
                     }
+                    Flush-SystemDnsCache
                 }
                 Send-HttpResponse $client 200 "OK" (Get-StatusJson)
             }
@@ -2812,6 +3283,7 @@ function Handle-ControlRequest($client) {
                     if (-not (Hot-UpdateXrayRouting)) {
                         Start-Xray $true | Out-Null
                     }
+                    Flush-SystemDnsCache
                 }
                 Send-HttpResponse $client 200 "OK" (Get-StatusJson)
             }
@@ -2833,6 +3305,7 @@ function Handle-ControlRequest($client) {
                     if (-not (Hot-UpdateXrayRouting)) {
                         Start-Xray $true | Out-Null
                     }
+                    Flush-SystemDnsCache
                 }
                 Send-HttpResponse $client 200 "OK" (Get-StatusJson)
             }
@@ -2875,7 +3348,19 @@ function Handle-ControlRequest($client) {
                 if ($app.id -eq "discord" -or $app.id -eq "serein" -or $app.id -eq "telegram" -or $app.id -eq "spotify" -or $hasDomains -or $isNonBrowser) {
                     Sync-SingBoxAndNrpt
                 }
+                if ($script:vpnEnabled) {
+                    Flush-SystemDnsCache
+                }
                 Send-HttpResponse $client 200 "OK" (Get-StatusJson)
+            }
+            "POST /apps/diagnose" {
+                $payload = $req.body | ConvertFrom-Json
+                $app = Get-AppById ([string]$payload.id)
+                if ($null -eq $app) {
+                    Send-HttpResponse $client 404 "Not Found" '{"error":"app_not_found"}'
+                    return
+                }
+                Send-HttpResponse $client 200 "OK" (Diagnose-AppTraffic $app)
             }
             "POST /browsers/rescan" {
                 $added = Sync-InstalledBrowsers -ClearIgnored
@@ -3031,6 +3516,7 @@ try {
     $listener.Start()
     Write-DaemonLog "Control API listening on http://127.0.0.1:10810"
 
+    try { [UnityMeshNetWatcher]::Start() } catch {}
     $lastWatchdog = Get-Date
     $lastBrowserSync = Get-Date
     $lastLoopTick = Get-Date
@@ -3044,42 +3530,34 @@ try {
         } else {
             $wallJump
         }
-        if ($wallJump -ge 20) {
-            if ($sleepSec -lt 15) {
+        if ($wallJump -ge 12) {
+            if ($sleepSec -lt 8) {
                 Write-DaemonLog "Detected CPU/scheduler stall ($([int]$wallJump)s, sleep=$([int]$sleepSec)s); keeping xray running."
                 Reset-HealthProbe
                 $script:healthFailCount = 0
                 $script:lastHealthProbeAt = Get-Date
             } else {
-                Write-DaemonLog "Detected wake from sleep/suspend (wall=$([int]$wallJump)s, sleep=$([int]$sleepSec)s). Checking tunnel..."
-                Reset-HealthProbe
-                $script:healthFailCount = 0
-                Start-Sleep -Seconds 2
-                Refresh-NetCache -Force
-                $wakeFp = Get-NetFingerprint
-                $script:lastHasNet = $wakeFp.has_net
-                $script:lastNetFingerprint = $wakeFp.fingerprint
-                $plan = Get-ActiveTunPlan
-                if ($script:vpnEnabled) {
-                    if ($null -eq $script:xrayProc -or $script:xrayProc.HasExited -or (-not (Test-ActiveTunnelFast))) {
-                        $null = Select-WorkingProfile "wake from sleep" $false
-                        Start-Xray $true | Out-Null
-                    } else {
-                        Write-DaemonLog "Active xray tunnel survived sleep; keeping PID=$($script:xrayProc.Id)."
-                    }
-                    if ($plan.need_singbox) {
-                        if (-not $script:cachedTunUp -or ($script:cachedLocalDns -and $script:cachedLocalDns -ne $script:activeSingBoxLocalDns)) {
-                            Sync-SingBoxAndNrpt
-                        } else {
-                            Enforce-DiscordTunClean
-                            ipconfig /flushdns | Out-Null
-                        }
-                    }
-                }
+                Invoke-WakeRecovery "wake from sleep (wall=$([int]$wallJump)s, sleep=$([int]$sleepSec)s)"
             }
         }
         $lastLoopTick = Get-Date
         $lastUnbiasedSec = Get-UnbiasedSeconds
+
+        $wakeEvt = $false
+        $netEvt = $false
+        try { $wakeEvt = [UnityMeshNetWatcher]::ConsumeWake() } catch {}
+        try { $netEvt = [UnityMeshNetWatcher]::ConsumeNetChange(800) } catch {}
+
+        if ($wakeEvt) {
+            Invoke-WakeRecovery "system PowerMode Resume event"
+        } elseif ($netEvt) {
+            $fpEvt = Get-NetFingerprint
+            if ($script:vpnEnabled -and $fpEvt.has_net -and ((-not $script:lastHasNet) -or ($fpEvt.fingerprint -ne $script:lastNetFingerprint))) {
+                Invoke-NetChangeRecovery "system NetworkChange event" $fpEvt
+            }
+            $script:lastHasNet = $fpEvt.has_net
+            $script:lastNetFingerprint = $fpEvt.fingerprint
+        }
 
         while ($listener.Pending()) {
             $client = $listener.AcceptTcpClient()
@@ -3098,10 +3576,12 @@ try {
                 Start-Xray $script:vpnEnabled | Out-Null
                 Sync-SingBoxAndNrpt
             }
+            Start-GeodataAutoUpdateIfDue
         }
 
         if (((Get-Date) - $lastWatchdog).TotalSeconds -ge 5) {
             $lastWatchdog = Get-Date
+            Apply-PendingGeodataUpdate
             Refresh-NetCache
             if ($null -eq $script:xrayProc -or $script:xrayProc.HasExited) {
                 $ec = if ($script:xrayProc) { $script:xrayProc.ExitCode } else { "null" }
@@ -3121,27 +3601,14 @@ try {
             if ($script:vpnEnabled -and $fp.has_net -and ((-not $script:lastHasNet) -or ($fp.fingerprint -ne $script:lastNetFingerprint))) {
                 Start-Sleep -Milliseconds 1500
                 $fp = Get-NetFingerprint
-                Refresh-NetCache -Force
                 if ($fp.has_net) {
-                    Write-DaemonLog "Detected network/Wi-Fi change ($($script:lastNetFingerprint) -> $($fp.fingerprint)); refreshing xray/sing-box..."
-                    Reset-HealthProbe
-                    $script:healthFailCount = 0
-                    $script:failoverStreak = 0
-                    $null = Select-WorkingProfile "network/Wi-Fi change" $false
-                    Start-Xray $true | Out-Null
-                    if ($plan.need_singbox) {
-                        if (-not $script:cachedTunUp -or ($script:cachedLocalDns -and $script:cachedLocalDns -ne $script:activeSingBoxLocalDns)) {
-                            Sync-SingBoxAndNrpt
-                        } else {
-                            Enforce-DiscordTunClean
-                            ipconfig /flushdns | Out-Null
-                        }
-                    }
+                    Invoke-NetChangeRecovery "watchdog network/Wi-Fi change" $fp
                 }
             } elseif ($script:vpnEnabled -and $plan.need_singbox -and $fp.has_net -and $fp.dns -and $script:activeSingBoxLocalDns -and ($fp.dns -ne $script:activeSingBoxLocalDns)) {
                 Write-DaemonLog "Detected Wi-Fi/Router DNS change ($($script:activeSingBoxLocalDns) -> $($fp.dns)), reloading sing-box..."
                 Refresh-NetCache -Force
                 Sync-SingBoxAndNrpt
+                Flush-SystemDnsCache
             }
             $script:lastHasNet = $fp.has_net
             $script:lastNetFingerprint = $fp.fingerprint
@@ -3158,6 +3625,7 @@ try {
     }
 } finally {
     Write-DaemonLog "Shutting down UnityMeshVPN daemon..."
+    try { [UnityMeshNetWatcher]::Stop() } catch {}
     Reset-HealthProbe
     if ($listener) {
         try { $listener.Stop() } catch {}

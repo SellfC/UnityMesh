@@ -235,6 +235,12 @@ function Invoke-IncrementalUpdate([string]$token) {
         if (-not ($p.StartsWith("payload/") -and (-not $p.StartsWith("payload/src/")))) { continue }
         $rel = $p.Substring(8).Replace("/", "\")
         $localPath = Join-Path $baseDir $rel
+        if (($p -eq "payload/bin/geosite.dat" -or $p -eq "payload/bin/geoip.dat") -and
+            (Test-Path -LiteralPath (Join-Path $baseDir "geodata-lastcheck.txt")) -and
+            (Test-Path -LiteralPath $localPath -PathType Leaf) -and
+            ((Get-Item -LiteralPath $localPath).Length -gt 500000)) {
+            continue
+        }
         $localSha = Get-GitBlobSha $localPath
         if ($localSha -ne [string]$entry.sha) {
             [long]$sz = 0

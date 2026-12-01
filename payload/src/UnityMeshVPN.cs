@@ -815,6 +815,337 @@ namespace UnityMeshVPNApp
         }
     }
 
+    public class AppDiagResult
+    {
+        public bool Ok;
+        public string Status = "idle";
+        public string AppName = "";
+        public string Mode = "";
+        public int Port;
+        public int Pids;
+        public int ViaProxy;
+        public int ViaTun;
+        public int Direct;
+        public int Udp;
+        public string Summary = "";
+        public string Hint = "";
+        public List<string> SampleDirect;
+
+        public AppDiagResult()
+        {
+            SampleDirect = new List<string>();
+        }
+    }
+
+    public class AppDiagDialog : Window
+    {
+        private Border _statusBadge;
+        private TextBlock _statusBadgeText;
+        private TextBlock _tilePidsVal;
+        private TextBlock _tileProxyVal;
+        private TextBlock _tileTunVal;
+        private TextBlock _tileDirectVal;
+        private TextBlock _summaryText;
+        private TextBlock _hintText;
+        private TextBlock _samplesLbl;
+        private TextBlock _samplesText;
+        private WpfButton _refreshBtn;
+        private Func<AppDiagResult> _onRefresh;
+
+        public AppDiagDialog(Window owner, AppDiagResult initial, ControlTemplate flatBtnTemplate, Func<AppDiagResult> onRefresh)
+        {
+            _onRefresh = onRefresh;
+            this.Owner = owner;
+            this.Title = "Диагностика приложения";
+            this.Width = 416;
+            this.SizeToContent = SizeToContent.Height;
+            this.ResizeMode = ResizeMode.NoResize;
+            this.ShowInTaskbar = false;
+            this.WindowStyle = WindowStyle.None;
+            this.AllowsTransparency = true;
+            this.Background = WpfBrushes.Transparent;
+            this.WindowStartupLocation = WindowStartupLocation.CenterOwner;
+            this.FontFamily = new System.Windows.Media.FontFamily("Segoe UI");
+
+            Border outer = new Border();
+            outer.Padding = new Thickness(10);
+            outer.Background = WpfBrushes.Transparent;
+
+            Border card = new Border();
+            card.Background = MainWindow.BrushFromHex("#111622");
+            card.BorderBrush = MainWindow.BrushFromHex("#2E3852");
+            card.BorderThickness = new Thickness(1);
+            card.CornerRadius = new CornerRadius(14);
+            card.Effect = new DropShadowEffect
+            {
+                Color = WpfColors.Black,
+                BlurRadius = 18,
+                ShadowDepth = 4,
+                Opacity = 0.65
+            };
+
+            StackPanel stack = new StackPanel();
+            stack.Margin = new Thickness(18, 14, 18, 16);
+
+            Grid hdr = new Grid();
+            hdr.Background = WpfBrushes.Transparent;
+            hdr.MouseLeftButtonDown += delegate(object sender, MouseButtonEventArgs e)
+            {
+                if (e.ChangedButton == MouseButton.Left) this.DragMove();
+            };
+            hdr.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            hdr.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            StackPanel titleCol = new StackPanel();
+            titleCol.VerticalAlignment = VerticalAlignment.Center;
+            TextBlock title = new TextBlock();
+            title.Text = !string.IsNullOrEmpty(initial.AppName) ? ("Проверка: " + initial.AppName) : "Диагностика программы";
+            title.Foreground = MainWindow.BrushFromHex("#F8FAFC");
+            title.FontSize = 14.5;
+            title.FontWeight = FontWeights.SemiBold;
+            title.TextTrimming = TextTrimming.CharacterEllipsis;
+            titleCol.Children.Add(title);
+
+            string modeLabel = string.IsNullOrEmpty(initial.Mode) ? "прокси" : initial.Mode;
+            if (initial.Port > 0) modeLabel += " • :" + initial.Port;
+            TextBlock sub = new TextBlock();
+            sub.Text = modeLabel;
+            sub.Foreground = MainWindow.BrushFromHex("#64748B");
+            sub.FontSize = 10.6;
+            sub.Margin = new Thickness(0, 1, 0, 0);
+            titleCol.Children.Add(sub);
+            Grid.SetColumn(titleCol, 0);
+
+            WpfButton xBtn = new WpfButton();
+            xBtn.Content = "\u2715";
+            xBtn.Foreground = MainWindow.BrushFromHex("#94A3B8");
+            xBtn.Background = WpfBrushes.Transparent;
+            xBtn.BorderThickness = new Thickness(0);
+            xBtn.Width = 26;
+            xBtn.Height = 26;
+            xBtn.Cursor = System.Windows.Input.Cursors.Hand;
+            xBtn.Click += delegate { this.Close(); };
+            Grid.SetColumn(xBtn, 1);
+
+            hdr.Children.Add(titleCol);
+            hdr.Children.Add(xBtn);
+            stack.Children.Add(hdr);
+
+            _statusBadge = new Border();
+            _statusBadge.CornerRadius = new CornerRadius(8);
+            _statusBadge.BorderThickness = new Thickness(1);
+            _statusBadge.Padding = new Thickness(10, 6, 10, 6);
+            _statusBadge.Margin = new Thickness(0, 10, 0, 10);
+            _statusBadgeText = new TextBlock();
+            _statusBadgeText.FontSize = 12;
+            _statusBadgeText.FontWeight = FontWeights.SemiBold;
+            _statusBadgeText.TextWrapping = TextWrapping.Wrap;
+            _statusBadge.Child = _statusBadgeText;
+            stack.Children.Add(_statusBadge);
+
+            // 4 compact metric tiles
+            Grid tiles = new Grid();
+            tiles.Margin = new Thickness(0, 0, 0, 10);
+            for (int c = 0; c < 4; c++)
+            {
+                tiles.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                if (c < 3) tiles.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(6) });
+            }
+            tiles.Children.Add(BuildTile("ПРОЦЕССЫ", out _tilePidsVal, 0));
+            tiles.Children.Add(BuildTile("ПРОКСИ", out _tileProxyVal, 2));
+            tiles.Children.Add(BuildTile("MINI-TUN", out _tileTunVal, 4));
+            tiles.Children.Add(BuildTile("НАПРЯМУЮ", out _tileDirectVal, 6));
+            stack.Children.Add(tiles);
+
+            _summaryText = new TextBlock();
+            _summaryText.Foreground = MainWindow.BrushFromHex("#E2E8F0");
+            _summaryText.FontSize = 12;
+            _summaryText.TextWrapping = TextWrapping.Wrap;
+            _summaryText.Margin = new Thickness(0, 0, 0, 8);
+            stack.Children.Add(_summaryText);
+
+            Border hintBox = new Border();
+            hintBox.Background = MainWindow.BrushFromHex("#0C111C");
+            hintBox.BorderBrush = MainWindow.BrushFromHex("#1F293D");
+            hintBox.BorderThickness = new Thickness(1);
+            hintBox.CornerRadius = new CornerRadius(9);
+            hintBox.Padding = new Thickness(10, 8, 10, 8);
+            hintBox.Margin = new Thickness(0, 0, 0, 10);
+            _hintText = new TextBlock();
+            _hintText.Foreground = MainWindow.BrushFromHex("#94A3B8");
+            _hintText.FontSize = 11.4;
+            _hintText.TextWrapping = TextWrapping.Wrap;
+            hintBox.Child = _hintText;
+            stack.Children.Add(hintBox);
+
+            _samplesLbl = new TextBlock();
+            _samplesLbl.Text = "Примеры прямых подключений:";
+            _samplesLbl.Foreground = MainWindow.BrushFromHex("#64748B");
+            _samplesLbl.FontSize = 10.6;
+            _samplesLbl.Margin = new Thickness(0, 0, 0, 3);
+            stack.Children.Add(_samplesLbl);
+
+            _samplesText = new TextBlock();
+            _samplesText.Foreground = MainWindow.BrushFromHex("#FBBF24");
+            _samplesText.FontSize = 11;
+            _samplesText.TextWrapping = TextWrapping.Wrap;
+            _samplesText.Margin = new Thickness(0, 0, 0, 10);
+            stack.Children.Add(_samplesText);
+
+            Grid btnGrid = new Grid();
+            btnGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            btnGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(8) });
+            btnGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+
+            _refreshBtn = new WpfButton();
+            _refreshBtn.Template = flatBtnTemplate;
+            _refreshBtn.Content = new TextBlock { Text = "\u21BB Повторить", Foreground = MainWindow.BrushFromHex("#CBD5E1"), FontSize = 12 };
+            _refreshBtn.Background = MainWindow.BrushFromHex("#1B2132");
+            _refreshBtn.BorderBrush = MainWindow.BrushFromHex("#2D3650");
+            _refreshBtn.BorderThickness = new Thickness(1);
+            _refreshBtn.Padding = new Thickness(10, 8, 10, 8);
+            _refreshBtn.Cursor = System.Windows.Input.Cursors.Hand;
+            _refreshBtn.Click += RefreshBtn_Click;
+            Grid.SetColumn(_refreshBtn, 0);
+
+            WpfButton closeBtn = new WpfButton();
+            closeBtn.Template = flatBtnTemplate;
+            closeBtn.Content = new TextBlock { Text = "Закрыть", Foreground = MainWindow.BrushFromHex("#E2E8F0"), FontSize = 12, FontWeight = FontWeights.SemiBold };
+            closeBtn.Background = MainWindow.BrushFromHex("#182235");
+            closeBtn.BorderBrush = MainWindow.BrushFromHex("#2E3E5E");
+            closeBtn.BorderThickness = new Thickness(1);
+            closeBtn.Padding = new Thickness(10, 8, 10, 8);
+            closeBtn.Cursor = System.Windows.Input.Cursors.Hand;
+            closeBtn.Click += delegate { this.Close(); };
+            Grid.SetColumn(closeBtn, 2);
+
+            btnGrid.Children.Add(_refreshBtn);
+            btnGrid.Children.Add(closeBtn);
+            stack.Children.Add(btnGrid);
+
+            card.Child = stack;
+            outer.Child = card;
+            this.Content = outer;
+
+            ApplyDiagResult(initial);
+        }
+
+        private static Border BuildTile(string label, out TextBlock valTb, int col)
+        {
+            Border b = new Border();
+            b.Background = MainWindow.BrushFromHex("#0D121E");
+            b.BorderBrush = MainWindow.BrushFromHex("#1F293D");
+            b.BorderThickness = new Thickness(1);
+            b.CornerRadius = new CornerRadius(9);
+            b.Padding = new Thickness(6, 6, 6, 6);
+
+            StackPanel sp = new StackPanel();
+            sp.HorizontalAlignment = WpfHorizontalAlignment.Center;
+            TextBlock l = new TextBlock();
+            l.Text = label;
+            l.Foreground = MainWindow.BrushFromHex("#64748B");
+            l.FontSize = 9;
+            l.FontWeight = FontWeights.SemiBold;
+            l.HorizontalAlignment = WpfHorizontalAlignment.Center;
+
+            valTb = new TextBlock();
+            valTb.Text = "0";
+            valTb.Foreground = MainWindow.BrushFromHex("#E2E8F0");
+            valTb.FontSize = 14;
+            valTb.FontWeight = FontWeights.SemiBold;
+            valTb.HorizontalAlignment = WpfHorizontalAlignment.Center;
+            valTb.Margin = new Thickness(0, 1, 0, 0);
+
+            sp.Children.Add(l);
+            sp.Children.Add(valTb);
+            b.Child = sp;
+            Grid.SetColumn(b, col);
+            return b;
+        }
+
+        private void ApplyDiagResult(AppDiagResult r)
+        {
+            _tilePidsVal.Text = r.Pids.ToString();
+            _tileProxyVal.Text = r.ViaProxy.ToString();
+            _tileProxyVal.Foreground = (r.ViaProxy > 0) ? MainWindow.BrushFromHex("#4ADE80") : MainWindow.BrushFromHex("#94A3B8");
+            _tileTunVal.Text = r.ViaTun.ToString();
+            _tileTunVal.Foreground = (r.ViaTun > 0) ? MainWindow.BrushFromHex("#4ADE80") : MainWindow.BrushFromHex("#94A3B8");
+            _tileDirectVal.Text = r.Direct.ToString();
+            _tileDirectVal.Foreground = (r.Direct > 0) ? MainWindow.BrushFromHex("#FBBF24") : MainWindow.BrushFromHex("#94A3B8");
+
+            if (!r.Ok)
+            {
+                _statusBadge.Background = MainWindow.BrushFromHex("#2D1418");
+                _statusBadge.BorderBrush = MainWindow.BrushFromHex("#EF4444");
+                _statusBadgeText.Text = "Служба недоступна";
+                _statusBadgeText.Foreground = MainWindow.BrushFromHex("#FCA5A5");
+            }
+            else if (r.Status == "ok")
+            {
+                _statusBadge.Background = MainWindow.BrushFromHex("#122D21");
+                _statusBadge.BorderBrush = MainWindow.BrushFromHex("#22C55E");
+                _statusBadgeText.Text = "\u2713 Трафик идёт через VPN";
+                _statusBadgeText.Foreground = MainWindow.BrushFromHex("#4ADE80");
+            }
+            else if (r.Status == "warn")
+            {
+                _statusBadge.Background = MainWindow.BrushFromHex("#2B1D12");
+                _statusBadge.BorderBrush = MainWindow.BrushFromHex("#F59E0B");
+                _statusBadgeText.Text = "! Обнаружен прямой трафик в обход VPN";
+                _statusBadgeText.Foreground = MainWindow.BrushFromHex("#FCD34D");
+            }
+            else if (r.Status == "off")
+            {
+                _statusBadge.Background = MainWindow.BrushFromHex("#1C2232");
+                _statusBadge.BorderBrush = MainWindow.BrushFromHex("#475569");
+                _statusBadgeText.Text = "VPN выключен";
+                _statusBadgeText.Foreground = MainWindow.BrushFromHex("#CBD5E1");
+            }
+            else
+            {
+                _statusBadge.Background = MainWindow.BrushFromHex("#132033");
+                _statusBadge.BorderBrush = MainWindow.BrushFromHex("#2E4870");
+                _statusBadgeText.Text = "Нет активных внешних соединений";
+                _statusBadgeText.Foreground = MainWindow.BrushFromHex("#7DD3FC");
+            }
+
+            _summaryText.Text = string.IsNullOrEmpty(r.Summary) ? "Нет данных." : r.Summary;
+            _hintText.Text = string.IsNullOrEmpty(r.Hint) ? "" : r.Hint;
+
+            if (r.SampleDirect != null && r.SampleDirect.Count > 0)
+            {
+                _samplesLbl.Visibility = Visibility.Visible;
+                _samplesText.Visibility = Visibility.Visible;
+                _samplesText.Text = string.Join(", ", r.SampleDirect.ToArray());
+            }
+            else
+            {
+                _samplesLbl.Visibility = Visibility.Collapsed;
+                _samplesText.Visibility = Visibility.Collapsed;
+            }
+        }
+
+        private void RefreshBtn_Click(object sender, RoutedEventArgs e)
+        {
+            if (_onRefresh == null) return;
+            _refreshBtn.IsEnabled = false;
+            Task.Factory.StartNew(delegate()
+            {
+                return _onRefresh();
+            }).ContinueWith(delegate(Task<AppDiagResult> t)
+            {
+                this.Dispatcher.BeginInvoke(new Action(delegate()
+                {
+                    _refreshBtn.IsEnabled = true;
+                    if (t.Exception == null && t.Result != null)
+                    {
+                        ApplyDiagResult(t.Result);
+                    }
+                }));
+            });
+        }
+    }
+
     public class MainWindow : Window
     {
         private const string BaseDir = @"C:\Users\Public\Documents\UnityMeshVPN";
@@ -2280,6 +2611,16 @@ namespace UnityMeshVPNApp
                     ctrls.Children.Add(runBtn);
                 }
 
+                AppEntry capturedDiag = app;
+                WpfButton diagAppBtn = new WpfButton();
+                diagAppBtn.Template = _iconBtnTemplate;
+                diagAppBtn.Content = new TextBlock { Text = "?", Foreground = BrushFromHex("#94A3B8"), FontSize = 11.5, FontWeight = FontWeights.SemiBold };
+                diagAppBtn.ToolTip = "Проверить, идёт ли трафик программы через VPN";
+                diagAppBtn.Cursor = System.Windows.Input.Cursors.Hand;
+                diagAppBtn.Margin = new Thickness(0, 0, 4, 0);
+                diagAppBtn.Click += delegate { DiagnoseApp(capturedDiag); };
+                ctrls.Children.Add(diagAppBtn);
+
                 AppEntry capturedToggle = app;
                 WpfCheckBox sw = new WpfCheckBox();
                 sw.Template = _switchTemplate;
@@ -2607,6 +2948,39 @@ namespace UnityMeshVPNApp
                 _diagText.Text = "Ошибка запуска: " + ex.Message;
                 _diagText.Foreground = BrushFromHex("#F87171");
             }
+        }
+
+        private void DiagnoseApp(AppEntry app)
+        {
+            if (app == null || _lastStatus == null || !_lastStatus.Online) return;
+            _diagText.Text = "Проверяем соединения " + app.Name + "...";
+            _diagText.Foreground = BrushFromHex("#FBBF24");
+
+            string appId = app.Id;
+            Task.Factory.StartNew(delegate()
+            {
+                return CallAppDiagnose(appId);
+            }).ContinueWith(delegate(Task<AppDiagResult> t)
+            {
+                this.Dispatcher.BeginInvoke(new Action(delegate()
+                {
+                    if (_allowClose) return;
+                    AppDiagResult res = (t.Exception == null && t.Result != null) ? t.Result : new AppDiagResult();
+                    if (!res.Ok)
+                    {
+                        _diagText.Text = "Не удалось проверить трафик " + app.Name + " (служба не отвечает)";
+                        _diagText.Foreground = BrushFromHex("#F87171");
+                        return;
+                    }
+                    _diagText.Text = app.Name + ": " + res.Summary;
+                    if (res.Status == "ok") _diagText.Foreground = BrushFromHex("#4ADE80");
+                    else if (res.Status == "warn") _diagText.Foreground = BrushFromHex("#FBBF24");
+                    else _diagText.Foreground = BrushFromHex("#38BDF8");
+
+                    AppDiagDialog dlg = new AppDiagDialog(this, res, _flatBtnTemplate, delegate() { return CallAppDiagnose(appId); });
+                    dlg.ShowDialog();
+                }));
+            });
         }
 
         private static AppEntry FindAppByExe(List<AppEntry> apps, string exePath)
@@ -3010,15 +3384,14 @@ namespace UnityMeshVPNApp
             return sb.ToString();
         }
 
-        private static DaemonStatus CallDaemonApi(string method, string path, string jsonBody, int timeoutMs)
+        private static string CallDaemonRawJson(string method, string path, string jsonBody, int timeoutMs)
         {
-            DaemonStatus status = new DaemonStatus();
             for (int attempt = 0; attempt < 2; attempt++)
             {
                 try
                 {
                     string token = ReadToken(attempt > 0);
-                    if (string.IsNullOrEmpty(token)) return status;
+                    if (string.IsNullOrEmpty(token)) return null;
 
                     HttpWebRequest req = (HttpWebRequest)WebRequest.Create(ApiBase + path);
                     req.Method = method;
@@ -3049,78 +3422,8 @@ namespace UnityMeshVPNApp
                     using (Stream stream = resp.GetResponseStream())
                     using (StreamReader reader = new StreamReader(stream, Encoding.UTF8))
                     {
-                        string json = reader.ReadToEnd();
-                        JavaScriptSerializer ser = new JavaScriptSerializer();
-                        Dictionary<string, object> d = ser.Deserialize<Dictionary<string, object>>(json);
-                        if (d != null)
-                        {
-                            status.Online = true;
-                            status.VpnEnabled = GetBool(d, "vpn_enabled");
-                            status.DiscordTunEnabled = GetBool(d, "discord_tun_enabled");
-                            status.AutostartVpn = GetBool(d, "autostart_vpn");
-                            status.BypassRu = d.ContainsKey("bypass_ru") ? GetBool(d, "bypass_ru") : true;
-                            status.XrayRunning = GetBool(d, "xray_running");
-                            status.XrayMode = GetStr(d, "xray_mode");
-                            status.SingboxRunning = GetBool(d, "singbox_running");
-                            status.SocksListening = GetBool(d, "socks_listening");
-                            status.TunUp = GetBool(d, "tun_up");
-                            status.TunMetric = GetInt(d, "tun_metric");
-                            status.DefaultRouteIface = GetStr(d, "default_route_iface");
-                            status.NrptActive = GetBool(d, "nrpt_active");
-                            status.UptimeSec = GetInt(d, "uptime_sec");
-                            status.ActiveProfile = GetStr(d, "active_profile");
-                            status.ActiveProfileLabel = GetStr(d, "active_profile_label");
-                            status.ActivePort = GetInt(d, "active_port");
-                            string prefProf = GetStr(d, "preferred_profile");
-                            status.PreferredProfile = !string.IsNullOrEmpty(prefProf) ? prefProf : "auto";
-                            status.LatencyMs = d.ContainsKey("latency_ms") ? GetInt(d, "latency_ms") : -1;
-
-                            object custDirectObj;
-                            if (d.TryGetValue("custom_direct_domains", out custDirectObj) && custDirectObj is IEnumerable)
-                            {
-                                foreach (object cdItem in (IEnumerable)custDirectObj)
-                                {
-                                    if (cdItem != null && !string.IsNullOrWhiteSpace(cdItem.ToString()))
-                                    {
-                                        status.CustomDirectDomains.Add(cdItem.ToString().Trim());
-                                    }
-                                }
-                            }
-                            object custProxyObj;
-                            if (d.TryGetValue("custom_proxy_domains", out custProxyObj) && custProxyObj is IEnumerable)
-                            {
-                                foreach (object cpItem in (IEnumerable)custProxyObj)
-                                {
-                                    if (cpItem != null && !string.IsNullOrWhiteSpace(cpItem.ToString()))
-                                    {
-                                        status.CustomProxyDomains.Add(cpItem.ToString().Trim());
-                                    }
-                                }
-                            }
-
-                            object appsObj;
-                            if (d.TryGetValue("apps", out appsObj) && appsObj is IEnumerable)
-                            {
-                                foreach (object item in (IEnumerable)appsObj)
-                                {
-                                    Dictionary<string, object> ad = item as Dictionary<string, object>;
-                                    if (ad == null) continue;
-                                    AppEntry ae = new AppEntry();
-                                    ae.Id = GetStr(ad, "id");
-                                    ae.Name = GetStr(ad, "name");
-                                    ae.Exe = GetStr(ad, "exe");
-                                    ae.Mode = GetStr(ad, "mode");
-                                    ae.Port = GetInt(ad, "port");
-                                    ae.HttpPort = GetInt(ad, "http_port");
-                                    ae.Enabled = GetBool(ad, "enabled");
-                                    ae.Builtin = GetBool(ad, "builtin");
-                                    ae.Domains = GetStr(ad, "domains");
-                                    status.Apps.Add(ae);
-                                }
-                            }
-                        }
+                        return reader.ReadToEnd();
                     }
-                    return status;
                 }
                 catch (WebException wex)
                 {
@@ -3131,16 +3434,145 @@ namespace UnityMeshVPNApp
                         _cachedToken = "";
                         continue;
                     }
-                    status.Online = false;
-                    return status;
+                    return null;
                 }
                 catch
                 {
-                    status.Online = false;
-                    return status;
+                    return null;
                 }
             }
-            return status;
+            return null;
+        }
+
+        private static AppDiagResult CallAppDiagnose(string appId)
+        {
+            AppDiagResult res = new AppDiagResult();
+            try
+            {
+                string body = "{\"id\":\"" + EscapeJson(appId) + "\"}";
+                string json = CallDaemonRawJson("POST", "/apps/diagnose", body, 8000);
+                if (string.IsNullOrEmpty(json)) return res;
+
+                JavaScriptSerializer ser = new JavaScriptSerializer();
+                Dictionary<string, object> d = ser.Deserialize<Dictionary<string, object>>(json);
+                if (d == null) return res;
+
+                res.Ok = GetBool(d, "ok");
+                res.Status = GetStr(d, "status");
+                res.AppName = GetStr(d, "app_name");
+                res.Mode = GetStr(d, "mode");
+                res.Port = GetInt(d, "port");
+                res.Pids = GetInt(d, "pids");
+                res.ViaProxy = GetInt(d, "via_proxy");
+                res.ViaTun = GetInt(d, "via_tun");
+                res.Direct = GetInt(d, "direct");
+                res.Udp = GetInt(d, "udp");
+                res.Summary = GetStr(d, "summary");
+                res.Hint = GetStr(d, "hint");
+
+                object sampObj;
+                if (d.TryGetValue("sample_direct", out sampObj) && sampObj is IEnumerable)
+                {
+                    foreach (object sItem in (IEnumerable)sampObj)
+                    {
+                        if (sItem != null && !string.IsNullOrWhiteSpace(sItem.ToString()))
+                        {
+                            res.SampleDirect.Add(sItem.ToString().Trim());
+                        }
+                    }
+                }
+            }
+            catch
+            {
+                res.Ok = false;
+            }
+            return res;
+        }
+
+        private static DaemonStatus CallDaemonApi(string method, string path, string jsonBody, int timeoutMs)
+        {
+            DaemonStatus status = new DaemonStatus();
+            try
+            {
+                string json = CallDaemonRawJson(method, path, jsonBody, timeoutMs);
+                if (string.IsNullOrEmpty(json)) return status;
+
+                JavaScriptSerializer ser = new JavaScriptSerializer();
+                Dictionary<string, object> d = ser.Deserialize<Dictionary<string, object>>(json);
+                if (d != null)
+                {
+                    status.Online = true;
+                    status.VpnEnabled = GetBool(d, "vpn_enabled");
+                    status.DiscordTunEnabled = GetBool(d, "discord_tun_enabled");
+                    status.AutostartVpn = GetBool(d, "autostart_vpn");
+                    status.BypassRu = d.ContainsKey("bypass_ru") ? GetBool(d, "bypass_ru") : true;
+                    status.XrayRunning = GetBool(d, "xray_running");
+                    status.XrayMode = GetStr(d, "xray_mode");
+                    status.SingboxRunning = GetBool(d, "singbox_running");
+                    status.SocksListening = GetBool(d, "socks_listening");
+                    status.TunUp = GetBool(d, "tun_up");
+                    status.TunMetric = GetInt(d, "tun_metric");
+                    status.DefaultRouteIface = GetStr(d, "default_route_iface");
+                    status.NrptActive = GetBool(d, "nrpt_active");
+                    status.UptimeSec = GetInt(d, "uptime_sec");
+                    status.ActiveProfile = GetStr(d, "active_profile");
+                    status.ActiveProfileLabel = GetStr(d, "active_profile_label");
+                    status.ActivePort = GetInt(d, "active_port");
+                    string prefProf = GetStr(d, "preferred_profile");
+                    status.PreferredProfile = !string.IsNullOrEmpty(prefProf) ? prefProf : "auto";
+                    status.LatencyMs = d.ContainsKey("latency_ms") ? GetInt(d, "latency_ms") : -1;
+
+                    object custDirectObj;
+                    if (d.TryGetValue("custom_direct_domains", out custDirectObj) && custDirectObj is IEnumerable)
+                    {
+                        foreach (object cdItem in (IEnumerable)custDirectObj)
+                        {
+                            if (cdItem != null && !string.IsNullOrWhiteSpace(cdItem.ToString()))
+                            {
+                                status.CustomDirectDomains.Add(cdItem.ToString().Trim());
+                            }
+                        }
+                    }
+                    object custProxyObj;
+                    if (d.TryGetValue("custom_proxy_domains", out custProxyObj) && custProxyObj is IEnumerable)
+                    {
+                        foreach (object cpItem in (IEnumerable)custProxyObj)
+                        {
+                            if (cpItem != null && !string.IsNullOrWhiteSpace(cpItem.ToString()))
+                            {
+                                status.CustomProxyDomains.Add(cpItem.ToString().Trim());
+                            }
+                        }
+                    }
+
+                    object appsObj;
+                    if (d.TryGetValue("apps", out appsObj) && appsObj is IEnumerable)
+                    {
+                        foreach (object item in (IEnumerable)appsObj)
+                        {
+                            Dictionary<string, object> ad = item as Dictionary<string, object>;
+                            if (ad == null) continue;
+                            AppEntry ae = new AppEntry();
+                            ae.Id = GetStr(ad, "id");
+                            ae.Name = GetStr(ad, "name");
+                            ae.Exe = GetStr(ad, "exe");
+                            ae.Mode = GetStr(ad, "mode");
+                            ae.Port = GetInt(ad, "port");
+                            ae.HttpPort = GetInt(ad, "http_port");
+                            ae.Enabled = GetBool(ad, "enabled");
+                            ae.Builtin = GetBool(ad, "builtin");
+                            ae.Domains = GetStr(ad, "domains");
+                            status.Apps.Add(ae);
+                        }
+                    }
+                }
+                return status;
+            }
+            catch
+            {
+                status.Online = false;
+                return status;
+            }
         }
 
         private static DaemonStatus FetchDaemonStatus()
