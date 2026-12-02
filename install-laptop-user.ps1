@@ -42,6 +42,19 @@ try {
         $usc.Save()
         Write-Output "Updated shortcut: $updLnk"
     }
+    $uninstCmd = "$targetDir\Uninstall-UnityMeshVPN.cmd"
+    if (Test-Path -LiteralPath $uninstCmd) {
+        $remLnk = Join-Path $startMenuDir "Удалить UnityMesh VPN.lnk"
+        $rsc = $wsh.CreateShortcut($remLnk)
+        $rsc.TargetPath = $uninstCmd
+        $rsc.WorkingDirectory = $targetDir
+        if (Test-Path $icoPath) {
+            $rsc.IconLocation = "$icoPath,0"
+        }
+        $rsc.Description = "Полностью удалить UnityMesh VPN и восстановить настройки сети"
+        $rsc.Save()
+        Write-Output "Created uninstall shortcut: $remLnk"
+    }
 } catch {
     Write-Warning "Failed to create shortcuts: $_"
 }

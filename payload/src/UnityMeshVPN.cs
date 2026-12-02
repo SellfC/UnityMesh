@@ -1277,6 +1277,7 @@ namespace UnityMeshVPNApp
         private const string InstallAdminPath = BaseDir + @"\install-admin.ps1";
         private const string VersionFilePath = BaseDir + @"\version.txt";
         private const string UpdaterPs1Path = BaseDir + @"\update-from-github.ps1";
+        private const string UninstallCmdPath = BaseDir + @"\Uninstall-UnityMeshVPN.cmd";
         private const string LogsDir = BaseDir + @"\logs";
         private const string ExePath = BaseDir + @"\UnityMeshVPN.exe";
         private const string AppIcoPath = BaseDir + @"\app.ico";
@@ -1357,6 +1358,7 @@ namespace UnityMeshVPNApp
         private WpfButton _logsBtn;
         private WpfButton _updateBtn;
         private WpfButton _repairBtn;
+        private WpfButton _uninstallBtn;
 
         private WinForms.NotifyIcon _trayIcon;
         private WinForms.ToolStripMenuItem _trayToggleItem;
@@ -2289,18 +2291,28 @@ namespace UnityMeshVPNApp
             Grid.SetRow(_updateBtn, 2);
             Grid.SetColumn(_updateBtn, 2);
 
-            _repairBtn = CreateCompactBottomButton("Починить сеть и службу", _flatBtnTemplate);
+            _repairBtn = CreateCompactBottomButton("Починить службу", _flatBtnTemplate);
             _repairBtn.ToolTip = "Сбросить зависшие правила NRPT/DNS, политики браузеров и перезапустить VPN-службу";
             _repairBtn.Click += RepairBtn_Click;
             Grid.SetRow(_repairBtn, 4);
             Grid.SetColumn(_repairBtn, 0);
-            Grid.SetColumnSpan(_repairBtn, 3);
+
+            _uninstallBtn = CreateCompactBottomButton("Удалить VPN", _flatBtnTemplate);
+            _uninstallBtn.Background = BrushFromHex("#2B141A");
+            _uninstallBtn.BorderBrush = BrushFromHex("#7F1D1D");
+            TextBlock uninstTb = _uninstallBtn.Content as TextBlock;
+            if (uninstTb != null) uninstTb.Foreground = BrushFromHex("#FCA5A5");
+            _uninstallBtn.ToolTip = "Полностью удалить UnityMesh VPN, службу, Wintun, NRPT и все настройки прокси";
+            _uninstallBtn.Click += UninstallBtn_Click;
+            Grid.SetRow(_uninstallBtn, 4);
+            Grid.SetColumn(_uninstallBtn, 2);
 
             utilGrid.Children.Add(_copyProxyBtn);
             utilGrid.Children.Add(_copyReportBtn);
             utilGrid.Children.Add(_logsBtn);
             utilGrid.Children.Add(_updateBtn);
             utilGrid.Children.Add(_repairBtn);
+            utilGrid.Children.Add(_uninstallBtn);
             toolsStack.Children.Add(utilGrid);
             toolsCard.Child = toolsStack;
             settingsPanel.Children.Add(toolsCard);
@@ -4081,10 +4093,10 @@ namespace UnityMeshVPNApp
                     _statusTitle.Text = "Отключено";
                     _statusTitle.Foreground = BrushFromHex("#CBD5E1");
                     _lastHeroSub = "";
-                    _statusSub.Text = "Весь трафик идёт напрямую";
+                    _statusSub.Text = "Xray и Sing-Box остановлены \u2022 нет конфликтов с др. VPN";
                     _statusSub.ToolTip = null;
                 }
-                string offUp = st.SocksListening ? "Прямой" : "Остановлен";
+                string offUp = "Остановлен";
                 WpfBrush offFg = BrushFromHex("#94A3B8");
                 if (_uptimeText.Text != offUp) _uptimeText.Text = offUp;
                 if (!object.ReferenceEquals(_uptimeText.Foreground, offFg)) _uptimeText.Foreground = offFg;
@@ -4215,7 +4227,7 @@ namespace UnityMeshVPNApp
             if (_lastStatus == null || !_lastStatus.Online) return;
             if (_lastStatus.VpnEnabled)
             {
-                RunActionPost("/vpn/off", null, "Отключение...", "Останавливаем Mini-TUN и возвращаем прямой режим");
+                RunActionPost("/vpn/off", null, "Отключение...", "Останавливаем Xray, Sing-Box, NRPT и прокси-политики");
             }
             else
             {
@@ -4243,6 +4255,43 @@ namespace UnityMeshVPNApp
         {
             if (_lastStatus == null || !_lastStatus.Online || _actionInFlight) return;
             RunActionPost("/service/repair", null, "Восстановление...", "Сбрасываем NRPT/DNS, политики и перезапускаем службу");
+        }
+
+        private void UninstallBtn_Click(object sender, RoutedEventArgs e)
+        {
+            System.Windows.MessageBoxResult confirm = System.Windows.MessageBox.Show(
+                this,
+                "Полностью удалить UnityMesh VPN, службу SYSTEM, Wintun, правила NRPT, прокси браузеров, Spotify и данные обновлятора?",
+                "Полное удаление UnityMesh VPN",
+                System.Windows.MessageBoxButton.YesNo,
+                System.Windows.MessageBoxImage.Warning,
+                System.Windows.MessageBoxResult.No);
+            if (confirm != System.Windows.MessageBoxResult.Yes) return;
+
+            string uninstCmd = File.Exists(UninstallCmdPath)
+                ? UninstallCmdPath
+                : System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "Uninstall-UnityMeshVPN.cmd");
+            if (!File.Exists(uninstCmd))
+            {
+                _diagText.Text = "Не найден Uninstall-UnityMeshVPN.cmd — переустановите или обновите клиент";
+                _diagText.Foreground = BrushFromHex("#F87171");
+                return;
+            }
+            try
+            {
+                ProcessStartInfo psi = new ProcessStartInfo();
+                psi.FileName = uninstCmd;
+                psi.WorkingDirectory = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+                psi.UseShellExecute = true;
+                using (Process p = Process.Start(psi)) { }
+                CleanupTray();
+                WpfApplication.Current.Shutdown();
+            }
+            catch (Exception ex)
+            {
+                _diagText.Text = "Ошибка запуска удаления: " + ex.Message;
+                _diagText.Foreground = BrushFromHex("#F87171");
+            }
         }
 
         private void DiagBtn_Click(object sender, RoutedEventArgs e)

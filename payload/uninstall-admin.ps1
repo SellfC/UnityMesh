@@ -31,6 +31,19 @@ Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object {
     Write-Output "Stopped $($_.Name) PID=$($_.ProcessId)"
 }
 
+$stopDeadline = (Get-Date).AddSeconds(5)
+while ((Get-Date) -lt $stopDeadline) {
+    $guiAlive = Get-Process -Name "UnityMeshVPN" -ErrorAction SilentlyContinue
+    $coreAlive = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object {
+        $_.ExecutablePath -eq $xrayExe -or
+        $_.ExecutablePath -eq $sbExe -or
+        ($_.Name -eq "powershell.exe" -and $_.CommandLine -and ($_.CommandLine -match 'UnityMeshVPN\\(run-vpn|logs\\geodata-worker)\.ps1'))
+    }
+    $tunAlive = Get-NetIPInterface -InterfaceAlias "unitymesh-discord" -ErrorAction SilentlyContinue
+    if (-not $guiAlive -and -not $coreAlive -and -not $tunAlive) { break }
+    Start-Sleep -Milliseconds 200
+}
+
 $rules = Get-DnsClientNrptRule -ErrorAction SilentlyContinue | Where-Object { $_.Comment -eq "UnityMeshDiscord" }
 if ($rules) {
     $rules | Remove-DnsClientNrptRule -Force -ErrorAction SilentlyContinue
@@ -141,7 +154,7 @@ Get-ChildItem "C:\Users" -Directory -ErrorAction SilentlyContinue | ForEach-Obje
             }
         }
     }
-    # Gecko browsers user.js fenced UnityMeshVPN blocks
+    # Gecko browsers user.js fenced UnityMeshVPN blocks AND prefs.js fallback cleanup
     foreach ($gRoot in @(
         "$u\AppData\Roaming\zen\Profiles",
         "$u\AppData\Roaming\Mozilla\Firefox\Profiles",
@@ -161,22 +174,79 @@ Get-ChildItem "C:\Users" -Directory -ErrorAction SilentlyContinue | ForEach-Obje
                 Write-Output "Cleaned Gecko user.js: $($_.FullName)"
             }
         }
+        Get-ChildItem "$gRoot\*\prefs.js" -ErrorAction SilentlyContinue | ForEach-Object {
+            $prefsPath = $_.FullName
+            $rawPrefs = [System.IO.File]::ReadAllText($prefsPath, $utf8NoBom)
+            if ($rawPrefs -and ($rawPrefs -match 'network\.proxy\.socks",\s*"127\.0\.0\.1"') -and ($rawPrefs -match 'network\.proxy\.socks_port",\s*108\d\d')) {
+                $pLines = Get-Content -LiteralPath $prefsPath -Encoding UTF8 -ErrorAction SilentlyContinue
+                $pKept = @($pLines | Where-Object {
+                    $_ -notmatch '^user_pref\("network\.proxy\.(type|socks|socks_port|socks_version|socks_remote_dns|no_proxies_on)"' -and
+                    $_ -notmatch '^user_pref\("media\.peerconnection\.ice\.(default_address_only|no_host|proxy_only_if_behind_proxy)"' -and
+                    $_ -notmatch '^user_pref\("network\.trr\.mode"'
+                })
+                if ($pKept.Count -ne $pLines.Count) {
+                    [System.IO.File]::WriteAllLines($prefsPath, [string[]]$pKept, $utf8NoBom)
+                    Write-Output "Cleaned Gecko prefs.js: $prefsPath"
+                }
+            }
+        }
     }
-    # Remove UnityMesh VPN shortcuts
+    # Remove UnityMesh VPN shortcuts and per-user updater/setup data
     foreach ($lnk in @(
         "$u\Desktop\UnityMesh VPN.lnk",
         "$u\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\UnityMesh VPN.lnk",
-        "$u\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Обновить UnityMesh VPN.lnk"
+        "$u\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Обновить UnityMesh VPN.lnk",
+        "$u\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Удалить UnityMesh VPN.lnk"
     )) {
-        if (Test-Path $lnk) {
-            Remove-Item $lnk -Force -ErrorAction SilentlyContinue
+        if (Test-Path -LiteralPath $lnk) {
+            Remove-Item -LiteralPath $lnk -Force -ErrorAction SilentlyContinue
             Write-Output "Removed shortcut: $lnk"
         }
     }
+    foreach ($userDataDir in @(
+        "$u\AppData\Local\UnityMeshVPN-Updater",
+        "$u\AppData\Local\UnityMeshVPN-Setup"
+    )) {
+        if (Test-Path -LiteralPath $userDataDir) {
+            Remove-Item -LiteralPath $userDataDir -Recurse -Force -ErrorAction SilentlyContinue
+            Write-Output "Removed user data folder: $userDataDir"
+        }
+    }
+}
+
+# Remove Windows Installed Apps registry entry
+$uninstReg = "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\UnityMeshVPN"
+if (Test-Path -LiteralPath $uninstReg) {
+    Remove-Item -LiteralPath $uninstReg -Recurse -Force -ErrorAction SilentlyContinue
+    Write-Output "Removed Uninstall registry entry."
 }
 
 # Remove HKCU Run entry if running under user context
 Remove-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run" -Name "UnityMeshVPN" -ErrorAction SilentlyContinue
 
+# Completely remove install folder (if script was relocated to %TEMP%)
+if ((Test-Path -LiteralPath $base) -and (-not $PSCommandPath.StartsWith($base, [System.StringComparison]::OrdinalIgnoreCase))) {
+    for ($attempt = 0; $attempt -lt 5; $attempt++) {
+        try {
+            Remove-Item -LiteralPath $base -Recurse -Force -ErrorAction SilentlyContinue
+        } catch {}
+        if (-not (Test-Path -LiteralPath $base)) { break }
+        Start-Sleep -Milliseconds 400
+    }
+    if (Test-Path -LiteralPath $base) {
+        & cmd.exe /c ('rmdir /s /q "' + $base + '"') 2>$null
+    }
+    if (-not (Test-Path -LiteralPath $base)) {
+        Write-Output "Removed install directory: $base"
+    } else {
+        Write-Output "WARNING: Could not completely remove $base (restart PC and delete folder if needed)."
+    }
+}
+
+$runningGecko = Get-Process -Name "zen", "firefox", "librewolf", "waterfox", "floorp" -ErrorAction SilentlyContinue
+if ($runningGecko) {
+    Write-Output "NOTE: Restart open browser(s) (Zen/Firefox) once so cleaned proxy settings take effect immediately."
+}
+
 ipconfig /flushdns | Out-Null
-Write-Output "UnityMeshVPN uninstalled cleanly (Zen Browser and Spotify proxy settings restored)."
+Write-Output "UnityMeshVPN completely uninstalled (service, files, updater, browser and Spotify settings cleaned)."

@@ -440,6 +440,28 @@ function Sync-SpotifyPrefs {
     } catch {}
 }
 
+function Remove-SpotifyProxyPrefs {
+    try {
+        Get-ChildItem "C:\Users" -Directory -ErrorAction SilentlyContinue | ForEach-Object {
+            $u = $_.FullName
+            $prefPaths = @("$u\AppData\Roaming\Spotify\prefs")
+            Get-ChildItem "$u\AppData\Local\Packages\SpotifyAB.SpotifyMusic_*\LocalState\Spotify\prefs" -ErrorAction SilentlyContinue | ForEach-Object {
+                $prefPaths += $_.FullName
+            }
+            foreach ($spPrefs in $prefPaths) {
+                if (-not (Test-Path -LiteralPath $spPrefs)) { continue }
+                $lines = Get-Content -LiteralPath $spPrefs -Encoding UTF8 -ErrorAction SilentlyContinue
+                if ($null -eq $lines -or $lines.Count -eq 0) { continue }
+                $kept = @($lines | Where-Object { $_ -notmatch '^network\.proxy\.(mode|addr|type)=.*(10808|10811)' -and $_ -notmatch '^network\.proxy\.mode=4$' })
+                if ($kept.Count -ne $lines.Count) {
+                    [System.IO.File]::WriteAllLines($spPrefs, [string[]]$kept, $utf8NoBom)
+                    Write-DaemonLog "Cleaned Spotify proxy prefs: $spPrefs"
+                }
+            }
+        }
+    } catch {}
+}
+
 function Test-BuiltinAppInstalled([string]$appId, [string[]]$shortcutTargets, [string[]]$uninstallHints) {
     $userDirs = @(Get-ChildItem "C:\Users" -Directory -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName })
     switch ($appId) {
@@ -1141,13 +1163,37 @@ function Update-BrowserShortcuts([string]$exePath, [int]$port, [bool]$enable) {
     }
 }
 
-function Update-GeckoProfiles([string]$geckoRel, [int]$port, [bool]$enable, [bool]$isZenBuiltin) {
+function Clean-GeckoPrefsJs([string]$profDir) {
+    try {
+        $prefsJs = Join-Path $profDir "prefs.js"
+        if (-not (Test-Path -LiteralPath $prefsJs -PathType Leaf)) { return }
+        $raw = [System.IO.File]::ReadAllText($prefsJs, $utf8NoBom)
+        if ([string]::IsNullOrEmpty($raw)) { return }
+        if (($raw -notmatch 'network\.proxy\.socks",\s*"127\.0\.0\.1"') -or ($raw -notmatch 'network\.proxy\.socks_port",\s*108\d\d')) {
+            return
+        }
+        $lines = Get-Content -LiteralPath $prefsJs -Encoding UTF8 -ErrorAction SilentlyContinue
+        if ($null -eq $lines) { return }
+        $kept = @($lines | Where-Object {
+            $_ -notmatch '^user_pref\("network\.proxy\.(type|socks|socks_port|socks_version|socks_remote_dns|no_proxies_on)"' -and
+            $_ -notmatch '^user_pref\("media\.peerconnection\.ice\.(default_address_only|no_host|proxy_only_if_behind_proxy)"' -and
+            $_ -notmatch '^user_pref\("network\.trr\.mode"'
+        })
+        if ($kept.Count -ne $lines.Count) {
+            [System.IO.File]::WriteAllLines($prefsJs, [string[]]$kept, $utf8NoBom)
+            Write-DaemonLog "Cleaned UnityMeshVPN lines from Gecko prefs.js: $prefsJs"
+        }
+    } catch {}
+}
+
+function Update-GeckoProfiles([string]$geckoRel, [int]$port, [bool]$enable, [bool]$isZenBuiltin, [switch]$ResetToSystem) {
     if ([string]::IsNullOrWhiteSpace($geckoRel)) { return }
     Get-ChildItem "C:\Users" -Directory -ErrorAction SilentlyContinue | ForEach-Object {
         $profRoot = Join-Path $_.FullName ("AppData\Roaming\" + $geckoRel)
         if (-not (Test-Path $profRoot)) { return }
         Get-ChildItem -Path $profRoot -Directory -ErrorAction SilentlyContinue | ForEach-Object {
-            $userJs = Join-Path $_.FullName "user.js"
+            $profDir = $_.FullName
+            $userJs = Join-Path $profDir "user.js"
             $existing = if (Test-Path $userJs) { Get-Content -Path $userJs -Raw -Encoding UTF8 -ErrorAction SilentlyContinue } else { "" }
             if ($null -eq $existing) { $existing = "" }
             if ($isZenBuiltin -and $enable -and ($existing -match 'network\.proxy\.socks_port",\s*10808') -and ($existing -match 'media\.peerconnection\.ice\.proxy_only_if_behind_proxy')) {
@@ -1174,13 +1220,29 @@ function Update-GeckoProfiles([string]$geckoRel, [int]$port, [bool]$enable, [boo
                     [System.IO.File]::WriteAllText($userJs, $targetContent, $utf8NoBom)
                     Write-DaemonLog "Configured Gecko user.js (port=$port): $userJs"
                 }
-            } elseif (Test-Path $userJs) {
-                if ([string]::IsNullOrWhiteSpace($cleaned)) {
-                    Remove-Item -Path $userJs -Force -ErrorAction SilentlyContinue
-                    Write-DaemonLog "Removed UnityMeshVPN Gecko user.js: $userJs"
-                } elseif ($cleaned -ne $existing) {
-                    [System.IO.File]::WriteAllText($userJs, $cleaned, $utf8NoBom)
-                    Write-DaemonLog "Cleaned UnityMeshVPN block from Gecko user.js: $userJs"
+            } else {
+                Clean-GeckoPrefsJs $profDir
+                if ($ResetToSystem) {
+                    $prefix = if (-not [string]::IsNullOrEmpty($cleaned) -and -not $cleaned.EndsWith("`n")) { "`r`n" } else { "" }
+                    $resetBlock = $prefix +
+                        "// --- UnityMeshVPN Start ---`r`n" +
+                        "user_pref(`"network.proxy.type`", 5);`r`n" +
+                        "user_pref(`"network.proxy.socks`", `"`");`r`n" +
+                        "user_pref(`"network.proxy.socks_port`", 0);`r`n" +
+                        "// --- UnityMeshVPN End ---`r`n"
+                    $targetContent = $cleaned + $resetBlock
+                    if ($targetContent -ne $existing) {
+                        [System.IO.File]::WriteAllText($userJs, $targetContent, $utf8NoBom)
+                        Write-DaemonLog "Reset Gecko user.js to system proxy: $userJs"
+                    }
+                } elseif (Test-Path $userJs) {
+                    if ([string]::IsNullOrWhiteSpace($cleaned)) {
+                        Remove-Item -Path $userJs -Force -ErrorAction SilentlyContinue
+                        Write-DaemonLog "Removed UnityMeshVPN Gecko user.js: $userJs"
+                    } elseif ($cleaned -ne $existing) {
+                        [System.IO.File]::WriteAllText($userJs, $cleaned, $utf8NoBom)
+                        Write-DaemonLog "Cleaned UnityMeshVPN block from Gecko user.js: $userJs"
+                    }
                 }
             }
         }
@@ -1279,10 +1341,62 @@ function Remove-AllManagedChromiumPolicies {
                 Remove-ItemProperty -Path $pk -Name "WebRtcIPHandling" -ErrorAction SilentlyContinue
                 Remove-ItemProperty -Path $pk -Name "WebRtcLocalhostIpHandling" -ErrorAction SilentlyContinue
                 Remove-ItemProperty -Path $pk -Name "DnsOverHttpsMode" -ErrorAction SilentlyContinue
-                Write-DaemonLog "Cleaned ProxySettings (+WebRTC/DoH) policy on shutdown: $pk"
+                Write-DaemonLog "Cleaned ProxySettings (+WebRTC/DoH) policy: $pk"
             }
         } catch {}
     }
+}
+
+function Remove-AllManagedWebViewProxyPolicies {
+    $wvKey = "HKLM:\SOFTWARE\Policies\Microsoft\Edge\WebView2\AdditionalBrowserArguments"
+    try {
+        if (-not (Test-Path -LiteralPath $wvKey)) { return }
+        $curItem = Get-Item -LiteralPath $wvKey -ErrorAction SilentlyContinue
+        if ($curItem) {
+            foreach ($propName in @($curItem.GetValueNames())) {
+                if ([string]::IsNullOrWhiteSpace($propName)) { continue }
+                $curVal = [string]$curItem.GetValue($propName)
+                if ($curVal -match '^--proxy-server=http://127\.0\.0\.1:10[89]\d\d$') {
+                    Remove-ItemProperty -LiteralPath $wvKey -Name $propName -ErrorAction SilentlyContinue
+                }
+            }
+        }
+    } catch {}
+}
+
+function Suspend-AllProxyHooks {
+    Remove-AllManagedChromiumPolicies
+    Remove-AllManagedWebViewProxyPolicies
+    Remove-SpotifyProxyPrefs
+    foreach ($a in $script:state.apps) {
+        $spec = Resolve-BrowserSpec ([string]$a.exe) ""
+        if ($spec) {
+            if ($spec.mode -eq "gecko") {
+                Update-GeckoProfiles $spec.gecko_rel 0 $false $false -ResetToSystem
+            } elseif ($spec.mode -eq "chromium_lnk") {
+                Update-BrowserShortcuts $spec.exe 0 $false
+            }
+        } elseif (-not [bool]$a.builtin -and ($a.mode -eq "chromium" -or (Test-IsChromiumApp ([string]$a.exe)))) {
+            Update-BrowserShortcuts ([string]$a.exe) 0 $false
+        }
+    }
+}
+
+function Apply-AllEnabledProxyHooks {
+    foreach ($a in $script:state.apps) {
+        if ([bool]$a.enabled) {
+            Apply-BrowserAutoConfig $a
+        } else {
+            Remove-BrowserAutoConfig $a
+        }
+    }
+    $spApp = Get-AppById "spotify"
+    if ($null -ne $spApp -and [bool]$spApp.enabled) {
+        Sync-SpotifyPrefs
+    } else {
+        Remove-SpotifyProxyPrefs
+    }
+    Sync-WebViewProxyPolicies
 }
 
 function Sync-InstalledBrowsers([switch]$ClearIgnored) {
@@ -1305,8 +1419,12 @@ function Sync-InstalledBrowsers([switch]$ClearIgnored) {
         $changed = $true
         Write-DaemonLog "Synced installed built-in apps: [$($oldIds -join ',')] -> [$($newIds -join ',')]"
     }
-    if ($newIds -contains "spotify") {
-        Sync-SpotifyPrefs
+    if ($script:vpnEnabled) {
+        if ($newIds -contains "spotify") {
+            Sync-SpotifyPrefs
+        } else {
+            Remove-SpotifyProxyPrefs
+        }
     }
 
     # Upgrade existing apps if they match a known browser spec, Chromium layout, or empty preset domains
@@ -1384,10 +1502,9 @@ function Sync-InstalledBrowsers([switch]$ClearIgnored) {
         Save-State
     }
 
-    foreach ($a in $script:state.apps) {
-        Apply-BrowserAutoConfig $a
+    if ($script:vpnEnabled) {
+        Apply-AllEnabledProxyHooks
     }
-    Sync-WebViewProxyPolicies
 
     return $changed
 }
@@ -1590,6 +1707,7 @@ $script:vpnServerHost  = ""
 $script:vpnServerPort  = 0
 $script:lastXrayStartedAt = [DateTime]::MinValue
 $script:lastWakeAt        = [DateTime]::MinValue
+$script:lastClockSyncAt   = [DateTime]::MinValue
 $script:lastHasNet        = $false
 $script:lastNetFingerprint = ""
 $script:healthProbeReq    = $null
@@ -2220,6 +2338,44 @@ function Select-FastestProfileParallel([array]$candidates, [int]$timeoutMs = 450
     return $winner
 }
 
+function Sync-SystemClockIfSkewed {
+    if (((Get-Date) - $script:lastClockSyncAt).TotalSeconds -lt 120) { return $false }
+    $script:lastClockSyncAt = Get-Date
+    foreach ($url in @("http://www.gstatic.com/generate_204", "http://cp.cloudflare.com/generate_204")) {
+        $resp = $null
+        try {
+            $req = [System.Net.HttpWebRequest]::Create($url)
+            $req.Method = "HEAD"
+            $req.Proxy = $null
+            $req.KeepAlive = $false
+            $req.AllowAutoRedirect = $false
+            $req.Timeout = 3000
+            $req.ReadWriteTimeout = 3000
+            $resp = [System.Net.HttpWebResponse]$req.GetResponse()
+            $dateHdr = $resp.Headers["Date"]
+            if (-not [string]::IsNullOrWhiteSpace($dateHdr)) {
+                [DateTimeOffset]$srvDto = [DateTimeOffset]::MinValue
+                if ([DateTimeOffset]::TryParse($dateHdr, [System.Globalization.CultureInfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::AssumeUniversal, [ref]$srvDto)) {
+                    $srvUtc = $srvDto.UtcDateTime
+                    $locUtc = [DateTime]::UtcNow
+                    $diffSec = [Math]::Abs(($srvUtc - $locUtc).TotalSeconds)
+                    if ($diffSec -gt 30 -and $srvUtc.Year -ge 2025) {
+                        $newLocal = $srvUtc.ToLocalTime()
+                        Set-Date -Date $newLocal | Out-Null
+                        Write-DaemonLog ("Fixed system clock skew (${diffSec:F0}s): " + $locUtc.ToString("o") + " -> " + $srvUtc.ToString("o"))
+                        return $true
+                    }
+                    return $false
+                }
+            }
+        } catch {
+        } finally {
+            if ($null -ne $resp) { try { $resp.Close() } catch {} }
+        }
+    }
+    return $false
+}
+
 function Select-WorkingProfile([string]$reason, [bool]$preferDifferent, [bool]$allowSameFirst = $false) {
     $cur = Get-ActiveProfile
     $pref = [string]$script:state.preferred_profile
@@ -2236,10 +2392,18 @@ function Select-WorkingProfile([string]$reason, [bool]$preferDifferent, [bool]$a
             if (Test-ProfileLive $pinned) {
                 $script:lastProbeRttMs = $script:lastLiveProbeRttMs
                 Write-DaemonLog "Verified pinned VPN profile ($($pinned.id)): $reason"
-            } else {
-                Write-DaemonLog "WARNING: Pinned VPN profile ($($pinned.id)) failed probe ($reason); keeping pinned profile."
+                return $true
             }
-            return $true
+            $fpClock = Get-NetFingerprint
+            if ($fpClock.has_net -and (Sync-SystemClockIfSkewed)) {
+                if (Test-ProfileLive $pinned) {
+                    $script:lastProbeRttMs = $script:lastLiveProbeRttMs
+                    Write-DaemonLog "Verified pinned VPN profile ($($pinned.id)) after clock sync: $reason"
+                    return $true
+                }
+            }
+            Write-DaemonLog "WARNING: Pinned VPN profile ($($pinned.id)) failed probe ($reason); keeping pinned profile."
+            return $false
         }
     }
 
@@ -2301,6 +2465,12 @@ function Select-WorkingProfile([string]$reason, [bool]$preferDifferent, [bool]$a
     }
 
     $raceRes = Select-FastestProfileParallel $candidates 4500
+    if ($null -eq $raceRes -or $null -eq $raceRes.prof) {
+        $fpRaceClock = Get-NetFingerprint
+        if ($fpRaceClock.has_net -and (Sync-SystemClockIfSkewed)) {
+            $raceRes = Select-FastestProfileParallel @($script:vpnProfiles) 4500
+        }
+    }
     if ($null -ne $raceRes -and $null -ne $raceRes.prof) {
         $winProf = $raceRes.prof
         $script:lastProbeRttMs = [int]$raceRes.rtt
@@ -2879,6 +3049,22 @@ function Sync-SingBoxAndNrpt {
     Refresh-NetCache -Force
 }
 
+function Stop-Xray {
+    if ($script:xrayProc -and -not $script:xrayProc.HasExited) {
+        Write-DaemonLog "Stopping xray.exe PID=$($script:xrayProc.Id)"
+        Stop-Process -Id $script:xrayProc.Id -Force -ErrorAction SilentlyContinue
+        try { $script:xrayProc.WaitForExit(3000) | Out-Null } catch {}
+    }
+    Stop-ByExactPath $xrayExe
+    $script:xrayProc = $null
+    $script:xrayMode = "stopped"
+    $deadline = (Get-Date).AddSeconds(2)
+    while ((Get-Date) -lt $deadline) {
+        if (-not (Test-PortListening 10808)) { break }
+        Start-Sleep -Milliseconds 100
+    }
+}
+
 function Enable-Vpn {
     Reset-HealthProbe
     $script:healthFailCount = 0
@@ -2895,6 +3081,7 @@ function Enable-Vpn {
         Stop-SingBox
         Remove-DiscordNrpt
     }
+    Apply-AllEnabledProxyHooks
     Flush-SystemDnsCache
     $script:vpnEnabled = $true
     $script:connectedAt = Get-Date
@@ -2915,11 +3102,12 @@ function Disable-Vpn {
     $script:failoverStreak = 0
     $script:highRttStreak = 0
     Stop-SingBox
+    Stop-Xray
     Remove-DiscordNrpt
-    Start-Xray $false | Out-Null
+    Suspend-AllProxyHooks
     Flush-SystemDnsCache
     Refresh-NetCache -Force
-    Write-DaemonLog "Disable-Vpn complete (xray running in direct pass-through mode)."
+    Write-DaemonLog "Disable-Vpn complete (all UnityMesh processes, TUN, NRPT, and proxy hooks stopped)."
 }
 
 function Invoke-WakeRecovery([string]$reason) {
@@ -3132,6 +3320,7 @@ try {
 }
 
 function Apply-PendingGeodataUpdate {
+    if (-not $script:vpnEnabled) { return }
     $flagPath = Join-Path $script:geodataReadyDir "ready.flag"
     if (-not (Test-Path -LiteralPath $flagPath)) { return }
     if (((Get-Date) - $script:lastWakeAt).TotalSeconds -lt 300 -or ((Get-Date) - $script:lastXrayStartedAt).TotalSeconds -lt 120) { return }
@@ -3182,7 +3371,9 @@ function Apply-PendingGeodataUpdate {
         if (Test-Path -LiteralPath $script:geodataReadyDir) {
             Remove-Item -LiteralPath $script:geodataReadyDir -Recurse -Force -ErrorAction SilentlyContinue
         }
-        Start-Xray $script:vpnEnabled | Out-Null
+        if ($script:vpnEnabled) {
+            Start-Xray $true | Out-Null
+        }
         Flush-SystemDnsCache
     }
 }
@@ -3903,17 +4094,26 @@ function Handle-ControlRequest($client) {
                 Save-State
                 Write-DaemonLog "Toggled app '$($app.id)' -> enabled=$newEnabled"
 
-                if ([int]$app.port -gt 0 -and $script:vpnEnabled) {
-                    if (-not (Hot-UpdateXrayRouting)) {
-                        Start-Xray $true | Out-Null
-                    }
-                }
-                $hasDomains = (-not [string]::IsNullOrWhiteSpace($app.domains))
-                $isNonBrowser = ($app.mode -in @("proxy_env", "chromium"))
-                if ($app.id -eq "discord" -or $app.id -eq "serein" -or $app.id -eq "telegram" -or $app.id -eq "spotify" -or $hasDomains -or $isNonBrowser) {
-                    Sync-SingBoxAndNrpt
-                }
                 if ($script:vpnEnabled) {
+                    if ([bool]$app.enabled) {
+                        Apply-BrowserAutoConfig $app
+                        if ($app.id -eq "spotify") { Sync-SpotifyPrefs }
+                    } else {
+                        Remove-BrowserAutoConfig $app
+                        if ($app.id -eq "spotify") { Remove-SpotifyProxyPrefs }
+                    }
+                    if ([int]$app.port -gt 0) {
+                        if (-not (Hot-UpdateXrayRouting)) {
+                            Start-Xray $true | Out-Null
+                        }
+                    }
+                    $hasDomains = (-not [string]::IsNullOrWhiteSpace($app.domains))
+                    $isNonBrowser = ($app.mode -in @("proxy_env", "chromium"))
+                    if ($app.id -eq "discord" -or $app.id -eq "serein" -or $app.id -eq "telegram" -or $app.id -eq "spotify" -or $hasDomains -or $isNonBrowser) {
+                        Sync-SingBoxAndNrpt
+                    } else {
+                        Sync-WebViewProxyPolicies
+                    }
                     Flush-SystemDnsCache
                 }
                 Send-HttpResponse $client 200 "OK" (Get-StatusJson)
@@ -3950,8 +4150,8 @@ function Handle-ControlRequest($client) {
             }
             "POST /browsers/rescan" {
                 $added = Sync-InstalledBrowsers -ClearIgnored
-                if ($added) {
-                    Start-Xray $script:vpnEnabled | Out-Null
+                if ($added -and $script:vpnEnabled) {
+                    Start-Xray $true | Out-Null
                     Sync-SingBoxAndNrpt
                 }
                 Send-HttpResponse $client 200 "OK" (Get-StatusJson)
@@ -4008,10 +4208,12 @@ function Handle-ControlRequest($client) {
                         $defEntry.enabled = $true
                         $script:state.apps = @($defEntry) + @($script:state.apps)
                         Save-State
-                        if ($bId -eq "spotify") { Sync-SpotifyPrefs }
-                        Sync-WebViewProxyPolicies
-                        Start-Xray $script:vpnEnabled | Out-Null
-                        Sync-SingBoxAndNrpt
+                        if ($script:vpnEnabled) {
+                            if ($bId -eq "spotify") { Sync-SpotifyPrefs }
+                            Sync-WebViewProxyPolicies
+                            Start-Xray $true | Out-Null
+                            Sync-SingBoxAndNrpt
+                        }
                         Send-HttpResponse $client 200 "OK" (Get-StatusJson)
                         return
                     }
@@ -4042,12 +4244,16 @@ function Handle-ControlRequest($client) {
                 }
                 $script:state.apps = @($script:state.apps) + @($newApp)
                 Save-State
-                Apply-BrowserAutoConfig $newApp
-                Sync-WebViewProxyPolicies
+                if ($script:vpnEnabled) {
+                    Apply-BrowserAutoConfig $newApp
+                    Sync-WebViewProxyPolicies
+                }
                 Write-DaemonLog "Added custom app id=$newId name='$name' exe='$exe' mode=$mode port=$port http=$httpPort domains='$cleanDoms'"
 
-                Start-Xray $script:vpnEnabled | Out-Null
-                Sync-SingBoxAndNrpt
+                if ($script:vpnEnabled) {
+                    Start-Xray $true | Out-Null
+                    Sync-SingBoxAndNrpt
+                }
                 Send-HttpResponse $client 200 "OK" (Get-StatusJson)
             }
             "POST /apps/remove" {
@@ -4070,13 +4276,15 @@ function Handle-ControlRequest($client) {
                 }
                 Remove-BrowserAutoConfig $app
                 $script:state.apps = @($script:state.apps | Where-Object { $_.id -ne $targetId })
-                Sync-WebViewProxyPolicies
                 Save-State
                 Write-DaemonLog "Removed custom app id=$targetId name='$($app.name)'"
 
-                Start-Xray $script:vpnEnabled | Out-Null
-                if ($hadDomains -or $wasNonBrowser) {
-                    Sync-SingBoxAndNrpt
+                if ($script:vpnEnabled) {
+                    Sync-WebViewProxyPolicies
+                    Start-Xray $true | Out-Null
+                    if ($hadDomains -or $wasNonBrowser) {
+                        Sync-SingBoxAndNrpt
+                    }
                 }
                 Send-HttpResponse $client 200 "OK" (Get-StatusJson)
             }
@@ -4129,13 +4337,7 @@ function Invoke-SelfHeal([switch]$FullRepair) {
     $script:socksDeadStreak = 0
     Stop-UnityMeshProcesses
     Remove-DiscordNrpt
-    foreach ($a in $script:state.apps) {
-        if ([bool]$a.enabled) {
-            Apply-BrowserAutoConfig $a
-        }
-    }
-    Sync-WebViewProxyPolicies
-    Flush-SystemDnsCache
+    $null = Sync-SystemClockIfSkewed
     if ($wasEnabled) {
         Enable-Vpn
     } else {
@@ -4152,7 +4354,6 @@ try {
     Invoke-SelfHeal
     Sync-StartupApprovedState
     Sync-InstalledBrowsers | Out-Null
-    Sync-TelegramWebViewPolicy
     Write-DaemonLog "Loaded state: autostart_vpn=$($script:state.autostart_vpn), apps=$($script:state.apps.Count)"
 
     $initFp = Get-NetFingerprint
@@ -4229,8 +4430,8 @@ try {
             $lastBrowserSync = Get-Date
             Rotate-LogFile $daemonLog 1048576
             Sync-StartupApprovedState
-            if (Sync-InstalledBrowsers) {
-                Start-Xray $script:vpnEnabled | Out-Null
+            if (Sync-InstalledBrowsers -and $script:vpnEnabled) {
+                Start-Xray $true | Out-Null
                 Sync-SingBoxAndNrpt
             }
             Start-GeodataAutoUpdateIfDue
@@ -4240,20 +4441,22 @@ try {
             $lastWatchdog = Get-Date
             Apply-PendingGeodataUpdate
             Refresh-NetCache
-            if ($null -eq $script:xrayProc -or $script:xrayProc.HasExited) {
-                $ec = if ($script:xrayProc) { $script:xrayProc.ExitCode } else { "null" }
-                Write-DaemonLog "Watchdog: xray.exe stopped (exit=$ec), restarting..."
-                $script:socksDeadStreak = 0
-                Start-Xray $script:vpnEnabled | Out-Null
-            } elseif (((Get-Date) - $script:lastXrayStartedAt).TotalSeconds -ge 20) {
-                if (Test-SocksListening) {
+            if ($script:vpnEnabled) {
+                if ($null -eq $script:xrayProc -or $script:xrayProc.HasExited) {
+                    $ec = if ($script:xrayProc) { $script:xrayProc.ExitCode } else { "null" }
+                    Write-DaemonLog "Watchdog: xray.exe stopped (exit=$ec), restarting..."
                     $script:socksDeadStreak = 0
-                } else {
-                    $script:socksDeadStreak++
-                    if ($script:socksDeadStreak -ge 3) {
-                        Write-DaemonLog "Watchdog: xray.exe alive (PID=$($script:xrayProc.Id)) but SOCKS :10808 unresponsive 3x; restarting..."
+                    Start-Xray $true | Out-Null
+                } elseif (((Get-Date) - $script:lastXrayStartedAt).TotalSeconds -ge 20) {
+                    if (Test-SocksListening) {
                         $script:socksDeadStreak = 0
-                        Start-Xray $script:vpnEnabled | Out-Null
+                    } else {
+                        $script:socksDeadStreak++
+                        if ($script:socksDeadStreak -ge 3) {
+                            Write-DaemonLog "Watchdog: xray.exe alive (PID=$($script:xrayProc.Id)) but SOCKS :10808 unresponsive 3x; restarting..."
+                            $script:socksDeadStreak = 0
+                            Start-Xray $true | Out-Null
+                        }
                     }
                 }
             }
@@ -4299,7 +4502,8 @@ try {
     if ($listener) {
         try { $listener.Stop() } catch {}
     }
-    Remove-AllManagedChromiumPolicies
+    Suspend-AllProxyHooks
     Remove-DiscordNrpt
     Stop-UnityMeshProcesses
+    Flush-SystemDnsCache
 }

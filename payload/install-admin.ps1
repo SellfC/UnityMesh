@@ -67,7 +67,7 @@ foreach ($subDir in @("$base\bin", "$base\logs", "$base\src")) {
         & icacls.exe $subDir /reset /T /C | Out-Null
     }
 }
-foreach ($sysFile in @("$base\run-vpn.ps1", "$base\install-admin.ps1", "$base\uninstall-admin.ps1", "$base\install-admin.cmd")) {
+foreach ($sysFile in @("$base\run-vpn.ps1", "$base\install-admin.ps1", "$base\uninstall-admin.ps1", "$base\install-admin.cmd", "$base\Uninstall-UnityMeshVPN.cmd")) {
     if (Test-Path -LiteralPath $sysFile) {
         & icacls.exe $sysFile /reset /C | Out-Null
     }
@@ -141,6 +141,26 @@ $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) 
 
 Register-ScheduledTask -TaskName $taskName -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Force | Out-Null
 Write-InstallLog "Registered Scheduled Task '$taskName' (SYSTEM, AtStartup)."
+
+# Register Windows Apps & Features uninstaller entry
+try {
+    $uninstKey = "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\UnityMeshVPN"
+    $verStr = if (Test-Path -LiteralPath "$base\version.txt") { (Get-Content -LiteralPath "$base\version.txt" -Raw -ErrorAction SilentlyContinue).Trim() } else { "1.8.4" }
+    $uninstCmd = if (Test-Path -LiteralPath "$base\Uninstall-UnityMeshVPN.cmd") { "cmd.exe /c `"$base\Uninstall-UnityMeshVPN.cmd`"" } else { "powershell.exe -NoProfile -ExecutionPolicy Bypass -File `"$base\uninstall-admin.ps1`"" }
+    if (-not (Test-Path -LiteralPath $uninstKey)) { New-Item -Path $uninstKey -Force | Out-Null }
+    Set-ItemProperty -Path $uninstKey -Name "DisplayName" -Value "UnityMesh VPN" -Type String
+    Set-ItemProperty -Path $uninstKey -Name "Publisher" -Value "UnityMesh" -Type String
+    Set-ItemProperty -Path $uninstKey -Name "DisplayVersion" -Value $verStr -Type String
+    if (Test-Path -LiteralPath "$base\app.ico") {
+        Set-ItemProperty -Path $uninstKey -Name "DisplayIcon" -Value "$base\app.ico" -Type String
+    }
+    Set-ItemProperty -Path $uninstKey -Name "InstallLocation" -Value $base -Type String
+    Set-ItemProperty -Path $uninstKey -Name "UninstallString" -Value $uninstCmd -Type String
+    Set-ItemProperty -Path $uninstKey -Name "NoModify" -Value 1 -Type DWord
+    Set-ItemProperty -Path $uninstKey -Name "NoRepair" -Value 1 -Type DWord
+} catch {
+    Write-InstallLog "WARNING: Failed registering Uninstall entry: $_"
+}
 
 Start-ScheduledTask -TaskName $taskName
 Write-InstallLog "Started Scheduled Task '$taskName'. Waiting up to 45s for 127.0.0.1:10808 and 127.0.0.1:10810..."
@@ -217,7 +237,8 @@ while ((Get-Date) -lt $deadline) {
         } else {
             $tunOk = $true
         }
-        if ($socksOk -and $apiOk -and $tunOk) {
+        $needSocks = [bool]$liveSt.vpn_enabled
+        if ((-not $needSocks -or $socksOk) -and $apiOk -and $tunOk) {
             $ready = $true
             break
         }
