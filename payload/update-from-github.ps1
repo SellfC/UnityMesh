@@ -85,13 +85,30 @@ function Test-LocalProxyListening([string]$hostIp = "127.0.0.1", [int]$port = 10
 function Get-CurlProxyOrder {
     if (Test-LocalProxyListening "127.0.0.1" 10813 150) {
         return @(
-            @{ Args = @("-x", "http://127.0.0.1:10813"); Label = "через VPN-прокси 127.0.0.1:10813"; IsProxy = $true },
-            @{ Args = @(); Label = "напрямую"; IsProxy = $false }
+            @{ Args = @("-x", "http://127.0.0.1:10813"); Proxy = "http://127.0.0.1:10813"; Extra = @(); Label = "через VPN-прокси 127.0.0.1:10813"; IsProxy = $true },
+            @{ Args = @("-4"); Proxy = ""; Extra = @("-4"); Label = "напрямую (IPv4)"; IsProxy = $false },
+            @{ Args = @(); Proxy = ""; Extra = @(); Label = "напрямую"; IsProxy = $false }
         )
     }
     return @(
-        @{ Args = @(); Label = "напрямую"; IsProxy = $false }
+        @{ Args = @("-4"); Proxy = ""; Extra = @("-4"); Label = "напрямую (IPv4)"; IsProxy = $false },
+        @{ Args = @(); Proxy = ""; Extra = @(); Label = "напрямую"; IsProxy = $false }
     )
+}
+
+function Test-CurlParallelSupport {
+    try {
+        $verOut = & curl.exe --version 2>$null
+        if ($LASTEXITCODE -eq 0 -and $verOut) {
+            $first = (@($verOut)[0] | Out-String).Trim()
+            if ($first -match 'curl\s+(\d+)\.(\d+)') {
+                $maj = [int]$Matches[1]
+                $min = [int]$Matches[2]
+                return (($maj -gt 7) -or ($maj -eq 7 -and $min -ge 66))
+            }
+        }
+    } catch {}
+    return $false
 }
 
 function New-CurlAuthConfigFile([string]$token) {
@@ -133,22 +150,27 @@ function Get-RemoteVersion([string]$token) {
 
 function Get-GitBlobSha([string]$filePath) {
     $sha1 = $null
+    $fs = $null
     try {
         if (-not (Test-Path -LiteralPath $filePath -PathType Leaf)) { return "" }
-        $bytes = [System.IO.File]::ReadAllBytes($filePath)
-        $hdr = [System.Text.Encoding]::ASCII.GetBytes("blob " + $bytes.Length + "`0")
-        $buf = New-Object byte[] ($hdr.Length + $bytes.Length)
-        [System.Buffer]::BlockCopy($hdr, 0, $buf, 0, $hdr.Length)
-        [System.Buffer]::BlockCopy($bytes, 0, $buf, $hdr.Length, $bytes.Length)
+        $fi = New-Object System.IO.FileInfo($filePath)
         $sha1 = [System.Security.Cryptography.SHA1]::Create()
-        $hash = $sha1.ComputeHash($buf)
-        return (($hash | ForEach-Object { $_.ToString("x2") }) -join "")
+        $hdr = [System.Text.Encoding]::ASCII.GetBytes("blob " + $fi.Length + "`0")
+        [void]$sha1.TransformBlock($hdr, 0, $hdr.Length, $hdr, 0)
+        $buf = New-Object byte[] 1048576
+        $fs = [System.IO.File]::OpenRead($filePath)
+        while ($true) {
+            $read = $fs.Read($buf, 0, $buf.Length)
+            if ($read -le 0) { break }
+            [void]$sha1.TransformBlock($buf, 0, $read, $buf, 0)
+        }
+        [void]$sha1.TransformFinalBlock($buf, 0, 0)
+        return (($sha1.Hash | ForEach-Object { $_.ToString("x2") }) -join "")
     } catch {
         return ""
     } finally {
-        if ($sha1) {
-            try { $sha1.Dispose() } catch {}
-        }
+        if ($fs) { try { $fs.Dispose() } catch {} }
+        if ($sha1) { try { $sha1.Dispose() } catch {} }
     }
 }
 
@@ -183,7 +205,7 @@ function Get-GitHubRepoTree([string]$token) {
 
 function Download-GitBlobsBatch([array]$items, [string]$token) {
     if (-not $items -or $items.Count -eq 0) { return $true }
-    if ($items.Count -gt 20) { return $false }
+    if ($items.Count -gt 30) { return $false }
 
     foreach ($it in $items) {
         $parent = Split-Path -Parent $it.DestPath
@@ -192,47 +214,91 @@ function Download-GitBlobsBatch([array]$items, [string]$token) {
         }
     }
 
+    $dlDir = Join-Path $workDir ("dl_batch_" + [Guid]::NewGuid().ToString("N").Substring(0, 8))
+    New-Item -ItemType Directory -Force -Path $dlDir | Out-Null
+
     $routes = @(Get-CurlProxyOrder)
-    $authCfg = New-CurlAuthConfigFile $token
+    $safeTok = ($token -replace '[\r\n"]', '')
+    $parallelArgs = if (Test-CurlParallelSupport) { @("--parallel", "--parallel-max", "6") } else { @() }
+    $sourceModes = @("raw", "blob")
+
     try {
         for ($i = 0; $i -lt $routes.Count; $i++) {
             $route = $routes[$i]
-            $speedArgs = @()
-            if ($i -lt ($routes.Count - 1)) {
-                $speedArgs = @("--speed-limit", "65536", "--speed-time", "15")
-            }
-            $targetArgs = New-Object System.Collections.Generic.List[string]
-            foreach ($it in $items) {
-                $targetArgs.Add("-o")
-                $targetArgs.Add($it.DestPath)
-                $targetArgs.Add("https://api.github.com/repos/$ghRepo/git/blobs/" + $it.Sha)
-            }
-            $curlDlArgs = @("-fsSL", "--retry", "1", "--connect-timeout", "15", "-K", $authCfg) + $speedArgs + $route.Args + @(
-                "-H", "Accept: application/vnd.github.raw+json",
-                "-H", "User-Agent: UnityMeshVPN-Updater"
-            ) + @($targetArgs)
+            foreach ($mode in $sourceModes) {
+                $cfgLines = New-Object System.Collections.Generic.List[string]
+                $partMap = New-Object System.Collections.Generic.List[object]
+                for ($idx = 0; $idx -lt $items.Count; $idx++) {
+                    $it = $items[$idx]
+                    $partName = ("item_{0:D4}.part" -f $idx)
+                    $partPath = Join-Path $dlDir $partName
+                    try { if ([System.IO.File]::Exists($partPath)) { [System.IO.File]::Delete($partPath) } } catch {}
+                    $partMap.Add(@{ Item = $it; PartName = $partName; PartPath = $partPath })
 
-            & curl.exe @curlDlArgs 2>$null
-            $allOk = ($LASTEXITCODE -eq 0)
-            if ($allOk) {
-                foreach ($it in $items) {
-                    $dlSha = Get-GitBlobSha $it.DestPath
-                    if ($dlSha -ne $it.Sha) {
-                        $allOk = $false
-                        break
+                    if ($idx -gt 0) { $cfgLines.Add("next") }
+                    $cfgLines.Add('silent')
+                    $cfgLines.Add('show-error')
+                    $cfgLines.Add('fail')
+                    $cfgLines.Add('location')
+                    $cfgLines.Add('retry = 1')
+                    $cfgLines.Add('connect-timeout = 12')
+                    if ($i -lt ($routes.Count - 1) -or $mode -eq "raw") {
+                        $cfgLines.Add('speed-limit = 16384')
+                        $cfgLines.Add('speed-time = 15')
+                    }
+                    $cfgLines.Add(('header = "Authorization: Bearer ' + $safeTok + '"'))
+                    $cfgLines.Add('header = "User-Agent: UnityMeshVPN-Updater"')
+                    if ($mode -eq "raw" -and $it.Path) {
+                        $cfgLines.Add(('url = "https://raw.githubusercontent.com/' + $ghRepo + '/' + $ghBranch + '/' + $it.Path + '"'))
+                    } else {
+                        $cfgLines.Add('header = "Accept: application/vnd.github.raw+json"')
+                        $cfgLines.Add(('url = "https://api.github.com/repos/' + $ghRepo + '/git/blobs/' + $it.Sha + '"'))
+                    }
+                    if ($route.Proxy) { $cfgLines.Add(('proxy = "' + $route.Proxy + '"')) }
+                    $cfgLines.Add(('output = "' + $partName + '"'))
+                }
+
+                $cfgName = "batch.cfg"
+                $cfgPath = Join-Path $dlDir $cfgName
+                [System.IO.File]::WriteAllLines($cfgPath, $cfgLines.ToArray(), [System.Text.Encoding]::ASCII)
+
+                $cliArgs = @($route.Extra) + $parallelArgs + @("-K", $cfgName)
+                $psi = New-Object System.Diagnostics.ProcessStartInfo
+                $psi.FileName = "curl.exe"
+                $psi.Arguments = ($cliArgs -join " ")
+                $psi.WorkingDirectory = $dlDir
+                $psi.UseShellExecute = $false
+                $psi.RedirectStandardError = $true
+                $psi.CreateNoWindow = $true
+                $p = [System.Diagnostics.Process]::Start($psi)
+                $null = $p.StandardError.ReadToEnd()
+                $p.WaitForExit()
+                try { if ([System.IO.File]::Exists($cfgPath)) { [System.IO.File]::Delete($cfgPath) } } catch {}
+
+                $allOk = ($p.ExitCode -eq 0)
+                if ($allOk) {
+                    foreach ($pm in $partMap) {
+                        if ((Get-GitBlobSha $pm.PartPath) -ne $pm.Item.Sha) {
+                            $allOk = $false
+                            break
+                        }
                     }
                 }
-            }
-            if ($allOk) { return $true }
 
-            foreach ($it in $items) {
-                if (Test-Path -LiteralPath $it.DestPath) {
-                    Remove-Item -LiteralPath $it.DestPath -Force -ErrorAction SilentlyContinue
+                if ($allOk) {
+                    foreach ($pm in $partMap) {
+                        [System.IO.File]::Copy($pm.PartPath, $pm.Item.DestPath, $true)
+                    }
+                    return $true
+                }
+
+                foreach ($pm in $partMap) {
+                    try { if ([System.IO.File]::Exists($pm.PartPath)) { [System.IO.File]::Delete($pm.PartPath) } } catch {}
                 }
             }
         }
     } finally {
-        if (Test-Path -LiteralPath $authCfg) { Remove-Item -LiteralPath $authCfg -Force -ErrorAction SilentlyContinue }
+        try { if ([System.IO.Directory]::Exists($dlDir)) { [System.IO.Directory]::Delete($dlDir, $true) } } catch {}
     }
     return $false
 }
@@ -280,7 +346,7 @@ function Invoke-IncrementalUpdate([string]$token) {
         Write-Host "Все файлы уже совпадают с GitHub (обновление не требуется)." -ForegroundColor Green
         return "DONE"
     }
-    if ($changed.Count -gt 20) {
+    if ($changed.Count -gt 30) {
         return "FALLBACK"
     }
 
@@ -397,9 +463,13 @@ function Invoke-IncrementalUpdate([string]$token) {
             $uacExit = 1
         }
         if ($uacExit -ne 0) {
-            Write-Host "[ОШИБКА] Установка службы не завершилась (код $uacExit)." -ForegroundColor Red
-            Remove-Item -LiteralPath $workDir -Recurse -Force -ErrorAction SilentlyContinue
-            return "ERROR"
+            if ($uacExit -eq 2 -and (Test-Path -LiteralPath (Join-Path $baseDir "UnityMeshVPN.exe"))) {
+                Write-Host "[ПРЕДУПРЕЖДЕНИЕ] Служба обновлена, но VPN ещё завершает подключение. Продолжаю настройку ярлыков..." -ForegroundColor Yellow
+            } else {
+                Write-Host "[ОШИБКА] Установка службы не завершилась (код $uacExit)." -ForegroundColor Red
+                Remove-Item -LiteralPath $workDir -Recurse -Force -ErrorAction SilentlyContinue
+                return "ERROR"
+            }
         }
         $userScript = Join-Path $stageDir "install-laptop-user.ps1"
         & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $userScript
@@ -551,7 +621,24 @@ Write-Host ""
 Write-Host "[2/4] Распаковка и проверка файлов..." -ForegroundColor Cyan
 $stageDir = ""
 try {
-    Expand-Archive -LiteralPath $zipFile -DestinationPath $srcDir -Force
+    $extractedFast = $false
+    $tarExe = Get-Command tar.exe -ErrorAction SilentlyContinue
+    if ($tarExe) {
+        try {
+            & tar.exe -xf $zipFile -C $srcDir 2>$null
+            if ($LASTEXITCODE -eq 0) { $extractedFast = $true }
+        } catch {}
+    }
+    if (-not $extractedFast) {
+        try {
+            if (Test-Path -LiteralPath $srcDir) { Remove-Item -LiteralPath $srcDir -Recurse -Force -ErrorAction SilentlyContinue }
+            New-Item -ItemType Directory -Force -Path $srcDir | Out-Null
+            Add-Type -AssemblyName System.IO.Compression.FileSystem
+            [System.IO.Compression.ZipFile]::ExtractToDirectory($zipFile, $srcDir)
+            $extractedFast = $true
+        } catch {}
+    }
+    if (-not $extractedFast) { throw "Не удалось распаковать архив" }
     $adm = Get-ChildItem -LiteralPath $srcDir -Filter "install-laptop-admin.ps1" -Recurse -File | Select-Object -First 1
     if (-not $adm) { throw "Не найден install-laptop-admin.ps1" }
     $stageDir = $adm.DirectoryName
@@ -578,10 +665,14 @@ try {
     $uacExit = 1
 }
 if ($uacExit -ne 0) {
-    Write-Host "[ОШИБКА] Установка службы не завершилась (код $uacExit)." -ForegroundColor Red
-    Remove-Item -LiteralPath $workDir -Recurse -Force -ErrorAction SilentlyContinue
-    Wait-BeforeExit -RequireKey
-    exit 1
+    if ($uacExit -eq 2 -and (Test-Path -LiteralPath (Join-Path $baseDir "UnityMeshVPN.exe"))) {
+        Write-Host "[ПРЕДУПРЕЖДЕНИЕ] Служба обновлена, но VPN ещё завершает подключение. Продолжаю настройку ярлыков..." -ForegroundColor Yellow
+    } else {
+        Write-Host "[ОШИБКА] Установка службы не завершилась (код $uacExit)." -ForegroundColor Red
+        Remove-Item -LiteralPath $workDir -Recurse -Force -ErrorAction SilentlyContinue
+        Wait-BeforeExit -RequireKey
+        exit 1
+    }
 }
 
 Write-Host ""
