@@ -1457,6 +1457,33 @@ namespace UnityMeshVPNApp
         [DllImport("user32.dll", SetLastError = true)]
         private static extern bool UnregisterHotKey(IntPtr hWnd, int id);
 
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern bool OpenClipboard(IntPtr hWndNewOwner);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern bool CloseClipboard();
+
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern bool EmptyClipboard();
+
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern IntPtr SetClipboardData(uint uFormat, IntPtr hMem);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern IntPtr GlobalAlloc(uint uFlags, UIntPtr dwBytes);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern IntPtr GlobalLock(IntPtr hMem);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool GlobalUnlock(IntPtr hMem);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern IntPtr GlobalFree(IntPtr hMem);
+
+        private const uint CF_UNICODETEXT = 13;
+        private const uint GMEM_MOVEABLE = 0x0002;
+
         private const int SW_RESTORE = 9;
         private const int HOTKEY_TOGGLE_ID = 0x554D;
         private const uint MOD_ALT = 0x0001;
@@ -5538,11 +5565,77 @@ namespace UnityMeshVPNApp
             try { Process.Start("explorer.exe", LogsDir); } catch { }
         }
 
+        private static void CopyTextToClipboardSafe(string text)
+        {
+            if (text == null) text = "";
+            try
+            {
+                WinForms.Clipboard.SetDataObject(text, true, 10, 35);
+                return;
+            }
+            catch { }
+
+            Exception lastEx = null;
+            for (int attempt = 0; attempt < 12; attempt++)
+            {
+                if (attempt > 0) Thread.Sleep(35);
+                if (!OpenClipboard(IntPtr.Zero))
+                {
+                    lastEx = new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+                    continue;
+                }
+                IntPtr hGlobal = IntPtr.Zero;
+                bool transferred = false;
+                try
+                {
+                    EmptyClipboard();
+                    char[] chars = (text + "\0").ToCharArray();
+                    int byteCount = chars.Length * 2;
+                    hGlobal = GlobalAlloc(GMEM_MOVEABLE, (UIntPtr)(uint)byteCount);
+                    if (hGlobal == IntPtr.Zero)
+                    {
+                        lastEx = new OutOfMemoryException("GlobalAlloc failed");
+                        continue;
+                    }
+                    IntPtr locked = GlobalLock(hGlobal);
+                    if (locked == IntPtr.Zero)
+                    {
+                        lastEx = new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+                        continue;
+                    }
+                    try
+                    {
+                        Marshal.Copy(chars, 0, locked, chars.Length);
+                    }
+                    finally
+                    {
+                        GlobalUnlock(hGlobal);
+                    }
+                    if (SetClipboardData(CF_UNICODETEXT, hGlobal) != IntPtr.Zero)
+                    {
+                        transferred = true;
+                        return;
+                    }
+                    lastEx = new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+                }
+                finally
+                {
+                    CloseClipboard();
+                    if (!transferred && hGlobal != IntPtr.Zero)
+                    {
+                        GlobalFree(hGlobal);
+                    }
+                }
+            }
+            if (lastEx != null) throw lastEx;
+            throw new InvalidOperationException("Не удалось открыть буфер обмена");
+        }
+
         private void CopyProxyBtn_Click(object sender, RoutedEventArgs e)
         {
             try
             {
-                System.Windows.Clipboard.SetText("http://127.0.0.1:10813");
+                CopyTextToClipboardSafe("http://127.0.0.1:10813");
                 FlashButtonLabel(_copyProxyBtn, "\u2713 Скопировано", "Прокси :10813");
                 _diagText.Text = "Скопировано: http://127.0.0.1:10813 (HTTP-прокси для AI Unlocker и др.)";
                 _diagText.Foreground = BrushFromHex("#4ADE80");
@@ -5574,7 +5667,7 @@ namespace UnityMeshVPNApp
                     {
                         try
                         {
-                            System.Windows.Clipboard.SetText(t.Result);
+                            CopyTextToClipboardSafe(t.Result);
                             FlashButtonLabel(_copyReportBtn, "\u2713 Скопировано", "Скопировать отчёт");
                             _diagText.Text = "Диагностический отчёт скопирован в буфер (без секретов)";
                             _diagText.Foreground = BrushFromHex("#4ADE80");
@@ -6090,9 +6183,10 @@ namespace UnityMeshVPNApp
                 {
                     ProcessStartInfo psi = new ProcessStartInfo();
                     psi.FileName = "powershell.exe";
-                    psi.Arguments = "-NoProfile -ExecutionPolicy Bypass -File \"" + InstallAdminPath + "\"";
+                    psi.Arguments = "-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File \"" + InstallAdminPath + "\"";
                     psi.Verb = "runas";
                     psi.UseShellExecute = true;
+                    psi.WindowStyle = ProcessWindowStyle.Hidden;
                     using (Process p = Process.Start(psi))
                     {
                         if (p != null)

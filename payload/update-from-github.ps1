@@ -534,7 +534,10 @@ function Invoke-IncrementalUpdate([string]$token) {
         $admScript = Join-Path $stageDir "install-laptop-admin.ps1"
         $uacExit = 1
         try {
-            $p = Start-Process -FilePath "powershell.exe" -Verb RunAs -PassThru -ArgumentList ('-NoProfile -ExecutionPolicy Bypass -File "' + $admScript + '"')
+            $admArgs = if ($Silent) { '-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File "' + $admScript + '"' } else { '-NoProfile -ExecutionPolicy Bypass -File "' + $admScript + '"' }
+            $spArgs = @{ FilePath = "powershell.exe"; Verb = "RunAs"; PassThru = $true; ArgumentList = $admArgs }
+            if ($Silent) { $spArgs["WindowStyle"] = "Hidden" }
+            $p = Start-Process @spArgs
             if ($p) {
                 $p.WaitForExit()
                 $uacExit = $p.ExitCode
@@ -755,8 +758,14 @@ Write-Host "[3/4] Установка службы (подтвердите окн
 $admScript = Join-Path $stageDir "install-laptop-admin.ps1"
 $uacExit = 1
 try {
-    $p = Start-Process -FilePath "powershell.exe" -Verb RunAs -Wait -PassThru -ArgumentList ('-NoProfile -ExecutionPolicy Bypass -File "' + $admScript + '"')
-    $uacExit = $p.ExitCode
+    $admArgs = if ($Silent) { '-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File "' + $admScript + '"' } else { '-NoProfile -ExecutionPolicy Bypass -File "' + $admScript + '"' }
+    $spArgs = @{ FilePath = "powershell.exe"; Verb = "RunAs"; PassThru = $true; ArgumentList = $admArgs }
+    if ($Silent) { $spArgs["WindowStyle"] = "Hidden" }
+    $p = Start-Process @spArgs
+    if ($p) {
+        $p.WaitForExit()
+        $uacExit = $p.ExitCode
+    }
 } catch {
     Write-Host "[ОШИБКА] Не удалось запросить права администратора: $_" -ForegroundColor Red
     $uacExit = 1
