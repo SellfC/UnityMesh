@@ -117,7 +117,7 @@
       "address": [
         "172.20.0.1/30"
       ],
-      "mtu": 1500,
+      "mtu": 1400,
       "auto_route": true,
       "strict_route": false,
       "endpoint_independent_nat": true,

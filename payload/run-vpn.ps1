@@ -215,15 +215,15 @@ function New-DefaultApps([bool]$discordEnabled) {
 }
 
 $script:vpnProfiles = @(
-    @{ id = "hop-31280";   label = "Relay :31280 -> :443";   port = 31280; network = "hop_vision"; sni = "unitymesh.bond"; flow = "xtls-rprx-vision" },
-    @{ id = "xhttp-8443";  label = "XHTTP :8443";            port = 8443;  network = "xhttp";      sni = "www.kone.com";   flow = "" }
+    @{ id = "xhttp-8443";  label = "XHTTP :8443";            port = 8443;  network = "xhttp";      sni = "www.kone.com";   flow = "" },
+    @{ id = "hop-31280";   label = "Relay :31280 -> :443";   port = 31280; network = "hop_vision"; sni = "unitymesh.bond"; flow = "xtls-rprx-vision" }
 )
 
 $script:state = [ordered]@{
     autostart_vpn         = $true
     discord_tun_enabled   = $true
     bypass_ru             = $true
-    active_profile        = "hop-31280"
+    active_profile        = "xhttp-8443"
     preferred_profile     = "auto"
     apps                  = (New-DefaultApps $true)
     ignored_exes          = @()
@@ -2138,7 +2138,7 @@ function Prepare-XrayRuntimeConfig([bool]$vpnOn) {
 
         $routingJson = Build-XrayRoutingRules $info.proxyTags $info.directTags $true
 
-        $json = '{{"log":{{"loglevel":"warning","access":"none"}},"api":{{"tag":"api","services":["RoutingService"]}},"policy":{{"levels":{{"0":{{"handshake":15,"connIdle":300,"uplinkOnly":8,"downlinkOnly":15}}}}}},"inbounds":{0},"outbounds":{1},"routing":{2}}}' -f `
+        $json = '{{"log":{{"loglevel":"warning","access":"none"}},"api":{{"tag":"api","services":["RoutingService"]}},"policy":{{"levels":{{"0":{{"handshake":15,"connIdle":300,"uplinkOnly":8,"downlinkOnly":15,"bufferSize":512}}}}}},"inbounds":{0},"outbounds":{1},"routing":{2}}}' -f `
             $inboundsJson, $built.outboundsJson, $routingJson
 
         [System.IO.File]::WriteAllText($xrayRuntimeCfg, $json, $utf8NoBom)
@@ -2288,16 +2288,33 @@ function Select-FastestProfileParallel([array]$candidates, [int]$timeoutMs = 900
                 iar     = $null
                 reqAt   = [DateTime]::MinValue
                 failed  = $false
+                done    = $false
             })
         }
 
         if ($slots.Count -eq 0) { return $null }
 
         $deadline = (Get-Date).AddMilliseconds($timeoutMs)
+        $fallbackWin = $null
+        $graceUntil = [DateTime]::MaxValue
         while ((Get-Date) -lt $deadline -and $null -eq $winner) {
+            if ($null -ne $fallbackWin) {
+                $xhttpAlive = $false
+                foreach ($xs in $slots) {
+                    if ($xs.prof.id -eq "xhttp-8443" -and (-not $xs.failed) -and (-not $xs.done)) {
+                        $xhttpAlive = $true
+                        break
+                    }
+                }
+                if ((-not $xhttpAlive) -or ((Get-Date) -ge $graceUntil)) {
+                    $winner = $fallbackWin
+                    break
+                }
+            }
+
             $activeCount = 0
             foreach ($s in $slots) {
-                if ($s.failed) { continue }
+                if ($s.failed -or $s.done) { continue }
                 if ($null -eq $s.proc -or $s.proc.HasExited) {
                     $s.failed = $true
                     continue
@@ -2326,8 +2343,31 @@ function Select-FastestProfileParallel([array]$candidates, [int]$timeoutMs = 900
                         $resp = $s.req.EndGetResponse($s.iar)
                         if ($null -ne $resp) { $resp.Close() }
                         $rttMs = [int][Math]::Max(1, [Math]::Round(((Get-Date) - $s.reqAt).TotalMilliseconds))
-                        $winner = @{ prof = $s.prof; rtt = $rttMs }
-                        break
+                        $s.done = $true
+                        $resObj = @{ prof = $s.prof; rtt = $rttMs }
+                        if ($s.prof.id -eq "xhttp-8443") {
+                            if ($null -eq $fallbackWin -or $rttMs -le 1500) {
+                                $winner = $resObj
+                                break
+                            }
+                        } else {
+                            $xhttpPending = $false
+                            foreach ($xs in $slots) {
+                                if ($xs.prof.id -eq "xhttp-8443" -and (-not $xs.failed) -and (-not $xs.done)) {
+                                    $xhttpPending = $true
+                                    break
+                                }
+                            }
+                            if ($xhttpPending -and $rttMs -le 1500) {
+                                if ($null -eq $fallbackWin) {
+                                    $fallbackWin = $resObj
+                                    $graceUntil = (Get-Date).AddMilliseconds(600)
+                                }
+                            } else {
+                                $winner = $resObj
+                                break
+                            }
+                        }
                     } catch {
                         $s.failed = $true
                     }
@@ -2335,6 +2375,9 @@ function Select-FastestProfileParallel([array]$candidates, [int]$timeoutMs = 900
             }
             if ($null -ne $winner -or $activeCount -eq 0) { break }
             Start-Sleep -Milliseconds 50
+        }
+        if ($null -eq $winner -and $null -ne $fallbackWin) {
+            $winner = $fallbackWin
         }
     } catch {
     } finally {
@@ -2464,7 +2507,7 @@ function Select-WorkingProfile([string]$reason, [bool]$preferDifferent, [bool]$a
         }
     }
 
-    if (-not $preferDifferent -and $null -ne $memProf) {
+    if (-not $preferDifferent -and $null -ne $memProf -and $memProf.id -eq "xhttp-8443") {
         if (Test-ProfileLive $memProf) {
             $script:lastProbeRttMs = $script:lastLiveProbeRttMs
             if ($memProf.id -ne $cur.id) {
@@ -2654,7 +2697,7 @@ function Prepare-SingBoxRuntimeConfig($plan) {
         }
 
         $cacheDbPath = Escape-JsonAscii (Join-Path $logDir "sing-box-cache.db")
-        $json = '{{"log":{{"level":"warn","timestamp":true}},"experimental":{{"cache_file":{{"enabled":true,"path":"{4}","store_fakeip":true}}}},"dns":{{"servers":[{{"tag":"dns-fakeip","type":"fakeip","inet4_range":"198.18.0.0/15"}},{{"tag":"dns-local","type":"udp","server":"{0}","server_port":53}}],"rules":[{1}],"final":"dns-local","independent_cache":true}},"inbounds":[{{"type":"tun","tag":"tun-in","interface_name":"unitymesh-discord","address":["172.20.0.1/30","fdfe:dcba:9876::1/126"],"mtu":1500,"auto_route":true,"strict_route":false,"endpoint_independent_nat":true,"udp_timeout":"5m","route_address":{2},"stack":"system"}}],"outbounds":[{{"type":"socks","tag":"proxy","server":"127.0.0.1","server_port":10812}},{{"type":"direct","tag":"direct"}}],"route":{{"auto_detect_interface":true,"default_domain_resolver":"dns-local","final":"direct","rules":[{3}]}}}}' -f `
+        $json = '{{"log":{{"level":"warn","timestamp":true}},"experimental":{{"cache_file":{{"enabled":true,"path":"{4}","store_fakeip":true}}}},"dns":{{"servers":[{{"tag":"dns-fakeip","type":"fakeip","inet4_range":"198.18.0.0/15"}},{{"tag":"dns-local","type":"udp","server":"{0}","server_port":53}}],"rules":[{1}],"final":"dns-local","independent_cache":true}},"inbounds":[{{"type":"tun","tag":"tun-in","interface_name":"unitymesh-discord","address":["172.20.0.1/30","fdfe:dcba:9876::1/126"],"mtu":1400,"auto_route":true,"strict_route":false,"endpoint_independent_nat":true,"udp_timeout":"5m","route_address":{2},"stack":"system"}}],"outbounds":[{{"type":"socks","tag":"proxy","server":"127.0.0.1","server_port":10812}},{{"type":"direct","tag":"direct"}}],"route":{{"auto_detect_interface":true,"default_domain_resolver":"dns-local","final":"direct","rules":[{3}]}}}}' -f `
             (Escape-JsonAscii $dnsIp),
             ($dnsRules -join ","),
             $routeAddrsJson,
