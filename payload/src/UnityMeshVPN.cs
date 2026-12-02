@@ -1568,7 +1568,7 @@ namespace UnityMeshVPNApp
         {
             this.Title = "UnityMesh VPN";
             this.Width = 376;
-            this.Height = 492;
+            this.Height = 516;
             this.SizeToContent = SizeToContent.Manual;
             this.ResizeMode = ResizeMode.CanMinimize;
             this.WindowStyle = WindowStyle.None;
@@ -2319,11 +2319,11 @@ namespace UnityMeshVPNApp
 
             TextBlock settingsNote = new TextBlock();
             settingsNote.Text = "Арина иди нахуй";
-            settingsNote.Foreground = BrushFromHex("#94A3B8");
-            settingsNote.FontSize = 11.2;
+            settingsNote.Foreground = BrushFromHex("#E2E8F0");
+            settingsNote.FontSize = 12;
             settingsNote.FontWeight = FontWeights.SemiBold;
             settingsNote.HorizontalAlignment = WpfHorizontalAlignment.Center;
-            settingsNote.Margin = new Thickness(0, 6, 0, 0);
+            settingsNote.Margin = new Thickness(0, 7, 0, 0);
             settingsPanel.Children.Add(settingsNote);
 
             _tabSettingsPanel = settingsPanel;
