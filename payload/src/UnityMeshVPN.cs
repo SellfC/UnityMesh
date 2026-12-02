@@ -443,7 +443,7 @@ namespace UnityMeshVPNApp
         {
             if (string.IsNullOrEmpty(exePath)) return "";
             string leaf = System.IO.Path.GetFileName(exePath.Trim().Trim('"')).ToLowerInvariant();
-            if (leaf == "vesktop.exe" || leaf == "equibop.exe" || leaf == "legcord.exe" || leaf == "armcord.exe" || leaf == "dorion.exe" || leaf == "serein.exe" || leaf.Contains("discord"))
+            if (leaf == "vesktop.exe" || leaf == "equibop.exe" || leaf == "legcord.exe" || leaf == "armcord.exe" || leaf == "dorion.exe" || leaf == "serein.exe" || leaf.Contains("serein") || leaf.Contains("discord"))
                 return "discord.com, discord.gg, discordapp.com, discordapp.net, discord.media, discordcdn.com, tenor.com";
             if (leaf == "spotube.exe")
                 return "spotify.com, scdn.co, spotifycdn.com, youtube.com, googlevideo.com, ytimg.com, music.youtube.com";
@@ -504,7 +504,11 @@ namespace UnityMeshVPNApp
                 return;
             }
             string mode = MainWindow.DetectAppMode(exe);
-            if (mode == "chromium_policy")
+            if (mode == "serein_tun" || mode == "discord_tun")
+            {
+                _modeHint.Text = "Режим: Mini-TUN + WebRTC/UDP (голос и демка экрана) — домены, голосовые маршруты и прокси настроятся автоматически.";
+            }
+            else if (mode == "chromium_policy")
             {
                 _modeHint.Text = "Режим: Авто-прокси браузера (политика Chromium) — работает автоматически при обычном запуске.";
             }
@@ -627,6 +631,7 @@ namespace UnityMeshVPNApp
                 { "VS Code", System.IO.Path.Combine(local, @"Programs\Microsoft VS Code\Code.exe") },
                 { "Obsidian", System.IO.Path.Combine(local, @"Programs\Obsidian\Obsidian.exe") },
                 { "Serein", System.IO.Path.Combine(local, @"Programs\Serein\serein.exe") },
+                { "Serein", System.IO.Path.Combine(pf, @"Serein\serein.exe") },
                 { "Spotifast", System.IO.Path.Combine(local, @"Programs\Spotifast\spotifast.exe") },
                 { "Vesktop", System.IO.Path.Combine(local, @"Programs\Vesktop\Vesktop.exe") },
                 { "Equibop", System.IO.Path.Combine(local, @"Programs\Equibop\Equibop.exe") },
@@ -688,6 +693,41 @@ namespace UnityMeshVPNApp
                 }
             }
             catch { }
+
+            string[,] discordRoots = new string[,]
+            {
+                { "Discord", System.IO.Path.Combine(local, "Discord"), "Discord.exe" },
+                { "Discord PTB", System.IO.Path.Combine(local, "DiscordPTB"), "DiscordPTB.exe" },
+                { "Discord Canary", System.IO.Path.Combine(local, "DiscordCanary"), "DiscordCanary.exe" }
+            };
+            for (int i = 0; i < discordRoots.GetLength(0); i++)
+            {
+                try
+                {
+                    string dLabel = discordRoots[i, 0];
+                    string dRoot = discordRoots[i, 1];
+                    string dExe = discordRoots[i, 2];
+                    if (Directory.Exists(dRoot))
+                    {
+                        string[] appDirs = Directory.GetDirectories(dRoot, "app-*");
+                        Array.Sort(appDirs, StringComparer.OrdinalIgnoreCase);
+                        for (int j = appDirs.Length - 1; j >= 0; j--)
+                        {
+                            string cand = System.IO.Path.Combine(appDirs[j], dExe);
+                            if (File.Exists(cand))
+                            {
+                                string leaf = System.IO.Path.GetFileName(cand);
+                                if (!seen.Contains(leaf) && seenPaths.Add(cand) && seenLabelLeaf.Add(dLabel + "|" + leaf))
+                                {
+                                    list.Add(new DiscoveredApp { Name = dLabel, ExePath = cand, Mode = MainWindow.DetectAppMode(cand) });
+                                }
+                                break;
+                            }
+                        }
+                    }
+                }
+                catch { }
+            }
 
             return list;
         }
@@ -1527,6 +1567,14 @@ namespace UnityMeshVPNApp
             if (string.IsNullOrEmpty(exePath)) return "proxy_env";
             string leaf = System.IO.Path.GetFileName(exePath).ToLowerInvariant();
             string low = exePath.ToLowerInvariant();
+            if (leaf == "serein.exe" || leaf.Contains("serein"))
+            {
+                return "serein_tun";
+            }
+            if (leaf == "discord.exe" || leaf == "discordptb.exe" || leaf == "discordcanary.exe")
+            {
+                return "discord_tun";
+            }
             if (leaf == "firefox.exe" || leaf == "librewolf.exe" || leaf == "waterfox.exe" || leaf == "floorp.exe" || leaf == "zen.exe")
             {
                 return "gecko";

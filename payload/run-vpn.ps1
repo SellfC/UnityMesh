@@ -149,8 +149,10 @@ $script:discordDomains = @(
 $script:spotifyDomains = @("spotify.com", "scdn.co", "spotifycdn.com")
 $script:discordVoiceCidrs = @(
     "104.29.0.0/16", "162.159.128.0/17", "66.22.192.0/18", "138.128.136.0/21",
-    "34.0.192.0/18", "34.1.192.0/18", "35.207.0.0/16", "35.213.128.0/18",
-    "35.214.0.0/16", "35.217.0.0/16", "35.219.0.0/16"
+    "34.0.192.0/18", "34.1.192.0/18", "34.88.0.0/16", "34.90.0.0/15",
+    "34.118.0.0/16", "34.141.128.0/17", "34.159.0.0/16", "35.204.0.0/16",
+    "35.207.0.0/16", "35.213.128.0/18", "35.214.0.0/16", "35.215.0.0/16",
+    "35.217.0.0/16", "35.219.0.0/16", "35.228.0.0/16"
 )
 $script:telegramDomains = @(
     "telegram.org", "t.me", "telegra.ph", "tdesktop.com", "telesco.pe", "telegram.me", "tg.dev"
@@ -999,7 +1001,7 @@ function Resolve-CustomAppPreset([string]$exePath) {
     if ([string]::IsNullOrWhiteSpace($exePath)) { return $null }
     $leaf = [System.IO.Path]::GetFileName($exePath.Trim().Trim('"')).ToLowerInvariant()
     switch -Regex ($leaf) {
-        '^(vesktop|equibop|legcord|armcord|dorion)\.exe$|discord' {
+        '^(vesktop|equibop|legcord|armcord|dorion)\.exe$|discord|serein' {
             return @{ domains = ($script:discordDomains -join ", "); is_discord_fork = $true; is_telegram_fork = $false }
         }
         '^spotube\.exe$' {
@@ -1523,9 +1525,9 @@ function Sync-WebViewProxyPolicies {
         $wvMap["serein.exe"] = "--proxy-server=http://127.0.0.1:10818"
     }
     foreach ($a in $script:state.apps) {
-        if (-not [bool]$a.builtin -and [bool]$a.enabled -and ($a.mode -in @("proxy_env", "chromium")) -and [int]$a.http_port -gt 0) {
+        if (-not [bool]$a.builtin -and [bool]$a.enabled -and [int]$a.http_port -gt 0) {
             $leaf = [System.IO.Path]::GetFileName([string]$a.exe)
-            if (-not [string]::IsNullOrWhiteSpace($leaf)) {
+            if (-not [string]::IsNullOrWhiteSpace($leaf) -and (($a.mode -in @("proxy_env", "chromium", "serein_tun")) -or ($leaf -match '(?i)serein'))) {
                 $wvMap[$leaf] = "--proxy-server=http://127.0.0.1:" + ([int]$a.http_port)
             }
         }
@@ -1651,8 +1653,14 @@ function Get-ActiveTunPlan {
                 if ($preset.is_discord_fork) { $appDiscordVoice = $true; $anyDiscordVoice = $true }
                 if ($preset.is_telegram_fork) { $appTelegramCidrs = $true; $anyTelegramCidrs = $true }
             }
+            if ($a.mode -in @("discord_tun", "serein_tun")) {
+                $appDiscordVoice = $true
+                $anyDiscordVoice = $true
+            }
             $appDoms = @(Parse-CleanDomains ([string]$a.domains))
-            if ($appDoms.Count -eq 0 -and $preset -and $preset.domains) {
+            if (($appDoms.Count -eq 0) -and $appDiscordVoice) {
+                $appDoms = @($script:discordDomains)
+            } elseif ($appDoms.Count -eq 0 -and $preset -and $preset.domains) {
                 $appDoms = @(Parse-CleanDomains ([string]$preset.domains))
             }
             if ($appDoms.Count -gt 0) {
@@ -1673,12 +1681,15 @@ function Get-ActiveTunPlan {
                     }
                 }
             }
-            if ($appDoms.Count -gt 0 -or $appHasExtraCidrs -or $appDiscordVoice -or $appTelegramCidrs -or ($a.mode -in @("proxy_env", "chromium"))) {
+            if ($appDoms.Count -gt 0 -or $appHasExtraCidrs -or $appDiscordVoice -or $appTelegramCidrs -or ($a.mode -in @("proxy_env", "chromium", "discord_tun", "serein_tun"))) {
                 $leaf = [System.IO.Path]::GetFileName([string]$a.exe)
                 if (-not [string]::IsNullOrWhiteSpace($leaf)) {
                     if ($tunProcs -notcontains $leaf) { $tunProcs += $leaf }
                     $lowLeaf = $leaf.ToLowerInvariant()
                     if ($tunProcs -notcontains $lowLeaf) { $tunProcs += $lowLeaf }
+                    if ($appDiscordVoice -and $lowLeaf.Contains("discord")) {
+                        if ($tunProcs -notcontains "DiscordSystemHelper.exe") { $tunProcs += "DiscordSystemHelper.exe" }
+                    }
                 }
             }
         }
@@ -1934,7 +1945,7 @@ function Remember-NetworkProfile([string]$profileId) {
 function Build-XrayInboundsInfo {
     $inbounds = @()
     # Internal dedicated inbounds (always follow global VPN state)
-    $inbounds += '{"tag":"in-singbox","listen":"127.0.0.1","port":10812,"protocol":"socks","settings":{"auth":"noauth","udp":true,"ip":"127.0.0.1"},"sniffing":{"enabled":true,"destOverride":["http","tls","quic"],"routeOnly":true}}'
+    $inbounds += '{"tag":"in-singbox","listen":"127.0.0.1","port":10812,"protocol":"socks","settings":{"auth":"noauth","udp":true,"ip":"127.0.0.1"},"sniffing":{"enabled":true,"destOverride":["http","tls"],"routeOnly":true}}'
     $inbounds += '{"tag":"in-diag-http","listen":"127.0.0.1","port":10813,"protocol":"http"}'
 
     $proxyTags = @("in-singbox", "in-diag-http")
@@ -2627,8 +2638,8 @@ function Prepare-SingBoxRuntimeConfig($plan) {
 
         $routeRules = @()
         $routeRules += '{"process_name":["xray.exe","sing-box.exe"],"outbound":"direct"}'
-        $routeRules += '{"action":"sniff"}'
-        $routeRules += '{"protocol":"dns","action":"hijack-dns"}'
+        $routeRules += '{"port":53,"action":"hijack-dns"}'
+        $routeRules += '{"port":[80,443],"action":"sniff"}'
         if ($plan.procs -and $plan.procs.Count -gt 0) {
             $routeRules += ('{{"process_name":{0},"outbound":"proxy"}}' -f (Format-JsonStringArray $plan.procs))
         }
@@ -2643,7 +2654,7 @@ function Prepare-SingBoxRuntimeConfig($plan) {
         }
 
         $cacheDbPath = Escape-JsonAscii (Join-Path $logDir "sing-box-cache.db")
-        $json = '{{"log":{{"level":"warn","timestamp":true}},"experimental":{{"cache_file":{{"enabled":true,"path":"{4}","store_fakeip":true}}}},"dns":{{"servers":[{{"tag":"dns-fakeip","type":"fakeip","inet4_range":"198.18.0.0/15"}},{{"tag":"dns-local","type":"udp","server":"{0}","server_port":53}}],"rules":[{1}],"final":"dns-local","independent_cache":true}},"inbounds":[{{"type":"tun","tag":"tun-in","interface_name":"unitymesh-discord","address":["172.20.0.1/30","fdfe:dcba:9876::1/126"],"mtu":1280,"auto_route":true,"strict_route":false,"route_address":{2},"stack":"mixed"}}],"outbounds":[{{"type":"socks","tag":"proxy","server":"127.0.0.1","server_port":10812,"udp_fragment":true}},{{"type":"direct","tag":"direct"}}],"route":{{"auto_detect_interface":true,"default_domain_resolver":"dns-local","final":"direct","rules":[{3}]}}}}' -f `
+        $json = '{{"log":{{"level":"warn","timestamp":true}},"experimental":{{"cache_file":{{"enabled":true,"path":"{4}","store_fakeip":true}}}},"dns":{{"servers":[{{"tag":"dns-fakeip","type":"fakeip","inet4_range":"198.18.0.0/15"}},{{"tag":"dns-local","type":"udp","server":"{0}","server_port":53}}],"rules":[{1}],"final":"dns-local","independent_cache":true}},"inbounds":[{{"type":"tun","tag":"tun-in","interface_name":"unitymesh-discord","address":["172.20.0.1/30","fdfe:dcba:9876::1/126"],"mtu":1500,"auto_route":true,"strict_route":false,"endpoint_independent_nat":true,"udp_timeout":"5m","route_address":{2},"stack":"system"}}],"outbounds":[{{"type":"socks","tag":"proxy","server":"127.0.0.1","server_port":10812}},{{"type":"direct","tag":"direct"}}],"route":{{"auto_detect_interface":true,"default_domain_resolver":"dns-local","final":"direct","rules":[{3}]}}}}' -f `
             (Escape-JsonAscii $dnsIp),
             ($dnsRules -join ","),
             $routeAddrsJson,
@@ -4209,25 +4220,44 @@ function Handle-ControlRequest($client) {
                     Send-HttpResponse $client 400 "Bad Request" '{"error":"invalid_exe_path"}'
                     return
                 }
-                if ($mode -notin @("chromium_policy", "chromium_lnk", "chromium", "gecko", "proxy_env")) { $mode = "proxy_env" }
+                if ($mode -notin @("chromium_policy", "chromium_lnk", "chromium", "gecko", "proxy_env", "discord_tun", "serein_tun")) { $mode = "proxy_env" }
 
                 $normExe = $exe.ToLowerInvariant()
+                $exeLeaf = [System.IO.Path]::GetFileName($exe).ToLowerInvariant()
                 $script:state.ignored_exes = @($script:state.ignored_exes | Where-Object { $_ -ne $normExe })
                 $bSpec = Resolve-BrowserSpec $exe ""
-                if ($bSpec) {
+                if ($exeLeaf -eq "serein.exe" -or $exeLeaf.Contains("serein")) {
+                    $mode = "serein_tun"
+                } elseif ($exeLeaf -in @("discord.exe", "discordptb.exe", "discordcanary.exe")) {
+                    $mode = "discord_tun"
+                } elseif ($bSpec) {
                     $mode = $bSpec.mode
-                } elseif (Test-IsChromiumApp $exe) {
+                } elseif (($mode -notin @("discord_tun", "serein_tun")) -and (Test-IsChromiumApp $exe)) {
                     $mode = "chromium"
                 }
 
-                # Reject duplicate by exe leaf or full path
-                $exeLeaf = [System.IO.Path]::GetFileName($exe).ToLowerInvariant()
+                # Reactivate/update duplicate by exe leaf or full path
                 foreach ($existing in $script:state.apps) {
                     $exLeaf = [System.IO.Path]::GetFileName([string]$existing.exe).ToLowerInvariant()
                     if ($exLeaf -eq $exeLeaf -or ([string]$existing.exe).ToLowerInvariant() -eq $normExe) {
+                        $existing.enabled = $true
+                        if ($exe.Contains("\") -or $exe.Contains("/")) {
+                            $existing.exe = $exe
+                        }
+                        if (-not [string]::IsNullOrWhiteSpace($doms)) {
+                            $parsedExistingDoms = @(Parse-CleanDomains $doms)
+                            if ($parsedExistingDoms.Count -gt 0) {
+                                $existing.domains = ($parsedExistingDoms -join ", ")
+                            }
+                        }
                         Apply-BrowserAutoConfig $existing
                         Sync-WebViewProxyPolicies
                         Save-State
+                        if ($script:vpnEnabled) {
+                            if ($existing.id -eq "spotify") { Sync-SpotifyPrefs }
+                            Start-Xray $true | Out-Null
+                            Sync-SingBoxAndNrpt
+                        }
                         Send-HttpResponse $client 200 "OK" (Get-StatusJson)
                         return
                     }
