@@ -365,6 +365,19 @@ function Invoke-IncrementalUpdate([string]$token) {
     $tree = Get-GitHubRepoTree $token
     if (-not $tree -or $tree.Count -eq 0) { return "FALLBACK" }
 
+    $cachedShas = @{}
+    $cfgShasPath = Join-Path $baseDir "config-shas.json"
+    try {
+        if (Test-Path -LiteralPath $cfgShasPath -PathType Leaf) {
+            $parsedShas = (Get-Content -LiteralPath $cfgShasPath -Raw -Encoding UTF8) | ConvertFrom-Json
+            if ($parsedShas) {
+                foreach ($prop in $parsedShas.PSObject.Properties) {
+                    $cachedShas[[string]$prop.Name] = [string]$prop.Value
+                }
+            }
+        }
+    } catch {}
+
     $changed = New-Object System.Collections.Generic.List[object]
     [long]$totalBytes = 0
     foreach ($entry in $tree) {
@@ -379,6 +392,9 @@ function Invoke-IncrementalUpdate([string]$token) {
             continue
         }
         $localSha = Get-GitBlobSha $localPath
+        if ([string]::IsNullOrWhiteSpace($localSha) -and (Test-Path -LiteralPath $localPath -PathType Leaf) -and $cachedShas.ContainsKey($p)) {
+            $localSha = $cachedShas[$p]
+        }
         if ($localSha -ne [string]$entry.sha) {
             [long]$sz = 0
             if ($entry.size) { $sz = [long]$entry.size }

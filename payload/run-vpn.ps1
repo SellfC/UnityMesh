@@ -4,6 +4,29 @@ $binDir = "$base\bin"
 $logDir = "$base\logs"
 New-Item -ItemType Directory -Force -Path $logDir | Out-Null
 
+# Guard against duplicate daemon launches (e.g. direct elevated fallback + delayed Task Scheduler start)
+try {
+    $existingDaemon = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object {
+        $_.ProcessId -ne $PID -and $_.Name -eq "powershell.exe" -and $_.CommandLine -and ($_.CommandLine -match 'UnityMeshVPN\\run-vpn\.ps1')
+    } | Select-Object -First 1
+    if ($existingDaemon) {
+        $apiAlive = $false
+        $probeTcp = $null
+        try {
+            $probeTcp = New-Object System.Net.Sockets.TcpClient
+            $iar = $probeTcp.BeginConnect("127.0.0.1", 10810, $null, $null)
+            if ($iar.AsyncWaitHandle.WaitOne(150)) {
+                $probeTcp.EndConnect($iar)
+                $apiAlive = $true
+            }
+        } catch {}
+        finally {
+            if ($null -ne $probeTcp) { try { $probeTcp.Close() } catch {} }
+        }
+        if ($apiAlive) { exit 0 }
+    }
+} catch {}
+
 $daemonLog = "$logDir\daemon.log"
 $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 $script:logWriteCount = 0

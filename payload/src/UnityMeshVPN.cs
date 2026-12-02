@@ -6081,8 +6081,11 @@ namespace UnityMeshVPNApp
         private void StartServiceBtn_Click(object sender, RoutedEventArgs e)
         {
             _startSvcBtn.IsEnabled = false;
+            _diagText.Text = "Запускаем службу (подтвердите UAC)...";
+            _diagText.Foreground = BrushFromHex("#FBBF24");
             Task.Factory.StartNew(delegate()
             {
+                int exitCode = -1;
                 try
                 {
                     ProcessStartInfo psi = new ProcessStartInfo();
@@ -6092,15 +6095,37 @@ namespace UnityMeshVPNApp
                     psi.UseShellExecute = true;
                     using (Process p = Process.Start(psi))
                     {
-                        if (p != null) p.WaitForExit();
+                        if (p != null)
+                        {
+                            p.WaitForExit();
+                            exitCode = p.ExitCode;
+                        }
                     }
                 }
                 catch { }
-            }).ContinueWith(delegate(Task t)
+                return exitCode;
+            }).ContinueWith(delegate(Task<int> t)
             {
                 this.Dispatcher.BeginInvoke(new Action(delegate()
                 {
                     _startSvcBtn.IsEnabled = true;
+                    if (_allowClose) return;
+                    int ec = (t.Exception == null) ? t.Result : -1;
+                    if (ec == 0)
+                    {
+                        _diagText.Text = "Служба запущена";
+                        _diagText.Foreground = BrushFromHex("#34D399");
+                    }
+                    else if (ec > 0)
+                    {
+                        _diagText.Text = "Служба ещё запускается или заблокирована (код " + ec + ") \u2014 см. logs\\install.log";
+                        _diagText.Foreground = BrushFromHex("#FBBF24");
+                    }
+                    else
+                    {
+                        _diagText.Text = "Запуск службы отменён";
+                        _diagText.Foreground = BrushFromHex("#94A3B8");
+                    }
                     PollStatusAsync();
                 }));
             });

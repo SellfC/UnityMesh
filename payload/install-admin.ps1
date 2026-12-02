@@ -1,4 +1,4 @@
-$ErrorActionPreference = 'Continue'
+﻿$ErrorActionPreference = 'Continue'
 $base = "C:\Users\Public\Documents\UnityMeshVPN"
 $logDir = "$base\logs"
 New-Item -ItemType Directory -Force -Path $logDir | Out-Null
@@ -10,6 +10,48 @@ function Write-InstallLog([string]$msg) {
     $line = "[{0}] {1}" -f (Get-Date -Format "yyyy-MM-dd HH:mm:ss"), $msg
     Write-Output $line
     Add-Content -Path $installLog -Value $line -Encoding UTF8
+}
+
+function Test-LocalPort([int]$port) {
+    $tcp = $null
+    try {
+        $tcp = New-Object System.Net.Sockets.TcpClient
+        $iar = $tcp.BeginConnect("127.0.0.1", $port, $null, $null)
+        if ($iar.AsyncWaitHandle.WaitOne(200)) {
+            $tcp.EndConnect($iar)
+            return $true
+        }
+    } catch {
+    } finally {
+        if ($null -ne $tcp) { try { $tcp.Close() } catch {} }
+    }
+    return $false
+}
+
+function Get-GitBlobShaLocal([string]$filePath) {
+    $sha1 = $null
+    $fs = $null
+    try {
+        if (-not (Test-Path -LiteralPath $filePath -PathType Leaf)) { return "" }
+        $fi = New-Object System.IO.FileInfo($filePath)
+        $sha1 = [System.Security.Cryptography.SHA1]::Create()
+        $hdr = [System.Text.Encoding]::ASCII.GetBytes("blob " + $fi.Length + "`0")
+        [void]$sha1.TransformBlock($hdr, 0, $hdr.Length, $hdr, 0)
+        $buf = New-Object byte[] 1048576
+        $fs = [System.IO.File]::OpenRead($filePath)
+        while ($true) {
+            $read = $fs.Read($buf, 0, $buf.Length)
+            if ($read -le 0) { break }
+            [void]$sha1.TransformBlock($buf, 0, $read, $buf, 0)
+        }
+        [void]$sha1.TransformFinalBlock($buf, 0, 0)
+        return (($sha1.Hash | ForEach-Object { $_.ToString("x2") }) -join "")
+    } catch {
+        return ""
+    } finally {
+        if ($fs) { try { $fs.Dispose() } catch {} }
+        if ($sha1) { try { $sha1.Dispose() } catch {} }
+    }
 }
 
 $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
@@ -78,6 +120,23 @@ foreach ($secFile in @("$base\xray.json", "$base\xray-direct.json", "$base\xray.
     }
 }
 
+try {
+    $cfgShas = @{}
+    foreach ($pair in @(
+        @{ RepoPath = "payload/xray.json";        LocalPath = "$base\xray.json" },
+        @{ RepoPath = "payload/xray-direct.json"; LocalPath = "$base\xray-direct.json" },
+        @{ RepoPath = "payload/sing-box.json";    LocalPath = "$base\sing-box.json" }
+    )) {
+        $sVal = Get-GitBlobShaLocal $pair.LocalPath
+        if (-not [string]::IsNullOrWhiteSpace($sVal)) { $cfgShas[$pair.RepoPath] = $sVal }
+    }
+    $cfgShasPath = "$base\config-shas.json"
+    [System.IO.File]::WriteAllText($cfgShasPath, ($cfgShas | ConvertTo-Json -Compress), $utf8NoBom)
+    & icacls.exe $cfgShasPath /inheritance:r /grant:r "*S-1-5-18:(F)" /grant:r "*S-1-5-32-544:(F)" /grant:r "*S-1-5-32-545:(R)" | Out-Null
+} catch {
+    Write-InstallLog "WARNING: Failed writing config-shas.json: $_"
+}
+
 $tokenPath = "$base\auth.token"
 $existingTok = if (Test-Path -LiteralPath $tokenPath) { (Get-Content -LiteralPath $tokenPath -Raw -ErrorAction SilentlyContinue).Trim() } else { "" }
 if ([string]::IsNullOrWhiteSpace($existingTok)) {
@@ -127,17 +186,21 @@ if ($oldTask) {
 }
 
 Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object {
-    $_.ExecutablePath -eq "$base\bin\xray.exe" -or $_.ExecutablePath -eq "$base\bin\sing-box.exe"
+    $_.ExecutablePath -eq "$base\bin\xray.exe" -or
+    $_.ExecutablePath -eq "$base\bin\sing-box.exe" -or
+    ($_.Name -eq "powershell.exe" -and $_.CommandLine -and ($_.CommandLine -match 'UnityMeshVPN\\(run-vpn|logs\\geodata-worker)\.ps1'))
 } | ForEach-Object {
     Write-InstallLog "Stopping stale $($_.Name) PID=$($_.ProcessId)"
     Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue
 }
 Get-DnsClientNrptRule -ErrorAction SilentlyContinue | Where-Object { $_.Comment -eq "UnityMeshDiscord" } | Remove-DnsClientNrptRule -Force -ErrorAction SilentlyContinue
 
-$action = New-ScheduledTaskAction -Execute "powershell.exe" -Argument "-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$base\run-vpn.ps1`""
+$psExe = Join-Path $env:SystemRoot "System32\WindowsPowerShell\v1.0\powershell.exe"
+$daemonArgs = "-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$base\run-vpn.ps1`""
+$action = New-ScheduledTaskAction -Execute $psExe -Argument $daemonArgs
 $trigger = New-ScheduledTaskTrigger -AtStartup
 $principal = New-ScheduledTaskPrincipal -UserId "SYSTEM" -LogonType ServiceAccount -RunLevel Highest
-$settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -MultipleInstances IgnoreNew -Priority 4
+$settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -MultipleInstances IgnoreNew -Priority 4
 
 Register-ScheduledTask -TaskName $taskName -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Force | Out-Null
 Write-InstallLog "Registered Scheduled Task '$taskName' (SYSTEM, AtStartup)."
@@ -166,23 +229,40 @@ try {
 }
 
 Start-ScheduledTask -TaskName $taskName
-Write-InstallLog "Started Scheduled Task '$taskName'. Waiting up to 45s for 127.0.0.1:10808 and 127.0.0.1:10810..."
+Write-InstallLog "Started Scheduled Task '$taskName'. Checking if daemon spawned (up to 4s)..."
 
-function Test-LocalPort([int]$port) {
-    $tcp = $null
-    try {
-        $tcp = New-Object System.Net.Sockets.TcpClient
-        $iar = $tcp.BeginConnect("127.0.0.1", $port, $null, $null)
-        if ($iar.AsyncWaitHandle.WaitOne(200)) {
-            $tcp.EndConnect($iar)
-            return $true
-        }
-    } catch {
-    } finally {
-        if ($null -ne $tcp) { try { $tcp.Close() } catch {} }
+$daemonSpawned = $false
+$spawnDeadline = (Get-Date).AddSeconds(4)
+while ((Get-Date) -lt $spawnDeadline) {
+    $dProc = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object {
+        $_.Name -eq "powershell.exe" -and $_.CommandLine -and ($_.CommandLine -match 'UnityMeshVPN\\run-vpn\.ps1')
+    } | Select-Object -First 1
+    if ($dProc -or (Test-LocalPort 10810)) {
+        $daemonSpawned = $true
+        break
     }
-    return $false
+    Start-Sleep -Milliseconds 300
 }
+
+if (-not $daemonSpawned) {
+    $tState = ""
+    $tRes = ""
+    try {
+        $tCur = Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
+        if ($tCur) { $tState = [string]$tCur.State }
+        $tInf = Get-ScheduledTaskInfo -TaskName $taskName -ErrorAction SilentlyContinue
+        if ($tInf) { $tRes = [string]$tInf.LastTaskResult }
+    } catch {}
+    Stop-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
+    Write-InstallLog "Task Scheduler deferred/blocked start (state=$tState, lastResult=$tRes, e.g. Windows Energy Saver); launching elevated daemon directly..."
+    try {
+        Start-Process -FilePath $psExe -ArgumentList $daemonArgs -WorkingDirectory $base -WindowStyle Hidden | Out-Null
+    } catch {
+        Write-InstallLog "ERROR launching elevated daemon directly: $_"
+    }
+}
+
+Write-InstallLog "Waiting up to 45s for 127.0.0.1:10808 and 127.0.0.1:10810..."
 
 function Get-DaemonLiveStatus([string]$tok) {
     try {
