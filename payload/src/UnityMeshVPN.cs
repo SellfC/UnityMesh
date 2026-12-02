@@ -3570,7 +3570,7 @@ namespace UnityMeshVPNApp
 
             Task.Factory.StartNew(delegate()
             {
-                CallDaemonApi("POST", "/vpn/off", null, 8000);
+                CallDaemonApi("POST", "/vpn/off", null, 20000);
             }).ContinueWith(delegate(Task t)
             {
                 this.Dispatcher.BeginInvoke(new Action(delegate()
@@ -4257,6 +4257,106 @@ namespace UnityMeshVPNApp
             RunActionPost("/service/repair", null, "Восстановление...", "Сбрасываем NRPT/DNS, политики и перезапускаем службу");
         }
 
+        private static string BuildInlineUninstallFallbackScript()
+        {
+            StringBuilder sb = new StringBuilder();
+            sb.AppendLine("param([switch]$PauseOnEnd)");
+            sb.AppendLine("$ErrorActionPreference = 'Continue'");
+            sb.AppendLine("try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch {}");
+            sb.AppendLine("$base = 'C:\\Users\\Public\\Documents\\UnityMeshVPN'");
+            sb.AppendLine("Get-Process -Name 'UnityMeshVPN' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue");
+            sb.AppendLine("$t = Get-ScheduledTask -TaskName 'UnityMeshVPN' -ErrorAction SilentlyContinue");
+            sb.AppendLine("if ($t) { Stop-ScheduledTask -TaskName 'UnityMeshVPN' -ErrorAction SilentlyContinue; Unregister-ScheduledTask -TaskName 'UnityMeshVPN' -Confirm:$false -ErrorAction SilentlyContinue }");
+            sb.AppendLine("Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { $_.ExecutablePath -like '*UnityMeshVPN*' -or ($_.CommandLine -and $_.CommandLine -like '*UnityMeshVPN*') } | ForEach-Object { if ($_.ProcessId -ne $PID) { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue } }");
+            sb.AppendLine("Get-DnsClientNrptRule -ErrorAction SilentlyContinue | Where-Object { $_.Comment -eq 'UnityMeshDiscord' } | Remove-DnsClientNrptRule -Force -ErrorAction SilentlyContinue");
+            sb.AppendLine("foreach ($pk in @('HKLM:\\SOFTWARE\\Policies\\Microsoft\\Edge','HKLM:\\SOFTWARE\\Policies\\Google\\Chrome','HKLM:\\SOFTWARE\\Policies\\BraveSoftware\\Brave','HKLM:\\SOFTWARE\\Policies\\Vivaldi','HKLM:\\SOFTWARE\\Policies\\Chromium')) {");
+            sb.AppendLine("  $o = Get-ItemProperty -Path $pk -Name 'ProxySettings' -ErrorAction SilentlyContinue");
+            sb.AppendLine("  if ($o -and ([string]$o.ProxySettings -match '127\\.0\\.0\\.1:108\\d\\d')) { Remove-ItemProperty -Path $pk -Name 'ProxySettings','WebRtcIPHandling','WebRtcLocalhostIpHandling','DnsOverHttpsMode' -ErrorAction SilentlyContinue }");
+            sb.AppendLine("}");
+            sb.AppendLine("Remove-Item -LiteralPath 'HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\UnityMeshVPN' -Recurse -Force -ErrorAction SilentlyContinue");
+            sb.AppendLine("Get-ChildItem 'C:\\Users' -Directory -ErrorAction SilentlyContinue | ForEach-Object { $u = $_.FullName; foreach ($ud in @(\"$u\\AppData\\Local\\UnityMeshVPN-Updater\", \"$u\\AppData\\Local\\UnityMeshVPN-Setup\")) { if (Test-Path -LiteralPath $ud) { Remove-Item -LiteralPath $ud -Recurse -Force -ErrorAction SilentlyContinue } } }");
+            sb.AppendLine("if (Test-Path -LiteralPath $base) { Start-Sleep -Milliseconds 400; Remove-Item -LiteralPath $base -Recurse -Force -ErrorAction SilentlyContinue }");
+            sb.AppendLine("ipconfig /flushdns | Out-Null");
+            sb.AppendLine("Write-Output 'UnityMeshVPN uninstalled cleanly.'");
+            sb.AppendLine("if ($PSCommandPath -and (Test-Path -LiteralPath $PSCommandPath)) { Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue }");
+            sb.AppendLine("if ($PauseOnEnd) { Write-Host 'Готово! Нажмите Enter для закрытия...'; try { [void](Read-Host) } catch { Start-Sleep -Seconds 3 } }");
+            return sb.ToString();
+        }
+
+        private static bool LaunchFullUninstallElevated(out string errorMsg)
+        {
+            errorMsg = "";
+            string tmpPs1 = "";
+            try
+            {
+                try
+                {
+                    using (RegistryKey rk = Registry.CurrentUser.OpenSubKey(RunRegSubkey, true))
+                    {
+                        if (rk != null) rk.DeleteValue("UnityMeshVPN", false);
+                    }
+                    using (RegistryKey sk = Registry.CurrentUser.OpenSubKey(StartupApprovedRunSubkey, true))
+                    {
+                        if (sk != null) sk.DeleteValue("UnityMeshVPN", false);
+                    }
+                }
+                catch { }
+
+                string src = null;
+                string[] cands = new string[]
+                {
+                    BaseDir + @"\uninstall-admin.ps1",
+                    System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "uninstall-admin.ps1")
+                };
+                foreach (string c in cands)
+                {
+                    if (!string.IsNullOrEmpty(c) && File.Exists(c))
+                    {
+                        src = c;
+                        break;
+                    }
+                }
+
+                string tempDir = System.IO.Path.GetTempPath();
+                tmpPs1 = System.IO.Path.Combine(tempDir, "UnityMeshVPN-Uninstall-" + Guid.NewGuid().ToString("N") + ".ps1");
+                if (!string.IsNullOrEmpty(src))
+                {
+                    File.Copy(src, tmpPs1, true);
+                }
+                else
+                {
+                    File.WriteAllText(tmpPs1, BuildInlineUninstallFallbackScript(), new UTF8Encoding(true));
+                }
+
+                ProcessStartInfo psi = new ProcessStartInfo();
+                psi.FileName = "powershell.exe";
+                psi.Arguments = "-NoProfile -ExecutionPolicy Bypass -File \"" + tmpPs1 + "\" -PauseOnEnd";
+                psi.WorkingDirectory = tempDir;
+                psi.Verb = "runas";
+                psi.UseShellExecute = true;
+                using (Process p = Process.Start(psi)) { }
+                return true;
+            }
+            catch (System.ComponentModel.Win32Exception wex)
+            {
+                if (!string.IsNullOrEmpty(tmpPs1) && File.Exists(tmpPs1))
+                {
+                    try { File.Delete(tmpPs1); } catch { }
+                }
+                errorMsg = (wex.NativeErrorCode == 1223) ? "Удаление отменено (UAC)" : wex.Message;
+                return false;
+            }
+            catch (Exception ex)
+            {
+                if (!string.IsNullOrEmpty(tmpPs1) && File.Exists(tmpPs1))
+                {
+                    try { File.Delete(tmpPs1); } catch { }
+                }
+                errorMsg = ex.Message;
+                return false;
+            }
+        }
+
         private void UninstallBtn_Click(object sender, RoutedEventArgs e)
         {
             System.Windows.MessageBoxResult confirm = System.Windows.MessageBox.Show(
@@ -4268,28 +4368,15 @@ namespace UnityMeshVPNApp
                 System.Windows.MessageBoxResult.No);
             if (confirm != System.Windows.MessageBoxResult.Yes) return;
 
-            string uninstCmd = File.Exists(UninstallCmdPath)
-                ? UninstallCmdPath
-                : System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "Uninstall-UnityMeshVPN.cmd");
-            if (!File.Exists(uninstCmd))
+            string errMsg;
+            if (LaunchFullUninstallElevated(out errMsg))
             {
-                _diagText.Text = "Не найден Uninstall-UnityMeshVPN.cmd — переустановите или обновите клиент";
-                _diagText.Foreground = BrushFromHex("#F87171");
-                return;
-            }
-            try
-            {
-                ProcessStartInfo psi = new ProcessStartInfo();
-                psi.FileName = uninstCmd;
-                psi.WorkingDirectory = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
-                psi.UseShellExecute = true;
-                using (Process p = Process.Start(psi)) { }
                 CleanupTray();
                 WpfApplication.Current.Shutdown();
             }
-            catch (Exception ex)
+            else
             {
-                _diagText.Text = "Ошибка запуска удаления: " + ex.Message;
+                _diagText.Text = "Не удалось запустить удаление: " + errMsg;
                 _diagText.Foreground = BrushFromHex("#F87171");
             }
         }
@@ -4318,7 +4405,7 @@ namespace UnityMeshVPNApp
                         using (TcpClient tcp = new TcpClient())
                         {
                             IAsyncResult iar = tcp.BeginConnect(diagHost, diagPort, null, null);
-                            if (iar.AsyncWaitHandle.WaitOne(3000))
+                            if (iar.AsyncWaitHandle.WaitOne(5000))
                             {
                                 tcp.EndConnect(iar);
                                 sw.Stop();
@@ -4336,10 +4423,10 @@ namespace UnityMeshVPNApp
                     }
                 }
 
-                directIp = FetchIpString(null, 5000);
+                directIp = FetchIpString(null, 8000);
                 if (vpnOn)
                 {
-                    proxyIp = FetchIpString("http://127.0.0.1:10813", 6000);
+                    proxyIp = FetchIpString("http://127.0.0.1:10813", 10000);
                 }
 
                 return string.Format("Игры: {0}  \u2022  VPN: {1}  \u2022  Пинг: {2}", directIp, proxyIp, pingStr);
@@ -5207,6 +5294,29 @@ namespace UnityMeshVPNApp
         [STAThread]
         public static void Main(string[] args)
         {
+            if (args != null && args.Length >= 1 && string.Equals(args[0], "--uninstall", StringComparison.OrdinalIgnoreCase))
+            {
+                System.Windows.MessageBoxResult confirm = System.Windows.MessageBox.Show(
+                    "Полностью удалить UnityMesh VPN, службу SYSTEM, Wintun, правила NRPT, прокси браузеров, Spotify и данные обновлятора?",
+                    "Полное удаление UnityMesh VPN",
+                    System.Windows.MessageBoxButton.YesNo,
+                    System.Windows.MessageBoxImage.Warning,
+                    System.Windows.MessageBoxResult.No);
+                if (confirm == System.Windows.MessageBoxResult.Yes)
+                {
+                    string errMsg;
+                    if (!LaunchFullUninstallElevated(out errMsg))
+                    {
+                        System.Windows.MessageBox.Show(
+                            "Не удалось запустить удаление: " + errMsg,
+                            "UnityMesh VPN",
+                            System.Windows.MessageBoxButton.OK,
+                            System.Windows.MessageBoxImage.Error);
+                    }
+                }
+                return;
+            }
+
             if (args != null && args.Length >= 1 && string.Equals(args[0], "--launch-proxy", StringComparison.OrdinalIgnoreCase))
             {
                 if (args.Length < 4) return;

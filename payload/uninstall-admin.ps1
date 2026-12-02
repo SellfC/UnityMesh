@@ -1,4 +1,12 @@
+﻿param(
+    [switch]$PauseOnEnd
+)
+
 $ErrorActionPreference = 'Continue'
+try {
+    [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+    $OutputEncoding = [System.Text.Encoding]::UTF8
+} catch {}
 $base = "C:\Users\Public\Documents\UnityMeshVPN"
 $xrayExe = "$base\bin\xray.exe"
 $sbExe   = "$base\bin\sing-box.exe"
@@ -221,8 +229,9 @@ if (Test-Path -LiteralPath $uninstReg) {
     Write-Output "Removed Uninstall registry entry."
 }
 
-# Remove HKCU Run entry if running under user context
+# Remove HKCU Run and StartupApproved entries if running under user context
 Remove-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run" -Name "UnityMeshVPN" -ErrorAction SilentlyContinue
+Remove-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run" -Name "UnityMeshVPN" -ErrorAction SilentlyContinue
 
 # Completely remove install folder (if script was relocated to %TEMP%)
 if ((Test-Path -LiteralPath $base) -and (-not $PSCommandPath.StartsWith($base, [System.StringComparison]::OrdinalIgnoreCase))) {
@@ -250,3 +259,11 @@ if ($runningGecko) {
 
 ipconfig /flushdns | Out-Null
 Write-Output "UnityMeshVPN completely uninstalled (service, files, updater, browser and Spotify settings cleaned)."
+if ($PSCommandPath -and (Split-Path -Leaf $PSCommandPath) -like 'UnityMeshVPN-Uninstall-*.ps1') {
+    Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue
+}
+if ($PauseOnEnd) {
+    Write-Host ""
+    Write-Host "Готово! Нажмите Enter для закрытия..." -ForegroundColor Green
+    try { [void](Read-Host) } catch { Start-Sleep -Seconds 3 }
+}

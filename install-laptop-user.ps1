@@ -43,11 +43,16 @@ try {
         Write-Output "Updated shortcut: $updLnk"
     }
     $uninstCmd = "$targetDir\Uninstall-UnityMeshVPN.cmd"
-    if (Test-Path -LiteralPath $uninstCmd) {
+    if ((Test-Path -LiteralPath $exePath) -or (Test-Path -LiteralPath $uninstCmd)) {
         $remLnk = Join-Path $startMenuDir "Удалить UnityMesh VPN.lnk"
         $rsc = $wsh.CreateShortcut($remLnk)
-        $rsc.TargetPath = $uninstCmd
-        $rsc.WorkingDirectory = $targetDir
+        if (Test-Path -LiteralPath $exePath) {
+            $rsc.TargetPath = $exePath
+            $rsc.Arguments = "--uninstall"
+        } else {
+            $rsc.TargetPath = $uninstCmd
+        }
+        $rsc.WorkingDirectory = $env:USERPROFILE
         if (Test-Path $icoPath) {
             $rsc.IconLocation = "$icoPath,0"
         }

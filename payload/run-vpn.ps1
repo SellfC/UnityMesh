@@ -1721,8 +1721,8 @@ $script:lastProbeRttMs     = -1
 $script:lastLiveProbeRttMs = -1
 $script:highRttStreak      = 0
 $script:lastDegradeSwitchAt   = [DateTime]::MinValue
-$script:degradeRttThresholdMs = 900
-$script:degradeStreakRequired = 3
+$script:degradeRttThresholdMs = 1800
+$script:degradeStreakRequired = 4
 $script:degradeCooldownSec    = 600
 $script:socksDeadStreak       = 0
 
@@ -1804,7 +1804,7 @@ function Get-NetFingerprint {
             if ($nic.NetworkInterfaceType -eq [System.Net.NetworkInformation.NetworkInterfaceType]::Loopback -or
                 $nic.NetworkInterfaceType -eq [System.Net.NetworkInformation.NetworkInterfaceType]::Tunnel) { continue }
             $meta = ($nic.Name + " " + $nic.Description)
-            if ($meta -match '(?i)(unitymesh|wintun|wireguard|happ|tap|loopback|vethernet|bluetooth)') { continue }
+            if ($meta -match '(?i)(unitymesh|wintun|wireguard|happ|tap|loopback|vethernet)') { continue }
 
             $props = $nic.GetIPProperties()
             if ($null -eq $props) { continue }
@@ -2127,7 +2127,7 @@ function Prepare-XrayRuntimeConfig([bool]$vpnOn) {
 
         $routingJson = Build-XrayRoutingRules $info.proxyTags $info.directTags $true
 
-        $json = '{{"log":{{"loglevel":"warning","access":"none"}},"api":{{"tag":"api","services":["RoutingService"]}},"policy":{{"levels":{{"0":{{"handshake":10,"connIdle":300,"uplinkOnly":4,"downlinkOnly":10}}}}}},"inbounds":{0},"outbounds":{1},"routing":{2}}}' -f `
+        $json = '{{"log":{{"loglevel":"warning","access":"none"}},"api":{{"tag":"api","services":["RoutingService"]}},"policy":{{"levels":{{"0":{{"handshake":15,"connIdle":300,"uplinkOnly":8,"downlinkOnly":15}}}}}},"inbounds":{0},"outbounds":{1},"routing":{2}}}' -f `
             $inboundsJson, $built.outboundsJson, $routingJson
 
         [System.IO.File]::WriteAllText($xrayRuntimeCfg, $json, $utf8NoBom)
@@ -2186,27 +2186,32 @@ function Test-ProfileLive($prof) {
             -WindowStyle Hidden `
             -PassThru
 
-        $deadline = (Get-Date).AddSeconds(3)
+        $deadline = (Get-Date).AddSeconds(4)
         while ((Get-Date) -lt $deadline) {
             if ($p.HasExited) { break }
             if (Test-PortListening $probePort) { break }
             Start-Sleep -Milliseconds 60
         }
         if (-not $p.HasExited -and (Test-PortListening $probePort)) {
-            $req = [System.Net.HttpWebRequest]::Create("http://www.gstatic.com/generate_204")
-            $req.Method = "GET"
-            $req.Proxy = New-Object System.Net.WebProxy("http://127.0.0.1:$probePort")
-            $req.KeepAlive = $false
-            $req.AllowAutoRedirect = $false
-            $req.Timeout = 3500
-            $req.ReadWriteTimeout = 3500
-            $sw = [System.Diagnostics.Stopwatch]::StartNew()
-            $resp = $req.GetResponse()
-            $sw.Stop()
-            if ($null -ne $resp) {
-                $ok = $true
-                $script:lastLiveProbeRttMs = [int][Math]::Max(1, $sw.ElapsedMilliseconds)
-                $resp.Close()
+            foreach ($probeUrl in @("http://www.gstatic.com/generate_204", "http://cp.cloudflare.com/generate_204")) {
+                try {
+                    $req = [System.Net.HttpWebRequest]::Create($probeUrl)
+                    $req.Method = "GET"
+                    $req.Proxy = New-Object System.Net.WebProxy("http://127.0.0.1:$probePort")
+                    $req.KeepAlive = $false
+                    $req.AllowAutoRedirect = $false
+                    $req.Timeout = 7000
+                    $req.ReadWriteTimeout = 7000
+                    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+                    $resp = $req.GetResponse()
+                    $sw.Stop()
+                    if ($null -ne $resp) {
+                        $ok = $true
+                        $script:lastLiveProbeRttMs = [int][Math]::Max(1, $sw.ElapsedMilliseconds)
+                        $resp.Close()
+                        break
+                    }
+                } catch {}
             }
         }
     } catch {
@@ -2223,7 +2228,7 @@ function Test-ProfileLive($prof) {
     return $ok
 }
 
-function Select-FastestProfileParallel([array]$candidates, [int]$timeoutMs = 4500) {
+function Select-FastestProfileParallel([array]$candidates, [int]$timeoutMs = 9000) {
     $validCands = @($candidates | Where-Object { $null -ne $_ })
     if ($validCands.Count -eq 0) { return $null }
     if ($validCands.Count -eq 1) {
@@ -2296,8 +2301,8 @@ function Select-FastestProfileParallel([array]$candidates, [int]$timeoutMs = 450
                             $req.Proxy = New-Object System.Net.WebProxy("http://127.0.0.1:$($s.port)")
                             $req.KeepAlive = $false
                             $req.AllowAutoRedirect = $false
-                            $req.Timeout = 3500
-                            $req.ReadWriteTimeout = 3500
+                            $req.Timeout = 7000
+                            $req.ReadWriteTimeout = 7000
                             $s.req = $req
                             $s.reqAt = Get-Date
                             $s.iar = $req.BeginGetResponse($null, $null)
@@ -2464,11 +2469,11 @@ function Select-WorkingProfile([string]$reason, [bool]$preferDifferent, [bool]$a
         $candidates = @($candidates | Where-Object { $_.id -ne $memProf.id })
     }
 
-    $raceRes = Select-FastestProfileParallel $candidates 4500
+    $raceRes = Select-FastestProfileParallel $candidates 9000
     if ($null -eq $raceRes -or $null -eq $raceRes.prof) {
         $fpRaceClock = Get-NetFingerprint
         if ($fpRaceClock.has_net -and (Sync-SystemClockIfSkewed)) {
-            $raceRes = Select-FastestProfileParallel @($script:vpnProfiles) 4500
+            $raceRes = Select-FastestProfileParallel @($script:vpnProfiles) 9000
         }
     }
     if ($null -ne $raceRes -and $null -ne $raceRes.prof) {
@@ -2496,7 +2501,7 @@ function Try-SwitchToFasterProfile([int]$currentRtt) {
 
     $cur = Get-ActiveProfile
     $alts = @($script:vpnProfiles | Where-Object { $_.id -ne $cur.id })
-    $raceRes = Select-FastestProfileParallel $alts 4500
+    $raceRes = Select-FastestProfileParallel $alts 9000
 
     $maxAllowed = [int][Math]::Round($currentRtt * 0.65)
     if ($null -ne $raceRes -and $null -ne $raceRes.prof) {
@@ -2520,7 +2525,7 @@ function Try-SwitchToFasterProfile([int]$currentRtt) {
     return $false
 }
 
-function Resolve-Ipv4UdpDirect([string]$name, [string]$server, [int]$timeoutMs = 350) {
+function Resolve-Ipv4UdpDirect([string]$name, [string]$server, [int]$timeoutMs = 1200) {
     $ips = @()
     if ([string]::IsNullOrWhiteSpace($name) -or [string]::IsNullOrWhiteSpace($server)) { return $ips }
     $udp = $null
@@ -2600,7 +2605,7 @@ function Prepare-SingBoxRuntimeConfig($plan) {
             if ($routeAddrs -notcontains "35.186.224.0/24") { $routeAddrs += "35.186.224.0/24" }
             if ($routeAddrs -notcontains "104.199.64.0/22") { $routeAddrs += "104.199.64.0/22" }
             foreach ($spHost in @("ap.spotify.com", "apresolve.spotify.com", "api.spotify.com", "accounts.spotify.com", "login5.spotify.com", "spclient.wg.spotify.com")) {
-                $resolved = @(Resolve-Ipv4UdpDirect $spHost $dnsIp 350)
+                $resolved = @(Resolve-Ipv4UdpDirect $spHost $dnsIp 1200)
                 if ($resolved.Count -eq 0) {
                     if ($spHost -eq "ap.spotify.com") { break }
                     continue
@@ -2655,12 +2660,29 @@ function Prepare-SingBoxRuntimeConfig($plan) {
 }
 
 function Stop-ByExactPath([string]$exePath) {
+    $stoppedIds = @{}
     Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object {
         $_.ExecutablePath -eq $exePath
     } | ForEach-Object {
+        $stoppedIds[[int]$_.ProcessId] = $true
         Write-DaemonLog "Stopping process PID=$($_.ProcessId) ($exePath)"
         Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue
     }
+    try {
+        $procName = [System.IO.Path]::GetFileNameWithoutExtension($exePath)
+        if (-not [string]::IsNullOrWhiteSpace($procName)) {
+            Get-Process -Name $procName -ErrorAction SilentlyContinue | ForEach-Object {
+                if (-not $stoppedIds.ContainsKey([int]$_.Id)) {
+                    $pPath = ""
+                    try { $pPath = [string]$_.Path } catch {}
+                    if ($pPath -and [string]::Equals($pPath, $exePath, [System.StringComparison]::OrdinalIgnoreCase)) {
+                        Write-DaemonLog "Stopping process (fallback) PID=$($_.Id) ($exePath)"
+                        Stop-Process -Id $_.Id -Force -ErrorAction SilentlyContinue
+                    }
+                }
+            }
+        }
+    } catch {}
 }
 
 function Stop-UnityMeshProcesses {
@@ -2803,7 +2825,7 @@ function Test-TcpPortFast([string]$targetHost, [int]$targetPort) {
     try {
         $tcp = New-Object System.Net.Sockets.TcpClient
         $iar = $tcp.BeginConnect($targetHost, $targetPort, $null, $null)
-        if ($iar.AsyncWaitHandle.WaitOne(1500)) {
+        if ($iar.AsyncWaitHandle.WaitOne(2500)) {
             $tcp.EndConnect($iar)
             return $true
         }
@@ -2822,23 +2844,24 @@ function Test-VpnServerReachable {
 }
 
 function Test-ActiveTunnelFast {
-    try {
-        $req = [System.Net.HttpWebRequest]::Create("http://www.gstatic.com/generate_204")
-        $req.Method = "GET"
-        $req.Proxy = New-Object System.Net.WebProxy("http://127.0.0.1:10813")
-        $req.KeepAlive = $false
-        $req.AllowAutoRedirect = $false
-        $req.Timeout = 3000
-        $req.ReadWriteTimeout = 3000
-        $sw = [System.Diagnostics.Stopwatch]::StartNew()
-        $resp = $req.GetResponse()
-        $sw.Stop()
-        if ($null -ne $resp) { $resp.Close() }
-        $script:lastProbeRttMs = [int][Math]::Max(1, $sw.ElapsedMilliseconds)
-        return $true
-    } catch {
-        return $false
+    foreach ($url in @("http://www.gstatic.com/generate_204", "http://cp.cloudflare.com/generate_204")) {
+        try {
+            $req = [System.Net.HttpWebRequest]::Create($url)
+            $req.Method = "GET"
+            $req.Proxy = New-Object System.Net.WebProxy("http://127.0.0.1:10813")
+            $req.KeepAlive = $false
+            $req.AllowAutoRedirect = $false
+            $req.Timeout = 6000
+            $req.ReadWriteTimeout = 6000
+            $sw = [System.Diagnostics.Stopwatch]::StartNew()
+            $resp = $req.GetResponse()
+            $sw.Stop()
+            if ($null -ne $resp) { $resp.Close() }
+            $script:lastProbeRttMs = [int][Math]::Max(1, $sw.ElapsedMilliseconds)
+            return $true
+        } catch {}
     }
+    return $false
 }
 
 function Start-HealthProbe {
@@ -2851,8 +2874,8 @@ function Start-HealthProbe {
         $req.Proxy = New-Object System.Net.WebProxy("http://127.0.0.1:10813")
         $req.KeepAlive = $false
         $req.AllowAutoRedirect = $false
-        $req.Timeout = 5000
-        $req.ReadWriteTimeout = 5000
+        $req.Timeout = 9000
+        $req.ReadWriteTimeout = 9000
         $script:healthProbeReq = $req
         $script:healthProbeStartedAt = Get-Date
         $script:healthProbeIar = $req.BeginGetResponse($null, $null)
@@ -2874,7 +2897,7 @@ function Step-HealthProbe {
         } catch {
             $ok = $false
         }
-    } elseif (((Get-Date) - $script:healthProbeStartedAt).TotalSeconds -ge 6) {
+    } elseif (((Get-Date) - $script:healthProbeStartedAt).TotalSeconds -ge 10) {
         $done = $true
         $ok = $false
         try { $script:healthProbeReq.Abort() } catch {}
@@ -2911,12 +2934,17 @@ function Step-HealthProbe {
     }
 
     $script:healthFailCount++
-    if ($script:healthFailCount -lt 2) {
+    if ($script:healthFailCount -eq 1) {
         $script:lastHealthProbeAt = (Get-Date).AddSeconds(-56)
         return
     }
+    if ($script:healthFailCount -eq 2) {
+        $script:lastProbeRttMs = -1
+        $script:lastHealthProbeAt = (Get-Date).AddSeconds(-54)
+        return
+    }
 
-    if ($script:healthFailCount -ge 2) {
+    if ($script:healthFailCount -ge 3) {
         $script:lastProbeRttMs = -1
         $cooldownSec = if ($script:failoverStreak -lt $script:vpnProfiles.Count) { 20 } else { 180 }
         if (((Get-Date) - $script:lastXrayStartedAt).TotalSeconds -lt $cooldownSec) {
@@ -3107,7 +3135,9 @@ function Disable-Vpn {
     Suspend-AllProxyHooks
     Flush-SystemDnsCache
     Refresh-NetCache -Force
-    Write-DaemonLog "Disable-Vpn complete (all UnityMesh processes, TUN, NRPT, and proxy hooks stopped)."
+    $remSb = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { $_.ExecutablePath -eq $sbExe } | ForEach-Object { $_.ProcessId })
+    $remXr = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { $_.ExecutablePath -eq $xrayExe } | ForEach-Object { $_.ProcessId })
+    Write-DaemonLog "Disable-Vpn complete (remaining sing-box=$($remSb.Count), xray=$($remXr.Count))."
 }
 
 function Invoke-WakeRecovery([string]$reason) {
@@ -3116,6 +3146,11 @@ function Invoke-WakeRecovery([string]$reason) {
         return
     }
     $script:lastWakeAt = Get-Date
+    if (-not $script:vpnEnabled) {
+        try { [UnityMeshNetWatcher]::ConsumeWake() | Out-Null } catch {}
+        try { [UnityMeshNetWatcher]::ConsumeNetChange(0) | Out-Null } catch {}
+        return
+    }
     Write-DaemonLog "Wake/resume recovery ($reason)..."
     Reset-HealthProbe
     $script:healthFailCount = 0
@@ -3127,7 +3162,7 @@ function Invoke-WakeRecovery([string]$reason) {
     Start-Sleep -Milliseconds 700
     $netReady = $false
     $wakeFp = $null
-    $deadline = (Get-Date).AddSeconds(10)
+    $deadline = (Get-Date).AddSeconds(15)
     while ((Get-Date) -lt $deadline) {
         $wakeFp = Get-NetFingerprint
         if ($wakeFp.has_net -and (Test-VpnServerReachable)) {
@@ -3139,7 +3174,7 @@ function Invoke-WakeRecovery([string]$reason) {
     Refresh-NetCache -Force
 
     if (-not $netReady) {
-        Write-DaemonLog "Wake: Wi-Fi/VPN server not reachable yet after 10s; deferring recovery until network returns."
+        Write-DaemonLog "Wake: Wi-Fi/VPN server not reachable yet after 15s; deferring recovery until network returns."
         $script:lastHasNet = $false
         $script:lastNetFingerprint = ""
         $script:lastHealthProbeAt = (Get-Date).AddSeconds(-52)

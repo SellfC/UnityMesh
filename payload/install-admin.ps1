@@ -146,7 +146,10 @@ Write-InstallLog "Registered Scheduled Task '$taskName' (SYSTEM, AtStartup)."
 try {
     $uninstKey = "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\UnityMeshVPN"
     $verStr = if (Test-Path -LiteralPath "$base\version.txt") { (Get-Content -LiteralPath "$base\version.txt" -Raw -ErrorAction SilentlyContinue).Trim() } else { "1.8.4" }
-    $uninstCmd = if (Test-Path -LiteralPath "$base\Uninstall-UnityMeshVPN.cmd") { "cmd.exe /c `"$base\Uninstall-UnityMeshVPN.cmd`"" } else { "powershell.exe -NoProfile -ExecutionPolicy Bypass -File `"$base\uninstall-admin.ps1`"" }
+    $uninstCmd = "`"$base\UnityMeshVPN.exe`" --uninstall"
+    if (-not (Test-Path -LiteralPath "$base\UnityMeshVPN.exe") -and (Test-Path -LiteralPath "$base\Uninstall-UnityMeshVPN.cmd")) {
+        $uninstCmd = "cmd.exe /c `"$base\Uninstall-UnityMeshVPN.cmd`""
+    }
     if (-not (Test-Path -LiteralPath $uninstKey)) { New-Item -Path $uninstKey -Force | Out-Null }
     Set-ItemProperty -Path $uninstKey -Name "DisplayName" -Value "UnityMesh VPN" -Type String
     Set-ItemProperty -Path $uninstKey -Name "Publisher" -Value "UnityMesh" -Type String
