@@ -228,11 +228,51 @@ Write-Host ("[1/5] Проверка версии и списка файлов ({
 
 $routes = @(Get-DownloadRoutes)
 $preferredRouteIdx = 0
-$treeBlobs = $null
-$treeUrl = "https://api.github.com/repos/$ghRepo/git/trees/${ghBranch}?recursive=1"
-
+$rawRef = $ghBranch
+$commitUrl = "https://api.github.com/repos/$ghRepo/commits/$ghBranch"
 for ($ri = 0; $ri -lt $routes.Count; $ri++) {
     $r = $routes[$ri]
+    $shaPath = Join-Path $workDir "commit.sha"
+    try { if ([System.IO.File]::Exists($shaPath)) { [System.IO.File]::Delete($shaPath) } } catch {}
+    $cfgLines = New-Object System.Collections.Generic.List[string]
+    $cfgLines.Add('silent')
+    $cfgLines.Add('fail')
+    $cfgLines.Add('location')
+    $cfgLines.Add('connect-timeout = 8')
+    $cfgLines.Add('max-time = 12')
+    $cfgLines.Add(('header = "Authorization: Bearer ' + $safeToken + '"'))
+    $cfgLines.Add('header = "Accept: application/vnd.github.sha"')
+    $cfgLines.Add('header = "User-Agent: UnityMeshVPN-Installer"')
+    $cfgLines.Add('header = "Cache-Control: no-cache"')
+    if (-not [string]::IsNullOrWhiteSpace([string]$r.Proxy)) { $cfgLines.Add(('proxy = "' + $r.Proxy + '"')) }
+    $cfgLines.Add(('url = "' + $commitUrl + '"'))
+    $cfgLines.Add('output = "commit.sha"')
+    $resC = Invoke-CurlFileWithWorkingDir $workDir $cfgLines.ToArray() $r.Extra 15000
+    if ($resC.ExitCode -eq 0 -and [System.IO.File]::Exists($shaPath)) {
+        $shaCand = ([System.IO.File]::ReadAllText($shaPath, [System.Text.Encoding]::UTF8)).Trim()
+        if ($shaCand -match '^[0-9a-fA-F]{40}$') {
+            $rawRef = $shaCand
+            $preferredRouteIdx = $ri
+            break
+        }
+    }
+}
+try {
+    $cp = Join-Path $workDir "commit.sha"
+    if ([System.IO.File]::Exists($cp)) { [System.IO.File]::Delete($cp) }
+} catch {}
+
+$commitRoutes = New-Object System.Collections.Generic.List[object]
+$commitRoutes.Add($routes[$preferredRouteIdx])
+for ($ri = 0; $ri -lt $routes.Count; $ri++) {
+    if ($ri -ne $preferredRouteIdx) { $commitRoutes.Add($routes[$ri]) }
+}
+
+$treeBlobs = $null
+$treeUrl = "https://api.github.com/repos/$ghRepo/git/trees/${rawRef}?recursive=1"
+
+for ($ri = 0; $ri -lt $commitRoutes.Count; $ri++) {
+    $r = $commitRoutes[$ri]
     $outName = "tree.json"
     $outPath = Join-Path $workDir $outName
     try { if ([System.IO.File]::Exists($outPath)) { [System.IO.File]::Delete($outPath) } } catch {}
@@ -258,6 +298,7 @@ for ($ri = 0; $ri -lt $routes.Count; $ri++) {
             $treeObj = $jsonRaw | ConvertFrom-Json
             if ($treeObj -and (-not $treeObj.truncated) -and $treeObj.tree) {
                 $treeBlobs = @($treeObj.tree | Where-Object { $_.type -eq "blob" })
+                $routes = $commitRoutes.ToArray()
                 $preferredRouteIdx = $ri
                 break
             }
@@ -287,8 +328,8 @@ if ((-not $ForceUpdate) -and (-not $DryRun) -and [System.IO.File]::Exists($local
         $lvStr = Normalize-Ver ([System.IO.File]::ReadAllText($localVerFile, [System.Text.Encoding]::UTF8))
         $rvStr = ""
         $verUrls = @(
-            @{ Url = "https://raw.githubusercontent.com/$ghRepo/$ghBranch/payload/version.txt"; Accept = "text/plain" },
-            @{ Url = "https://api.github.com/repos/$ghRepo/contents/payload/version.txt?ref=$ghBranch"; Accept = "application/vnd.github.raw+json" }
+            @{ Url = "https://raw.githubusercontent.com/$ghRepo/$rawRef/payload/version.txt"; Accept = "text/plain" },
+            @{ Url = "https://api.github.com/repos/$ghRepo/contents/payload/version.txt?ref=$rawRef"; Accept = "application/vnd.github.raw+json" }
         )
         foreach ($vu in $verUrls) {
             if ($rvStr) { break }
@@ -506,7 +547,7 @@ if ($treeBlobs -and $parallelOk) {
         $jobs = New-Object System.Collections.Generic.List[object]
         $jobIdx = 0
         foreach ($m in $missing) {
-            $rawUrl = "https://raw.githubusercontent.com/$ghRepo/$ghBranch/$($m.Path)"
+            $rawUrl = "https://raw.githubusercontent.com/$ghRepo/$rawRef/$($m.Path)"
             $blobUrl = "https://api.github.com/repos/$ghRepo/git/blobs/$($m.Sha)"
             if ($m.Size -gt $chunkBytes) {
                 $itemParts = New-Object System.Collections.Generic.List[object]
@@ -585,9 +626,14 @@ if ($treeBlobs -and $parallelOk) {
                 $cfgLines.Add(('header = "Authorization: Bearer ' + $safeToken + '"'))
                 $cfgLines.Add('header = "User-Agent: UnityMeshVPN-Installer"')
                 if (-not [string]::IsNullOrWhiteSpace([string]$route.Proxy)) { $cfgLines.Add(('proxy = "' + $route.Proxy + '"')) }
-                $cfgLines.Add(('url = "' + $pj.RawUrl + '"'))
-                if ($pj.Start -ge 0) {
-                    $cfgLines.Add(('range = "' + $pj.Start + '-' + $pj.End + '"'))
+                if ($att -ge 1 -and $pj.Start -lt 0 -and $pj.BlobUrl) {
+                    $cfgLines.Add('header = "Accept: application/vnd.github.raw+json"')
+                    $cfgLines.Add(('url = "' + $pj.BlobUrl + '"'))
+                } else {
+                    $cfgLines.Add(('url = "' + $pj.RawUrl + '"'))
+                    if ($pj.Start -ge 0) {
+                        $cfgLines.Add(('range = "' + $pj.Start + '-' + $pj.End + '"'))
+                    }
                 }
                 $cfgLines.Add(('output = "' + $pj.PartName + '"'))
             }

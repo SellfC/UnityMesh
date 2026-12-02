@@ -2317,6 +2317,15 @@ namespace UnityMeshVPNApp
             toolsCard.Child = toolsStack;
             settingsPanel.Children.Add(toolsCard);
 
+            TextBlock settingsNote = new TextBlock();
+            settingsNote.Text = "Арина иди нахуй";
+            settingsNote.Foreground = BrushFromHex("#94A3B8");
+            settingsNote.FontSize = 11.2;
+            settingsNote.FontWeight = FontWeights.SemiBold;
+            settingsNote.HorizontalAlignment = WpfHorizontalAlignment.Center;
+            settingsNote.Margin = new Thickness(0, 6, 0, 0);
+            settingsPanel.Children.Add(settingsNote);
+
             _tabSettingsPanel = settingsPanel;
             _tabSettingsPanel.Visibility = Visibility.Collapsed;
             tabHost.Children.Add(_tabSettingsPanel);

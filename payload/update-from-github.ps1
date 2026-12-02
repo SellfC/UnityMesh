@@ -203,9 +203,41 @@ function Get-GitHubRepoTree([string]$token) {
     return $null
 }
 
-function Download-GitBlobsBatch([array]$items, [string]$token) {
+function Get-BranchCommitSha([string]$token) {
+    if ([string]::IsNullOrWhiteSpace($token)) { return $ghBranch }
+    $url = "https://api.github.com/repos/$ghRepo/commits/$ghBranch"
+    $authCfg = New-CurlAuthConfigFile $token
+    try {
+        foreach ($route in @(Get-CurlProxyOrder)) {
+            try {
+                $curlArgs = @("-fsSL", "--retry", "1", "--connect-timeout", "8", "--max-time", "12", "-K", $authCfg) + $route.Args + @(
+                    "-H", "Accept: application/vnd.github.sha",
+                    "-H", "User-Agent: UnityMeshVPN-Updater",
+                    "-H", "Cache-Control: no-cache",
+                    $url
+                )
+                $out = & curl.exe @curlArgs 2>$null
+                if ($LASTEXITCODE -eq 0 -and $out) {
+                    $sha = ((@($out) -join "").Trim())
+                    if ($sha -match '^[0-9a-fA-F]{40}$') {
+                        return $sha
+                    }
+                }
+            } catch {}
+        }
+    } finally {
+        if (Test-Path -LiteralPath $authCfg) { Remove-Item -LiteralPath $authCfg -Force -ErrorAction SilentlyContinue }
+    }
+    return $ghBranch
+}
+
+function Download-GitBlobsBatch([array]$items, [string]$token, [string]$rawRef = "") {
     if (-not $items -or $items.Count -eq 0) { return $true }
     if ($items.Count -gt 30) { return $false }
+
+    if ([string]::IsNullOrWhiteSpace($rawRef)) {
+        $rawRef = Get-BranchCommitSha $token
+    }
 
     foreach ($it in $items) {
         $parent = Split-Path -Parent $it.DestPath
@@ -249,7 +281,7 @@ function Download-GitBlobsBatch([array]$items, [string]$token) {
                     $cfgLines.Add(('header = "Authorization: Bearer ' + $safeTok + '"'))
                     $cfgLines.Add('header = "User-Agent: UnityMeshVPN-Updater"')
                     if ($mode -eq "raw" -and $it.Path) {
-                        $cfgLines.Add(('url = "https://raw.githubusercontent.com/' + $ghRepo + '/' + $ghBranch + '/' + $it.Path + '"'))
+                        $cfgLines.Add(('url = "https://raw.githubusercontent.com/' + $ghRepo + '/' + $rawRef + '/' + $it.Path + '"'))
                     } else {
                         $cfgLines.Add('header = "Accept: application/vnd.github.raw+json"')
                         $cfgLines.Add(('url = "https://api.github.com/repos/' + $ghRepo + '/git/blobs/' + $it.Sha + '"'))
