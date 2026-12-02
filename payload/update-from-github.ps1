@@ -2,8 +2,26 @@
     [switch]$CheckOnly,
     [switch]$Force,
     [switch]$NoPause,
-    [switch]$Full
+    [switch]$Full,
+    [switch]$Silent
 )
+
+if ($Silent) { $NoPause = $true }
+
+function Write-UpdProgress([int]$pct, [string]$msg) {
+    if (-not $Silent) { return }
+    try { Write-Output ("UM_PROGRESS|" + $pct + "|" + ($msg -replace '[\r\n|]', ' ')) } catch {}
+}
+
+function Write-UpdDone([string]$ver) {
+    if (-not $Silent) { return }
+    try { Write-Output ("UM_DONE|" + $ver) } catch {}
+}
+
+function Write-UpdError([string]$msg) {
+    if (-not $Silent) { return }
+    try { Write-Output ("UM_ERROR|" + ($msg -replace '[\r\n|]', ' ')) } catch {}
+}
 
 $ErrorActionPreference = 'Continue'
 try {
@@ -343,6 +361,7 @@ function Invoke-IncrementalUpdate([string]$token) {
         }
     }
 
+    Write-UpdProgress 15 "Проверка файлов на GitHub..."
     $tree = Get-GitHubRepoTree $token
     if (-not $tree -or $tree.Count -eq 0) { return "FALLBACK" }
 
@@ -392,6 +411,7 @@ function Invoke-IncrementalUpdate([string]$token) {
     }
 
     $kb = [Math]::Max(1, [int][Math]::Ceiling($totalBytes / 1024.0))
+    Write-UpdProgress 35 ("Загрузка " + $changed.Count + " файл(ов), ~" + $kb + " КБ...")
     Write-Host ""
     Write-Host ("[1/2] Инкрементальное обновление: " + $changed.Count + " файл(ов), ~" + $kb + " КБ...") -ForegroundColor Cyan
 
@@ -436,6 +456,7 @@ function Invoke-IncrementalUpdate([string]$token) {
     Get-ChildItem -LiteralPath $stageDir -Recurse -File -ErrorAction SilentlyContinue | Unblock-File -ErrorAction SilentlyContinue
 
     if (-not $needsAdmin) {
+        Write-UpdProgress 80 "Применение без перезапуска VPN..."
         Write-Host "[2/2] Быстрое применение без перезапуска VPN..." -ForegroundColor Cyan
         $guiWasRunning = $false
         if (Get-Process -Name "UnityMeshVPN" -ErrorAction SilentlyContinue) {
@@ -463,13 +484,17 @@ function Invoke-IncrementalUpdate([string]$token) {
                 Start-Process explorer.exe -ArgumentList $exePath
             }
             $installedVer = Get-LocalVersion
-            Write-Host ""
-            Write-Host "==================================================" -ForegroundColor Green
-            Write-Host "  ГОТОВО! Быстро обновлено до v$installedVer (без разрыва VPN)." -ForegroundColor Green
-            Write-Host "==================================================" -ForegroundColor Green
+            try {
+                Write-UpdProgress 100 ("Обновлено до v" + $installedVer)
+                Write-UpdDone $installedVer
+                Write-Host ""
+                Write-Host "==================================================" -ForegroundColor Green
+                Write-Host "  ГОТОВО! Быстро обновлено до v$installedVer (без разрыва VPN)." -ForegroundColor Green
+                Write-Host "==================================================" -ForegroundColor Green
+            } catch {}
             return "DONE"
         } catch {
-            Write-Host ("Не удалось применить без UAC (" + $_.Exception.Message + "), запрашиваю права администратора...") -ForegroundColor Yellow
+            try { Write-Host ("Не удалось применить без UAC (" + $_.Exception.Message + "), запрашиваю права администратора...") -ForegroundColor Yellow } catch {}
             if ($adminScripts.Count -lt 2) {
                 if ($guiWasRunning -and (Test-Path -LiteralPath (Join-Path $baseDir "UnityMeshVPN.exe"))) {
                     try { Start-Process explorer.exe -ArgumentList (Join-Path $baseDir "UnityMeshVPN.exe") } catch {}
@@ -484,6 +509,7 @@ function Invoke-IncrementalUpdate([string]$token) {
     }
 
     if ($needsAdmin) {
+        Write-UpdProgress 70 "Подтвердите окно UAC для обновления службы..."
         Write-Host "[2/2] Применение изменений службы (подтвердите UAC)..." -ForegroundColor Cyan
         $admScript = Join-Path $stageDir "install-laptop-admin.ps1"
         $uacExit = 1
@@ -498,31 +524,38 @@ function Invoke-IncrementalUpdate([string]$token) {
             if ($uacExit -eq 2 -and (Test-Path -LiteralPath (Join-Path $baseDir "UnityMeshVPN.exe"))) {
                 Write-Host "[ПРЕДУПРЕЖДЕНИЕ] Служба обновлена, но VPN ещё завершает подключение. Продолжаю настройку ярлыков..." -ForegroundColor Yellow
             } else {
+                Write-UpdError ("Установка службы не завершилась (код " + $uacExit + ")")
                 Write-Host "[ОШИБКА] Установка службы не завершилась (код $uacExit)." -ForegroundColor Red
                 Remove-Item -LiteralPath $workDir -Recurse -Force -ErrorAction SilentlyContinue
                 return "ERROR"
             }
         }
+        Write-UpdProgress 90 "Обновление ярлыков и запуск..."
         $userScript = Join-Path $stageDir "install-laptop-user.ps1"
         & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $userScript
         $userExit = $LASTEXITCODE
         Remove-Item -LiteralPath $workDir -Recurse -Force -ErrorAction SilentlyContinue
         if ($userExit -ne 0) {
+            Write-UpdError "Не удалось обновить ярлыки или запустить окно"
             Write-Host "[ОШИБКА] Служба обновлена, но не удалось обновить ярлыки или запустить окно." -ForegroundColor Red
             return "ERROR"
         }
         $installedVer = Get-LocalVersion
-        Write-Host ""
-        Write-Host "==================================================" -ForegroundColor Green
-        Write-Host "  ГОТОВО! Быстро обновлено до версии v$installedVer." -ForegroundColor Green
-        Write-Host "==================================================" -ForegroundColor Green
+        try {
+            Write-UpdProgress 100 ("Обновлено до v" + $installedVer)
+            Write-UpdDone $installedVer
+            Write-Host ""
+            Write-Host "==================================================" -ForegroundColor Green
+            Write-Host "  ГОТОВО! Быстро обновлено до версии v$installedVer." -ForegroundColor Green
+            Write-Host "==================================================" -ForegroundColor Green
+        } catch {}
         return "DONE"
     }
     return "FALLBACK"
 }
 
 function Wait-BeforeExit([switch]$RequireKey) {
-    if ($NoPause) { return }
+    if ($NoPause -or $Silent) { return }
     if ($RequireKey) {
         Write-Host ""
         Write-Host "Нажмите Enter для закрытия..." -ForegroundColor DarkGray
@@ -540,6 +573,7 @@ if ([string]::IsNullOrWhiteSpace($token)) {
         Write-Output "NO_TOKEN|$localVer|"
         exit 2
     }
+    Write-UpdError "Токен GitHub не найден"
     Write-Host "[ОШИБКА] Токен GitHub не найден в %LOCALAPPDATA%\UnityMeshVPN-Updater\Update-UnityMeshVPN.bat." -ForegroundColor Red
     Write-Host "Запустите UnityMeshVPN-OnlineInstall.bat один раз для настройки обновлений." -ForegroundColor Yellow
     Wait-BeforeExit -RequireKey
@@ -548,6 +582,7 @@ if ([string]::IsNullOrWhiteSpace($token)) {
 
 if ($CheckOnly -or (-not $Force)) {
     if (-not $CheckOnly) {
+        Write-UpdProgress 10 "Проверка версии на GitHub..."
         Write-Host "Текущая версия: v$localVer" -ForegroundColor Cyan
         Write-Host "Проверка актуальной версии на GitHub ($ghRepo)..." -ForegroundColor Gray
     }
@@ -557,6 +592,7 @@ if ($CheckOnly -or (-not $Force)) {
             Write-Output "ERROR|$localVer|fetch_failed"
             exit 1
         }
+        Write-UpdError "Не удалось проверить версию на GitHub"
         Write-Host "[ОШИБКА] Не удалось проверить версию на GitHub. Проверьте интернет или GitHub-токен." -ForegroundColor Red
         Wait-BeforeExit -RequireKey
         exit 1
@@ -574,6 +610,8 @@ if ($CheckOnly -or (-not $Force)) {
     }
 
     if (-not $hasUpdate) {
+        Write-UpdProgress 100 ("Актуальная версия v" + $localVer)
+        Write-UpdDone $localVer
         Write-Host ""
         Write-Host "У вас уже установлена актуальная версия UnityMesh VPN (v$localVer)." -ForegroundColor Green
         Write-Host "Обновление не требуется." -ForegroundColor Green
@@ -594,6 +632,7 @@ if ($deltaResult -eq "ERROR") {
     exit 1
 }
 if (-not $Full) {
+    Write-UpdProgress 35 "Загрузка полного архива с GitHub..."
     Write-Host "Инкрементальная загрузка недоступна, скачиваю полный архив..." -ForegroundColor Yellow
 }
 
@@ -643,12 +682,14 @@ try {
 }
 
 if (-not $downloaded) {
+    Write-UpdError "Не удалось скачать архив с GitHub"
     Write-Host "[ОШИБКА] Не удалось скачать архив с GitHub." -ForegroundColor Red
     Remove-Item -LiteralPath $workDir -Recurse -Force -ErrorAction SilentlyContinue
     Wait-BeforeExit -RequireKey
     exit 1
 }
 
+Write-UpdProgress 55 "Распаковка архива и проверка файлов..."
 Write-Host ""
 Write-Host "[2/4] Распаковка и проверка файлов..." -ForegroundColor Cyan
 $stageDir = ""
@@ -685,6 +726,7 @@ try {
     exit 1
 }
 
+Write-UpdProgress 70 "Подтвердите окно UAC для обновления службы..."
 Write-Host ""
 Write-Host "[3/4] Установка службы (подтвердите окно UAC)..." -ForegroundColor Cyan
 $admScript = Join-Path $stageDir "install-laptop-admin.ps1"
@@ -700,6 +742,7 @@ if ($uacExit -ne 0) {
     if ($uacExit -eq 2 -and (Test-Path -LiteralPath (Join-Path $baseDir "UnityMeshVPN.exe"))) {
         Write-Host "[ПРЕДУПРЕЖДЕНИЕ] Служба обновлена, но VPN ещё завершает подключение. Продолжаю настройку ярлыков..." -ForegroundColor Yellow
     } else {
+        Write-UpdError ("Установка службы не завершилась (код " + $uacExit + ")")
         Write-Host "[ОШИБКА] Установка службы не завершилась (код $uacExit)." -ForegroundColor Red
         Remove-Item -LiteralPath $workDir -Recurse -Force -ErrorAction SilentlyContinue
         Wait-BeforeExit -RequireKey
@@ -707,6 +750,7 @@ if ($uacExit -ne 0) {
     }
 }
 
+Write-UpdProgress 90 "Обновление ярлыков и запуск UnityMesh VPN..."
 Write-Host ""
 Write-Host "[4/4] Обновление ярлыков и запуск UnityMesh VPN..." -ForegroundColor Cyan
 $userScript = Join-Path $stageDir "install-laptop-user.ps1"
@@ -716,15 +760,20 @@ $userExit = $LASTEXITCODE
 Remove-Item -LiteralPath $workDir -Recurse -Force -ErrorAction SilentlyContinue
 
 if ($userExit -ne 0) {
+    Write-UpdError "Не удалось обновить ярлыки или запустить окно"
     Write-Host "[ОШИБКА] Служба обновлена, но не удалось обновить ярлыки или запустить окно." -ForegroundColor Red
     Wait-BeforeExit -RequireKey
     exit 1
 }
 
 $installedVer = Get-LocalVersion
-Write-Host ""
-Write-Host "==================================================" -ForegroundColor Green
-Write-Host "  ГОТОВО! Обновлено до версии v$installedVer." -ForegroundColor Green
-Write-Host "==================================================" -ForegroundColor Green
+try {
+    Write-UpdProgress 100 ("Обновлено до v" + $installedVer)
+    Write-UpdDone $installedVer
+    Write-Host ""
+    Write-Host "==================================================" -ForegroundColor Green
+    Write-Host "  ГОТОВО! Обновлено до версии v$installedVer." -ForegroundColor Green
+    Write-Host "==================================================" -ForegroundColor Green
+} catch {}
 if (-not $NoPause) { Start-Sleep -Seconds 4 }
 exit 0

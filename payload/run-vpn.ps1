@@ -2138,7 +2138,7 @@ function Prepare-XrayRuntimeConfig([bool]$vpnOn) {
 
         $routingJson = Build-XrayRoutingRules $info.proxyTags $info.directTags $true
 
-        $json = '{{"log":{{"loglevel":"warning","access":"none"}},"api":{{"tag":"api","services":["RoutingService"]}},"policy":{{"levels":{{"0":{{"handshake":15,"connIdle":300,"uplinkOnly":8,"downlinkOnly":15,"bufferSize":512}}}}}},"inbounds":{0},"outbounds":{1},"routing":{2}}}' -f `
+        $json = '{{"log":{{"loglevel":"warning","access":"none"}},"stats":{{}},"metrics":{{"tag":"metrics_out","listen":"127.0.0.1:10814"}},"api":{{"tag":"api","services":["RoutingService"]}},"policy":{{"system":{{"statsOutboundUplink":true,"statsOutboundDownlink":true}},"levels":{{"0":{{"handshake":15,"connIdle":300,"uplinkOnly":8,"downlinkOnly":15,"bufferSize":512}}}}}},"inbounds":{0},"outbounds":{1},"routing":{2}}}' -f `
             $inboundsJson, $built.outboundsJson, $routingJson
 
         [System.IO.File]::WriteAllText($xrayRuntimeCfg, $json, $utf8NoBom)

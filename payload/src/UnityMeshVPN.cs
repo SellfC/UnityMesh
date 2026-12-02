@@ -78,6 +78,8 @@ namespace UnityMeshVPNApp
         public List<string> CustomDirectDomains;
         public List<string> CustomProxyDomains;
         public List<AppEntry> Apps;
+        public long TrafficDownBytes = -1;
+        public long TrafficUpBytes = -1;
 
         public DaemonStatus()
         {
@@ -737,6 +739,10 @@ namespace UnityMeshVPNApp
     {
         private WpfTextBox _directBox;
         private WpfTextBox _proxyBox;
+        private bool _targetProxy = true;
+        private WpfButton _targetProxyBtn;
+        private WpfButton _targetDirectBtn;
+        private List<KeyValuePair<WpfButton, string>> _presetChips = new List<KeyValuePair<WpfButton, string>>();
 
         public string ResultDirectText;
         public string ResultProxyText;
@@ -745,7 +751,7 @@ namespace UnityMeshVPNApp
         {
             this.Owner = owner;
             this.Title = "Исключения доменов";
-            this.Width = 430;
+            this.Width = 454;
             this.SizeToContent = SizeToContent.Height;
             this.ResizeMode = ResizeMode.NoResize;
             this.WindowStyle = WindowStyle.None;
@@ -806,16 +812,77 @@ namespace UnityMeshVPNApp
             hdr.Children.Add(xBtn);
             stack.Children.Add(hdr);
 
+            // Quick Domain Presets
+            Grid presetHdr = new Grid();
+            presetHdr.Margin = new Thickness(0, 10, 0, 5);
+            presetHdr.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            presetHdr.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            TextBlock presetLbl = new TextBlock();
+            presetLbl.Text = "Быстрые пресеты";
+            presetLbl.Foreground = MainWindow.BrushFromHex("#94A3B8");
+            presetLbl.FontSize = 11.2;
+            presetLbl.FontWeight = FontWeights.SemiBold;
+            presetLbl.VerticalAlignment = VerticalAlignment.Center;
+            Grid.SetColumn(presetLbl, 0);
+
+            StackPanel targetWrap = new StackPanel();
+            targetWrap.Orientation = WpfOrientation.Horizontal;
+            _targetProxyBtn = CreateTargetPillButton("\u2192 Через VPN", flatBtnTemplate);
+            _targetProxyBtn.Margin = new Thickness(0, 0, 5, 0);
+            _targetProxyBtn.Click += delegate { _targetProxy = true; RefreshPresetVisuals(); };
+            _targetDirectBtn = CreateTargetPillButton("\u2192 Напрямую", flatBtnTemplate);
+            _targetDirectBtn.Click += delegate { _targetProxy = false; RefreshPresetVisuals(); };
+            targetWrap.Children.Add(_targetProxyBtn);
+            targetWrap.Children.Add(_targetDirectBtn);
+            Grid.SetColumn(targetWrap, 1);
+
+            presetHdr.Children.Add(presetLbl);
+            presetHdr.Children.Add(targetWrap);
+            stack.Children.Add(presetHdr);
+
+            WrapPanel chipsPanel = new WrapPanel();
+            chipsPanel.Margin = new Thickness(0, 0, 0, 6);
+            string[,] presets = new string[,]
+            {
+                { "YouTube", "youtube.com, youtu.be, googlevideo.com, ytimg.com, ggpht.com" },
+                { "Discord", "discord.com, discord.gg, discordapp.com, discordapp.net, discord.media, discordcdn.com" },
+                { "AI", "chatgpt.com, openai.com, oaistatic.com, oaiusercontent.com, claude.ai, anthropic.com, cursor.com, cursor.sh, gemini.google.com" },
+                { "Стриминг", "twitch.tv, ttvnw.net, jtvnw.net, netflix.com, nflxvideo.net, spotify.com, scdn.co" },
+                { "Игры", "steampowered.com, steamcommunity.com, steamcontent.com, epicgames.com, ea.com, battle.net, riotgames.com" }
+            };
+            for (int i = 0; i < presets.GetLength(0); i++)
+            {
+                string label = presets[i, 0];
+                string domCsv = presets[i, 1];
+                WpfButton chip = new WpfButton();
+                chip.Template = flatBtnTemplate;
+                chip.Content = new TextBlock { Text = label, Foreground = MainWindow.BrushFromHex("#CBD5E1"), FontSize = 11, FontWeight = FontWeights.Medium };
+                chip.Background = MainWindow.BrushFromHex("#161D2E");
+                chip.BorderBrush = MainWindow.BrushFromHex("#2A364F");
+                chip.BorderThickness = new Thickness(1);
+                chip.Padding = new Thickness(9, 4, 9, 4);
+                chip.Margin = new Thickness(0, 0, 6, 5);
+                chip.Cursor = System.Windows.Input.Cursors.Hand;
+                chip.ToolTip = domCsv;
+                string capturedDoms = domCsv;
+                chip.Click += delegate { TogglePresetDomains(capturedDoms); };
+                _presetChips.Add(new KeyValuePair<WpfButton, string>(chip, domCsv));
+                chipsPanel.Children.Add(chip);
+            }
+            stack.Children.Add(chipsPanel);
+
             TextBlock directLbl = new TextBlock();
             directLbl.Text = "Всегда напрямую (без VPN)";
             directLbl.Foreground = MainWindow.BrushFromHex("#CBD5E1");
             directLbl.FontSize = 11.8;
             directLbl.FontWeight = FontWeights.Medium;
-            directLbl.Margin = new Thickness(0, 10, 0, 0);
+            directLbl.Margin = new Thickness(0, 4, 0, 0);
             stack.Children.Add(directLbl);
 
             _directBox = CreateMultilineDarkTextBox();
             _directBox.Text = (currentDirect != null && currentDirect.Count > 0) ? string.Join("\r\n", currentDirect.ToArray()) : "";
+            _directBox.TextChanged += delegate { RefreshPresetVisuals(); };
             stack.Children.Add(_directBox);
 
             TextBlock directHint = new TextBlock();
@@ -836,6 +903,7 @@ namespace UnityMeshVPNApp
 
             _proxyBox = CreateMultilineDarkTextBox();
             _proxyBox.Text = (currentProxy != null && currentProxy.Count > 0) ? string.Join("\r\n", currentProxy.ToArray()) : "";
+            _proxyBox.TextChanged += delegate { RefreshPresetVisuals(); };
             stack.Children.Add(_proxyBox);
 
             TextBlock proxyHint = new TextBlock();
@@ -845,6 +913,8 @@ namespace UnityMeshVPNApp
             proxyHint.TextWrapping = TextWrapping.Wrap;
             proxyHint.Margin = new Thickness(0, 0, 0, 12);
             stack.Children.Add(proxyHint);
+
+            RefreshPresetVisuals();
 
             Grid btnGrid = new Grid();
             btnGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
@@ -885,6 +955,102 @@ namespace UnityMeshVPNApp
             card.Child = stack;
             outer.Child = card;
             this.Content = outer;
+        }
+
+        private static WpfButton CreateTargetPillButton(string text, ControlTemplate flatBtnTemplate)
+        {
+            WpfButton btn = new WpfButton();
+            btn.Template = flatBtnTemplate;
+            btn.Content = new TextBlock { Text = text, Foreground = MainWindow.BrushFromHex("#CBD5E1"), FontSize = 10.4, FontWeight = FontWeights.Medium };
+            btn.Background = MainWindow.BrushFromHex("#161D2E");
+            btn.BorderBrush = MainWindow.BrushFromHex("#2A364F");
+            btn.BorderThickness = new Thickness(1);
+            btn.Padding = new Thickness(8, 3, 8, 3);
+            btn.Cursor = System.Windows.Input.Cursors.Hand;
+            return btn;
+        }
+
+        private static List<string> ParseDomainTokens(string raw)
+        {
+            List<string> res = new List<string>();
+            if (string.IsNullOrWhiteSpace(raw)) return res;
+            HashSet<string> seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            string[] parts = raw.Split(new char[] { ',', ';', '\r', '\n', ' ', '\t' }, StringSplitOptions.RemoveEmptyEntries);
+            foreach (string p in parts)
+            {
+                string d = p.Trim().ToLowerInvariant();
+                if (!string.IsNullOrEmpty(d) && seen.Add(d)) res.Add(d);
+            }
+            return res;
+        }
+
+        private void TogglePresetDomains(string domCsv)
+        {
+            WpfTextBox box = _targetProxy ? _proxyBox : _directBox;
+            List<string> current = ParseDomainTokens(box.Text);
+            List<string> preset = ParseDomainTokens(domCsv);
+            if (preset.Count == 0) return;
+
+            HashSet<string> curSet = new HashSet<string>(current, StringComparer.OrdinalIgnoreCase);
+            bool allPresent = true;
+            foreach (string d in preset)
+            {
+                if (!curSet.Contains(d)) { allPresent = false; break; }
+            }
+
+            if (allPresent)
+            {
+                HashSet<string> remSet = new HashSet<string>(preset, StringComparer.OrdinalIgnoreCase);
+                List<string> kept = new List<string>();
+                foreach (string d in current)
+                {
+                    if (!remSet.Contains(d)) kept.Add(d);
+                }
+                box.Text = string.Join("\r\n", kept.ToArray());
+            }
+            else
+            {
+                foreach (string d in preset)
+                {
+                    if (curSet.Add(d)) current.Add(d);
+                }
+                box.Text = string.Join("\r\n", current.ToArray());
+            }
+            RefreshPresetVisuals();
+        }
+
+        private void RefreshPresetVisuals()
+        {
+            if (_targetProxyBtn != null)
+            {
+                _targetProxyBtn.Background = MainWindow.BrushFromHex(_targetProxy ? "#132F21" : "#161D2E");
+                _targetProxyBtn.BorderBrush = MainWindow.BrushFromHex(_targetProxy ? "#22C55E" : "#2A364F");
+                TextBlock tb = _targetProxyBtn.Content as TextBlock;
+                if (tb != null) tb.Foreground = MainWindow.BrushFromHex(_targetProxy ? "#86EFAC" : "#94A3B8");
+            }
+            if (_targetDirectBtn != null)
+            {
+                _targetDirectBtn.Background = MainWindow.BrushFromHex(!_targetProxy ? "#15253D" : "#161D2E");
+                _targetDirectBtn.BorderBrush = MainWindow.BrushFromHex(!_targetProxy ? "#38BDF8" : "#2A364F");
+                TextBlock tb = _targetDirectBtn.Content as TextBlock;
+                if (tb != null) tb.Foreground = MainWindow.BrushFromHex(!_targetProxy ? "#BAE6FD" : "#94A3B8");
+            }
+
+            WpfTextBox activeBox = _targetProxy ? _proxyBox : _directBox;
+            HashSet<string> activeSet = new HashSet<string>(ParseDomainTokens(activeBox != null ? activeBox.Text : ""), StringComparer.OrdinalIgnoreCase);
+            foreach (KeyValuePair<WpfButton, string> kv in _presetChips)
+            {
+                List<string> pList = ParseDomainTokens(kv.Value);
+                bool allIn = pList.Count > 0;
+                foreach (string d in pList)
+                {
+                    if (!activeSet.Contains(d)) { allIn = false; break; }
+                }
+                kv.Key.Background = MainWindow.BrushFromHex(allIn ? (_targetProxy ? "#132F21" : "#15253D") : "#161D2E");
+                kv.Key.BorderBrush = MainWindow.BrushFromHex(allIn ? (_targetProxy ? "#22C55E" : "#38BDF8") : "#2A364F");
+                TextBlock ctb = kv.Key.Content as TextBlock;
+                if (ctb != null) ctb.Foreground = MainWindow.BrushFromHex(allIn ? (_targetProxy ? "#86EFAC" : "#BAE6FD") : "#CBD5E1");
+            }
         }
 
         private static WpfTextBox CreateMultilineDarkTextBox()
@@ -1339,7 +1505,19 @@ namespace UnityMeshVPNApp
         [DllImport("user32.dll")]
         private static extern bool IsIconic(IntPtr hWnd);
 
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern bool RegisterHotKey(IntPtr hWnd, int id, uint fsModifiers, uint vk);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern bool UnregisterHotKey(IntPtr hWnd, int id);
+
         private const int SW_RESTORE = 9;
+        private const int HOTKEY_TOGGLE_ID = 0x554D;
+        private const uint MOD_ALT = 0x0001;
+        private const uint MOD_CONTROL = 0x0002;
+        private const uint MOD_NOREPEAT = 0x4000;
+        private const uint VK_V = 0x56;
+        private const int WM_HOTKEY = 0x0312;
         private const int PollVisibleMs = 3000;
         private const int PollHiddenMs = 20000;
 
@@ -1371,9 +1549,14 @@ namespace UnityMeshVPNApp
         private TextBlock _statusSub;
         private TextBlock _uptimeText;
         private TextBlock _pingText;
+        private TextBlock _trafficSpeedText;
+        private TextBlock _trafficTotalText;
 
         private Border _daemonBanner;
         private WpfButton _startSvcBtn;
+        private Border _updateProgressCard;
+        private TextBlock _updateProgressText;
+        private System.Windows.Controls.ProgressBar _updateProgressBar;
 
         private Border _gamesBadge;
         private TextBlock _gamesBadgeText;
@@ -1390,6 +1573,7 @@ namespace UnityMeshVPNApp
         private WpfCheckBox _swBypassRu;
         private WpfCheckBox _swAutostart;
         private WpfCheckBox _swMinToTray;
+        private WpfCheckBox _swHotkey;
 
         private WpfButton _diagBtn;
         private WpfButton _reconnectBtn;
@@ -1426,15 +1610,25 @@ namespace UnityMeshVPNApp
         private bool _updatingUi;
         private bool _autoSyncTriggered;
         private bool _minimizeToTray = true;
+        private bool _hotkeyEnabled = true;
+        private bool _hotkeyRegistered;
+        private IntPtr _hotkeyHwnd = IntPtr.Zero;
+        private HwndSource _hwndSource;
+        private bool _hasPrevTrafficSample;
+        private long _prevDownBytes;
+        private long _prevUpBytes;
+        private long _prevTrafficSampleTicks;
         private bool _cachedRegAutostart;
         private string _vpnServerHost = "77.232.143.169";
         private int _vpnServerPort = 8443;
         private string _nodeLabel = "FI-Laptop";
         private string _appVersion = "";
         private volatile bool _updateCheckInFlight;
+        private volatile bool _silentUpdateInFlight;
         private string _lastHeroVisualState = "";
         private string _lastHeroSub = "";
         private string _lastTrayMode = "";
+        private string _lastTrayTooltip = "";
         private string _lastAppsSig = "";
         private static string _cachedToken = "";
         private DaemonStatus _lastStatus;
@@ -1470,6 +1664,7 @@ namespace UnityMeshVPNApp
             LoadUiSettings();
             BuildWindow();
             InitTrayIcon();
+            InitializeGlobalHotkey();
             StartShowListener();
 
             if (startMinimized)
@@ -1616,7 +1811,7 @@ namespace UnityMeshVPNApp
         {
             this.Title = "UnityMesh VPN";
             this.Width = 376;
-            this.Height = 516;
+            this.Height = 556;
             this.SizeToContent = SizeToContent.Manual;
             this.ResizeMode = ResizeMode.CanMinimize;
             this.WindowStyle = WindowStyle.None;
@@ -1889,8 +2084,42 @@ namespace UnityMeshVPNApp
             bannerGrid.Children.Add(bannerMsg);
             bannerGrid.Children.Add(_startSvcBtn);
             _daemonBanner.Child = bannerGrid;
-            Grid.SetRow(_daemonBanner, 2);
-            rootGrid.Children.Add(_daemonBanner);
+
+            _updateProgressCard = new Border();
+            _updateProgressCard.Background = BrushFromHex("#102033");
+            _updateProgressCard.BorderBrush = BrushFromHex("#244263");
+            _updateProgressCard.BorderThickness = new Thickness(1);
+            _updateProgressCard.CornerRadius = new CornerRadius(10);
+            _updateProgressCard.Padding = new Thickness(10, 7, 10, 7);
+            _updateProgressCard.Margin = new Thickness(0, 6, 0, 2);
+            _updateProgressCard.Visibility = Visibility.Collapsed;
+
+            StackPanel updProgStack = new StackPanel();
+            _updateProgressText = new TextBlock();
+            _updateProgressText.Text = "Обновление...";
+            _updateProgressText.Foreground = BrushFromHex("#BAE6FD");
+            _updateProgressText.FontSize = 11;
+            _updateProgressText.FontWeight = FontWeights.Medium;
+            _updateProgressText.TextTrimming = TextTrimming.CharacterEllipsis;
+            updProgStack.Children.Add(_updateProgressText);
+
+            _updateProgressBar = new System.Windows.Controls.ProgressBar();
+            _updateProgressBar.Height = 4;
+            _updateProgressBar.Minimum = 0;
+            _updateProgressBar.Maximum = 100;
+            _updateProgressBar.Value = 0;
+            _updateProgressBar.Margin = new Thickness(0, 5, 0, 0);
+            _updateProgressBar.Background = BrushFromHex("#182438");
+            _updateProgressBar.Foreground = BrushFromHex("#22C55E");
+            _updateProgressBar.BorderThickness = new Thickness(0);
+            updProgStack.Children.Add(_updateProgressBar);
+            _updateProgressCard.Child = updProgStack;
+
+            StackPanel topBanners = new StackPanel();
+            topBanners.Children.Add(_daemonBanner);
+            topBanners.Children.Add(_updateProgressCard);
+            Grid.SetRow(topBanners, 2);
+            rootGrid.Children.Add(topBanners);
 
             // 4. Tab Host
             Grid tabHost = new Grid();
@@ -1969,19 +2198,70 @@ namespace UnityMeshVPNApp
             metricGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
             metricGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(8) });
             metricGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            metricGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            metricGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(6) });
+            metricGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
 
             Border uptimeCard = CreateMetricCard("ВРЕМЯ", out _uptimeText);
             _uptimeText.Text = "\u2014";
             _uptimeText.Foreground = BrushFromHex("#E2E8F0");
+            Grid.SetRow(uptimeCard, 0);
             Grid.SetColumn(uptimeCard, 0);
 
             Border pingCard = CreateMetricCard("ПИНГ", out _pingText);
             _pingText.Text = "\u2014";
             _pingText.Foreground = BrushFromHex("#64748B");
+            Grid.SetRow(pingCard, 0);
             Grid.SetColumn(pingCard, 2);
+
+            Border trafficCard = new Border();
+            trafficCard.Background = BrushFromHex("#111726");
+            trafficCard.BorderBrush = BrushFromHex("#1D263A");
+            trafficCard.BorderThickness = new Thickness(1);
+            trafficCard.CornerRadius = new CornerRadius(10);
+            trafficCard.Padding = new Thickness(10, 6, 10, 6);
+            Grid.SetRow(trafficCard, 2);
+            Grid.SetColumn(trafficCard, 0);
+            Grid.SetColumnSpan(trafficCard, 3);
+
+            Grid tfGrid = new Grid();
+            tfGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            tfGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            tfGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            TextBlock tfLbl = new TextBlock();
+            tfLbl.Text = "ТРАФИК";
+            tfLbl.Foreground = BrushFromHex("#64748B");
+            tfLbl.FontSize = 9.5;
+            tfLbl.FontWeight = FontWeights.SemiBold;
+            tfLbl.VerticalAlignment = VerticalAlignment.Center;
+            Grid.SetColumn(tfLbl, 0);
+
+            _trafficSpeedText = new TextBlock();
+            _trafficSpeedText.Text = "\u2193 0 Кбит/с  \u2022  \u2191 0 Кбит/с";
+            _trafficSpeedText.Foreground = BrushFromHex("#64748B");
+            _trafficSpeedText.FontSize = 11.2;
+            _trafficSpeedText.FontWeight = FontWeights.SemiBold;
+            _trafficSpeedText.HorizontalAlignment = WpfHorizontalAlignment.Center;
+            _trafficSpeedText.VerticalAlignment = VerticalAlignment.Center;
+            Grid.SetColumn(_trafficSpeedText, 1);
+
+            _trafficTotalText = new TextBlock();
+            _trafficTotalText.Text = "0 МБ";
+            _trafficTotalText.Foreground = BrushFromHex("#94A3B8");
+            _trafficTotalText.FontSize = 10.6;
+            _trafficTotalText.FontWeight = FontWeights.Medium;
+            _trafficTotalText.VerticalAlignment = VerticalAlignment.Center;
+            Grid.SetColumn(_trafficTotalText, 2);
+
+            tfGrid.Children.Add(tfLbl);
+            tfGrid.Children.Add(_trafficSpeedText);
+            tfGrid.Children.Add(_trafficTotalText);
+            trafficCard.Child = tfGrid;
 
             metricGrid.Children.Add(uptimeCard);
             metricGrid.Children.Add(pingCard);
+            metricGrid.Children.Add(trafficCard);
             Grid.SetRow(metricGrid, 1);
             homeGrid.Children.Add(metricGrid);
 
@@ -2281,9 +2561,10 @@ namespace UnityMeshVPNApp
             domRow.Children.Add(_domainsBtn);
             settingsStack.Children.Add(domRow);
 
-            // Row 3 & 4: Autostart + Minimize to Tray
+            // Row 3, 4 & 5: Autostart + Minimize to Tray + Global Hotkey
             _swAutostart = CreateSettingSwitchRow(settingsStack, "Автозагрузка с Windows", "Старт в трей и VPN при входе", _switchTemplate, true);
             _swMinToTray = CreateSettingSwitchRow(settingsStack, "Сворачивать в трей", "Оставлять иконку рядом с часами", _switchTemplate, true);
+            _swHotkey = CreateSettingSwitchRow(settingsStack, "Горячая клавиша", "Ctrl+Alt+V \u2014 вкл/выкл VPN", _switchTemplate, true);
 
             settingsCard.Child = settingsStack;
             settingsPanel.Children.Add(settingsCard);
@@ -2403,6 +2684,7 @@ namespace UnityMeshVPNApp
             _swBypassRu.IsChecked = true;
             _swAutostart.IsChecked = _cachedRegAutostart;
             _swMinToTray.IsChecked = _minimizeToTray;
+            _swHotkey.IsChecked = _hotkeyEnabled;
             _updatingUi = false;
 
             _swBypassRu.Checked += SwBypassRu_Changed;
@@ -2411,6 +2693,8 @@ namespace UnityMeshVPNApp
             _swAutostart.Unchecked += SwAutostart_Changed;
             _swMinToTray.Checked += SwMinToTray_Changed;
             _swMinToTray.Unchecked += SwMinToTray_Changed;
+            _swHotkey.Checked += SwHotkey_Changed;
+            _swHotkey.Unchecked += SwHotkey_Changed;
 
             SelectTab(0);
 
@@ -3452,7 +3736,58 @@ namespace UnityMeshVPNApp
                 {
                     Dispatcher.BeginInvoke(new Action(ShowAndActivate));
                 }
+                else if (e.Button == WinForms.MouseButtons.Middle)
+                {
+                    Dispatcher.BeginInvoke(new Action(ToggleVpnFromTrayOrHotkey));
+                }
             };
+        }
+
+        private void InitializeGlobalHotkey()
+        {
+            try
+            {
+                IntPtr hwnd = new WindowInteropHelper(this).EnsureHandle();
+                _hotkeyHwnd = hwnd;
+                if (_hwndSource == null && hwnd != IntPtr.Zero)
+                {
+                    _hwndSource = HwndSource.FromHwnd(hwnd);
+                    if (_hwndSource != null)
+                    {
+                        _hwndSource.AddHook(WndProc);
+                    }
+                }
+                SyncGlobalHotkey();
+            }
+            catch { }
+        }
+
+        private void SyncGlobalHotkey()
+        {
+            if (_hotkeyHwnd == IntPtr.Zero) return;
+            try
+            {
+                if (_hotkeyRegistered)
+                {
+                    UnregisterHotKey(_hotkeyHwnd, HOTKEY_TOGGLE_ID);
+                    _hotkeyRegistered = false;
+                }
+                if (_hotkeyEnabled)
+                {
+                    _hotkeyRegistered = RegisterHotKey(_hotkeyHwnd, HOTKEY_TOGGLE_ID, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, VK_V);
+                }
+            }
+            catch { }
+        }
+
+        private IntPtr WndProc(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled)
+        {
+            if (msg == WM_HOTKEY && wParam.ToInt32() == HOTKEY_TOGGLE_ID)
+            {
+                handled = true;
+                Dispatcher.BeginInvoke(new Action(ToggleVpnFromTrayOrHotkey));
+            }
+            return IntPtr.Zero;
         }
 
         private void StartShowListener()
@@ -3567,6 +3902,16 @@ namespace UnityMeshVPNApp
         private void CleanupTray()
         {
             _allowClose = true;
+            if (_hotkeyHwnd != IntPtr.Zero)
+            {
+                try { if (_hotkeyRegistered) UnregisterHotKey(_hotkeyHwnd, HOTKEY_TOGGLE_ID); } catch { }
+                _hotkeyRegistered = false;
+            }
+            if (_hwndSource != null)
+            {
+                try { _hwndSource.RemoveHook(WndProc); } catch { }
+                _hwndSource = null;
+            }
             if (_pollTimer != null) _pollTimer.Stop();
             if (_bgUpdateTimer != null) _bgUpdateTimer.Stop();
             if (_trayIcon != null)
@@ -3651,9 +3996,20 @@ namespace UnityMeshVPNApp
         {
             if (_actionInFlight || _pollInFlight) return;
             _pollInFlight = true;
+            bool pollTrafficNow = IsWindowActivelyShown();
             Task.Factory.StartNew(delegate()
             {
-                return FetchDaemonStatus();
+                DaemonStatus st = FetchDaemonStatus();
+                if (pollTrafficNow && st.Online && st.VpnEnabled)
+                {
+                    long dn, up;
+                    if (FetchXrayTrafficBytes(out dn, out up))
+                    {
+                        st.TrafficDownBytes = dn;
+                        st.TrafficUpBytes = up;
+                    }
+                }
+                return st;
             }).ContinueWith(delegate(Task<DaemonStatus> t)
             {
                 _pollInFlight = false;
@@ -3664,6 +4020,72 @@ namespace UnityMeshVPNApp
                     if (!_allowClose && !_actionInFlight) ApplyStatus(st);
                 }));
             });
+        }
+
+        private static bool FetchXrayTrafficBytes(out long downBytes, out long upBytes)
+        {
+            downBytes = -1;
+            upBytes = -1;
+            try
+            {
+                HttpWebRequest req = (HttpWebRequest)WebRequest.Create("http://127.0.0.1:10814/debug/vars");
+                req.Method = "GET";
+                req.Proxy = null;
+                req.Timeout = 400;
+                req.ReadWriteTimeout = 400;
+                using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
+                using (Stream stream = resp.GetResponseStream())
+                using (StreamReader reader = new StreamReader(stream, Encoding.UTF8))
+                {
+                    string json = reader.ReadToEnd();
+                    if (string.IsNullOrEmpty(json)) return false;
+                    JavaScriptSerializer ser = new JavaScriptSerializer();
+                    Dictionary<string, object> root = ser.Deserialize<Dictionary<string, object>>(json);
+                    object statsObj;
+                    if (root == null || !root.TryGetValue("stats", out statsObj)) return false;
+                    Dictionary<string, object> stats = statsObj as Dictionary<string, object>;
+                    object outObj;
+                    if (stats == null || !stats.TryGetValue("outbound", out outObj)) return false;
+                    Dictionary<string, object> outbound = outObj as Dictionary<string, object>;
+                    object proxyObj;
+                    if (outbound == null || !outbound.TryGetValue("proxy", out proxyObj)) return false;
+                    Dictionary<string, object> proxyStats = proxyObj as Dictionary<string, object>;
+                    if (proxyStats == null) return false;
+                    object dnVal, upVal;
+                    long dn = 0, up = 0;
+                    if (proxyStats.TryGetValue("downlink", out dnVal) && dnVal != null) long.TryParse(dnVal.ToString(), out dn);
+                    if (proxyStats.TryGetValue("uplink", out upVal) && upVal != null) long.TryParse(upVal.ToString(), out up);
+                    downBytes = dn;
+                    upBytes = up;
+                    return true;
+                }
+            }
+            catch { return false; }
+        }
+
+        private static string FormatSpeed(double bytesPerSec)
+        {
+            if (bytesPerSec < 0) bytesPerSec = 0;
+            double kbps = (bytesPerSec * 8.0) / 1000.0;
+            if (kbps >= 1000.0)
+            {
+                return string.Format("{0:F1} Мбит/с", kbps / 1000.0);
+            }
+            return string.Format("{0:F0} Кбит/с", kbps);
+        }
+
+        private static string FormatBytes(long totalBytes)
+        {
+            if (totalBytes <= 0) return "0 МБ";
+            if (totalBytes < 1048576L)
+            {
+                return string.Format("{0:F0} КБ", Math.Max(1.0, totalBytes / 1024.0));
+            }
+            if (totalBytes < 1073741824L)
+            {
+                return string.Format("{0:F1} МБ", totalBytes / 1048576.0);
+            }
+            return string.Format("{0:F2} ГБ", totalBytes / 1073741824.0);
         }
 
         private static string ReadToken(bool forceReload)
@@ -4020,6 +4442,7 @@ namespace UnityMeshVPNApp
                     _pingText.Text = "\u2014";
                     _pingText.Foreground = BrushFromHex("#64748B");
                 }
+                ResetTrafficDisplay();
 
                 SetBadge(_gamesBadge, _gamesBadgeText, "Нет службы", "#1E2436", "#94A3B8");
                 RebuildAppsList(st);
@@ -4124,20 +4547,41 @@ namespace UnityMeshVPNApp
                         : BrushFromHex("#64748B");
                     if (_pingText.Text != pingStr) _pingText.Text = pingStr;
                     if (!object.ReferenceEquals(_pingText.Foreground, pingFg)) _pingText.Foreground = pingFg;
+
+                    UpdateTrafficDisplay(st.TrafficDownBytes, st.TrafficUpBytes);
                 }
 
-                if (_trayIcon != null && _lastTrayMode != "on")
+                bool highPing = (st.LatencyMs >= 1000);
+                string desiredTrayMode = highPing ? "on_warn" : "on";
+                string hotkeySuffix = _hotkeyEnabled ? " (Ctrl+Alt+V)" : "";
+                string desiredToggleText = "Выключить VPN" + hotkeySuffix;
+                string desiredTip = highPing
+                    ? string.Format("UnityMesh VPN \u2022 Медленно ({0} мс)", st.LatencyMs)
+                    : ((st.LatencyMs > 0)
+                        ? string.Format("UnityMesh VPN \u2022 Подкл. ({0} мс)", st.LatencyMs)
+                        : ("UnityMesh VPN \u2022 Подкл. (" + _nodeLabel + ")"));
+                if (desiredTip.Length > 63) desiredTip = desiredTip.Substring(0, 63);
+
+                if (_trayIcon != null)
                 {
-                    _lastTrayMode = "on";
-                    _trayIcon.Icon = _icoOn;
-                    _trayIcon.Text = "UnityMesh VPN \u2014 Подключено (" + _nodeLabel + ")";
-                    _trayToggleItem.Enabled = true;
-                    _trayToggleItem.Text = "Выключить VPN";
-                    _trayReconnectItem.Enabled = true;
+                    if (_lastTrayMode != desiredTrayMode)
+                    {
+                        _lastTrayMode = desiredTrayMode;
+                        _trayIcon.Icon = highPing ? _icoWarn : _icoOn;
+                        _trayToggleItem.Enabled = true;
+                        _trayReconnectItem.Enabled = true;
+                    }
+                    if (_trayToggleItem.Text != desiredToggleText) _trayToggleItem.Text = desiredToggleText;
+                    if (_lastTrayTooltip != desiredTip)
+                    {
+                        _lastTrayTooltip = desiredTip;
+                        _trayIcon.Text = desiredTip;
+                    }
                 }
             }
             else
             {
+                ResetTrafficDisplay();
                 if (_lastHeroVisualState != "off")
                 {
                     _lastHeroVisualState = "off";
@@ -4162,14 +4606,20 @@ namespace UnityMeshVPNApp
                 if (_pingText.Text != "\u2014") _pingText.Text = "\u2014";
                 if (!object.ReferenceEquals(_pingText.Foreground, dashFg)) _pingText.Foreground = dashFg;
 
-                if (_trayIcon != null && _lastTrayMode != "off")
+                string hotkeySuffixOff = _hotkeyEnabled ? " (Ctrl+Alt+V)" : "";
+                string desiredOffText = "Включить VPN" + hotkeySuffixOff;
+                if (_trayIcon != null)
                 {
-                    _lastTrayMode = "off";
-                    _trayIcon.Icon = _icoOff;
-                    _trayIcon.Text = "UnityMesh VPN \u2014 Отключено";
-                    _trayToggleItem.Enabled = true;
-                    _trayToggleItem.Text = "Включить VPN";
-                    _trayReconnectItem.Enabled = true;
+                    if (_lastTrayMode != "off")
+                    {
+                        _lastTrayMode = "off";
+                        _trayIcon.Icon = _icoOff;
+                        _lastTrayTooltip = "UnityMesh VPN \u2014 Отключено";
+                        _trayIcon.Text = _lastTrayTooltip;
+                        _trayToggleItem.Enabled = true;
+                        _trayReconnectItem.Enabled = true;
+                    }
+                    if (_trayToggleItem.Text != desiredOffText) _trayToggleItem.Text = desiredOffText;
                 }
             }
 
@@ -4196,6 +4646,56 @@ namespace UnityMeshVPNApp
             if (!object.ReferenceEquals(border.Background, bg)) border.Background = bg;
             WpfBrush fg = BrushFromHex(fgHex);
             if (!object.ReferenceEquals(text.Foreground, fg)) text.Foreground = fg;
+        }
+
+        private void ResetTrafficDisplay()
+        {
+            _hasPrevTrafficSample = false;
+            _prevDownBytes = 0;
+            _prevUpBytes = 0;
+            _prevTrafficSampleTicks = 0;
+            if (_trafficSpeedText != null)
+            {
+                string zeroSpd = "\u2193 0 Кбит/с  \u2022  \u2191 0 Кбит/с";
+                if (_trafficSpeedText.Text != zeroSpd) _trafficSpeedText.Text = zeroSpd;
+                WpfBrush muted = BrushFromHex("#64748B");
+                if (!object.ReferenceEquals(_trafficSpeedText.Foreground, muted)) _trafficSpeedText.Foreground = muted;
+            }
+            if (_trafficTotalText != null && _trafficTotalText.Text != "0 МБ")
+            {
+                _trafficTotalText.Text = "0 МБ";
+            }
+        }
+
+        private void UpdateTrafficDisplay(long downBytes, long upBytes)
+        {
+            if (_trafficSpeedText == null || _trafficTotalText == null) return;
+            if (downBytes < 0 || upBytes < 0) return;
+
+            long nowTicks = DateTime.UtcNow.Ticks;
+            double downBps = 0.0;
+            double upBps = 0.0;
+            if (_hasPrevTrafficSample && downBytes >= _prevDownBytes && upBytes >= _prevUpBytes)
+            {
+                double dt = (nowTicks - _prevTrafficSampleTicks) / 10000000.0;
+                if (dt >= 0.25)
+                {
+                    downBps = (downBytes - _prevDownBytes) / dt;
+                    upBps = (upBytes - _prevUpBytes) / dt;
+                }
+            }
+            _hasPrevTrafficSample = true;
+            _prevDownBytes = downBytes;
+            _prevUpBytes = upBytes;
+            _prevTrafficSampleTicks = nowTicks;
+
+            string spdStr = string.Format("\u2193 {0}  \u2022  \u2191 {1}", FormatSpeed(downBps), FormatSpeed(upBps));
+            if (_trafficSpeedText.Text != spdStr) _trafficSpeedText.Text = spdStr;
+            WpfBrush spdFg = ((downBps + upBps) > 4096.0) ? BrushFromHex("#38BDF8") : BrushFromHex("#CBD5E1");
+            if (!object.ReferenceEquals(_trafficSpeedText.Foreground, spdFg)) _trafficSpeedText.Foreground = spdFg;
+
+            string totStr = FormatBytes(downBytes + upBytes);
+            if (_trafficTotalText.Text != totStr) _trafficTotalText.Text = totStr;
         }
 
         private static string FormatUptime(int totalSec)
@@ -4294,6 +4794,17 @@ namespace UnityMeshVPNApp
 
         private void ToggleVpnFromMenu()
         {
+            PowerButton_Click(this, new RoutedEventArgs());
+        }
+
+        private void ToggleVpnFromTrayOrHotkey()
+        {
+            if (_actionInFlight || _lastStatus == null || !_lastStatus.Online) return;
+            if (!IsWindowActivelyShown() && _trayIcon != null)
+            {
+                string tip = _lastStatus.VpnEnabled ? "Выключаем UnityMesh VPN..." : "Подключаем UnityMesh VPN...";
+                _trayIcon.ShowBalloonTip(1500, "UnityMesh VPN", tip, WinForms.ToolTipIcon.Info);
+            }
             PowerButton_Click(this, new RoutedEventArgs());
         }
 
@@ -4778,7 +5289,7 @@ namespace UnityMeshVPNApp
 
         private void LaunchUpdater()
         {
-            if (_updateCheckInFlight) return;
+            if (_updateCheckInFlight || _silentUpdateInFlight) return;
             try
             {
                 string updaterPs1 = GetUpdaterPs1Path();
@@ -4789,14 +5300,7 @@ namespace UnityMeshVPNApp
                         long nowTicks = DateTime.UtcNow.Ticks;
                         if ((nowTicks - _lastUpdaterLaunchTicks) < 100000000L) return;
                         _lastUpdaterLaunchTicks = nowTicks;
-                        _diagText.Text = "Запускаем быстрое обновление до v" + _availableUpdateVer + "...";
-                        _diagText.Foreground = BrushFromHex("#38BDF8");
-                        ProcessStartInfo psiFast = new ProcessStartInfo();
-                        psiFast.FileName = "powershell.exe";
-                        psiFast.Arguments = "-NoProfile -ExecutionPolicy Bypass -File \"" + updaterPs1 + "\" -Force";
-                        psiFast.WorkingDirectory = System.IO.Path.GetDirectoryName(updaterPs1);
-                        psiFast.UseShellExecute = true;
-                        using (Process pf = Process.Start(psiFast)) { }
+                        StartSilentUpdater(updaterPs1, _availableUpdateVer);
                         return;
                     }
 
@@ -4840,22 +5344,7 @@ namespace UnityMeshVPNApp
                             else if (kind == "UPDATE_AVAILABLE")
                             {
                                 SetAvailableUpdateBadge(remoteVer);
-                                _diagText.Text = "Доступна версия v" + remoteVer + " (текущая v" + localVer + ") \u2014 запускаем обновление...";
-                                _diagText.Foreground = BrushFromHex("#38BDF8");
-                                try
-                                {
-                                    ProcessStartInfo psiRun = new ProcessStartInfo();
-                                    psiRun.FileName = "powershell.exe";
-                                    psiRun.Arguments = "-NoProfile -ExecutionPolicy Bypass -File \"" + updaterPs1 + "\" -Force";
-                                    psiRun.WorkingDirectory = System.IO.Path.GetDirectoryName(updaterPs1);
-                                    psiRun.UseShellExecute = true;
-                                    Process.Start(psiRun);
-                                }
-                                catch (Exception ex)
-                                {
-                                    _diagText.Text = "Ошибка запуска обновления: " + ex.Message;
-                                    _diagText.Foreground = BrushFromHex("#F87171");
-                                }
+                                StartSilentUpdater(updaterPs1, remoteVer);
                             }
                             else if (kind == "NO_TOKEN")
                             {
@@ -4896,6 +5385,107 @@ namespace UnityMeshVPNApp
                 _diagText.Text = "Ошибка запуска обновления: " + ex.Message;
                 _diagText.Foreground = BrushFromHex("#F87171");
             }
+        }
+
+        private void StartSilentUpdater(string updaterPs1, string targetVer)
+        {
+            if (_silentUpdateInFlight) return;
+            _silentUpdateInFlight = true;
+            _updateBtn.IsEnabled = false;
+            string hdrVer = string.IsNullOrEmpty(targetVer) ? "" : (" до v" + targetVer);
+            if (_updateProgressCard != null) _updateProgressCard.Visibility = Visibility.Visible;
+            if (_updateProgressBar != null) _updateProgressBar.Value = 8;
+            if (_updateProgressText != null) _updateProgressText.Text = "Подготовка обновления" + hdrVer + "...";
+            _diagText.Text = "Тихое обновление" + hdrVer + "...";
+            _diagText.Foreground = BrushFromHex("#38BDF8");
+
+            Task.Factory.StartNew(delegate()
+            {
+                string lastErr = "";
+                string doneVer = "";
+                int exitCode = -1;
+                try
+                {
+                    ProcessStartInfo psi = new ProcessStartInfo();
+                    psi.FileName = "powershell.exe";
+                    psi.Arguments = "-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File \"" + updaterPs1 + "\" -Force -NoPause -Silent";
+                    psi.WorkingDirectory = System.IO.Path.GetDirectoryName(updaterPs1);
+                    psi.UseShellExecute = false;
+                    psi.CreateNoWindow = true;
+                    psi.RedirectStandardOutput = true;
+                    psi.RedirectStandardError = true;
+                    psi.StandardOutputEncoding = Encoding.UTF8;
+                    psi.StandardErrorEncoding = Encoding.UTF8;
+
+                    using (Process p = new Process())
+                    {
+                        p.StartInfo = psi;
+                        p.OutputDataReceived += delegate(object s, DataReceivedEventArgs ev)
+                        {
+                            if (string.IsNullOrEmpty(ev.Data)) return;
+                            string line = ev.Data.Trim();
+                            if (line.StartsWith("UM_PROGRESS|", StringComparison.Ordinal))
+                            {
+                                string[] parts = line.Split(new char[] { '|' }, 3);
+                                int pct = 0;
+                                if (parts.Length > 1) int.TryParse(parts[1], out pct);
+                                string msg = (parts.Length > 2) ? parts[2] : "Обновление...";
+                                this.Dispatcher.BeginInvoke(new Action(delegate()
+                                {
+                                    if (_allowClose) return;
+                                    if (_updateProgressBar != null) _updateProgressBar.Value = Math.Max(0, Math.Min(100, pct));
+                                    if (_updateProgressText != null) _updateProgressText.Text = msg;
+                                    _diagText.Text = msg;
+                                    _diagText.Foreground = BrushFromHex("#38BDF8");
+                                }));
+                            }
+                            else if (line.StartsWith("UM_ERROR|", StringComparison.Ordinal))
+                            {
+                                lastErr = line.Substring(9).Trim();
+                            }
+                            else if (line.StartsWith("UM_DONE|", StringComparison.Ordinal))
+                            {
+                                doneVer = line.Substring(8).Trim();
+                            }
+                        };
+                        p.ErrorDataReceived += delegate(object s, DataReceivedEventArgs ev) { };
+                        p.Start();
+                        p.BeginOutputReadLine();
+                        p.BeginErrorReadLine();
+                        p.WaitForExit();
+                        exitCode = p.ExitCode;
+                    }
+                }
+                catch (Exception ex)
+                {
+                    lastErr = ex.Message;
+                }
+
+                this.Dispatcher.BeginInvoke(new Action(delegate()
+                {
+                    _silentUpdateInFlight = false;
+                    if (_allowClose) return;
+                    _updateBtn.IsEnabled = true;
+                    if (exitCode == 0 || !string.IsNullOrEmpty(doneVer))
+                    {
+                        if (_updateProgressBar != null) _updateProgressBar.Value = 100;
+                        if (_updateProgressText != null) _updateProgressText.Text = "Обновлено до v" + (string.IsNullOrEmpty(doneVer) ? targetVer : doneVer);
+                        SetAvailableUpdateBadge("");
+                        _diagText.Text = "Обновление завершено";
+                        _diagText.Foreground = BrushFromHex("#4ADE80");
+                        if (!IsWindowActivelyShown() && _trayIcon != null)
+                        {
+                            _trayIcon.ShowBalloonTip(3000, "UnityMesh VPN", "Обновление успешно установлено", WinForms.ToolTipIcon.Info);
+                        }
+                    }
+                    else
+                    {
+                        if (_updateProgressCard != null) _updateProgressCard.Visibility = Visibility.Collapsed;
+                        _diagText.Text = string.IsNullOrEmpty(lastErr) ? "Не удалось установить обновление" : ("Ошибка обновления: " + lastErr);
+                        _diagText.Foreground = BrushFromHex("#F87171");
+                    }
+                }));
+            });
         }
 
         private static string ReadLogTailSafe(string path, int maxLines)
@@ -5126,6 +5716,29 @@ namespace UnityMeshVPNApp
             SaveUiSettings();
         }
 
+        private void SwHotkey_Changed(object sender, RoutedEventArgs e)
+        {
+            if (_updatingUi) return;
+            _hotkeyEnabled = (_swHotkey.IsChecked == true);
+            SaveUiSettings();
+            SyncGlobalHotkey();
+            if (_hotkeyEnabled && !_hotkeyRegistered)
+            {
+                _diagText.Text = "Ctrl+Alt+V занято другой программой";
+                _diagText.Foreground = BrushFromHex("#FBBF24");
+            }
+            else if (_hotkeyEnabled)
+            {
+                _diagText.Text = "Горячая клавиша Ctrl+Alt+V включена";
+                _diagText.Foreground = BrushFromHex("#4ADE80");
+            }
+            else
+            {
+                _diagText.Text = "Горячая клавиша Ctrl+Alt+V отключена";
+                _diagText.Foreground = BrushFromHex("#94A3B8");
+            }
+        }
+
         private static bool IsRegistryAutostartEnabled()
         {
             try
@@ -5211,20 +5824,29 @@ namespace UnityMeshVPNApp
                     string json = File.ReadAllText(UiSettingsPath, Encoding.UTF8);
                     JavaScriptSerializer ser = new JavaScriptSerializer();
                     Dictionary<string, object> d = ser.Deserialize<Dictionary<string, object>>(json);
-                    if (d != null && d.ContainsKey("minimize_to_tray"))
+                    if (d != null)
                     {
-                        _minimizeToTray = GetBool(d, "minimize_to_tray");
+                        if (d.ContainsKey("minimize_to_tray")) _minimizeToTray = GetBool(d, "minimize_to_tray");
+                        if (d.ContainsKey("hotkey_enabled")) _hotkeyEnabled = GetBool(d, "hotkey_enabled");
                     }
                 }
             }
-            catch { _minimizeToTray = true; }
+            catch
+            {
+                _minimizeToTray = true;
+                _hotkeyEnabled = true;
+            }
         }
 
         private void SaveUiSettings()
         {
             try
             {
-                string json = string.Format("{{\r\n  \"minimize_to_tray\": {0}\r\n}}\r\n", _minimizeToTray ? "true" : "false");
+                string json = string.Format(
+                    "{{\r\n  \"minimize_to_tray\": {0},\r\n  \"hotkey_enabled\": {1}\r\n}}\r\n",
+                    _minimizeToTray ? "true" : "false",
+                    _hotkeyEnabled ? "true" : "false"
+                );
                 File.WriteAllText(UiSettingsPath, json, new UTF8Encoding(false));
             }
             catch { }
