@@ -497,7 +497,11 @@ function Invoke-IncrementalUpdate([string]$token) {
             Remove-Item -LiteralPath $workDir -Recurse -Force -ErrorAction SilentlyContinue
             $exePath = Join-Path $baseDir "UnityMeshVPN.exe"
             if (Test-Path -LiteralPath $exePath) {
-                Start-Process explorer.exe -ArgumentList $exePath
+                try {
+                    Start-Process -FilePath $exePath -WorkingDirectory $baseDir | Out-Null
+                } catch {
+                    try { Start-Process explorer.exe -ArgumentList $exePath | Out-Null } catch {}
+                }
             }
             $installedVer = Get-LocalVersion
             try {
@@ -530,8 +534,11 @@ function Invoke-IncrementalUpdate([string]$token) {
         $admScript = Join-Path $stageDir "install-laptop-admin.ps1"
         $uacExit = 1
         try {
-            $p = Start-Process -FilePath "powershell.exe" -Verb RunAs -Wait -PassThru -ArgumentList ('-NoProfile -ExecutionPolicy Bypass -File "' + $admScript + '"')
-            $uacExit = $p.ExitCode
+            $p = Start-Process -FilePath "powershell.exe" -Verb RunAs -PassThru -ArgumentList ('-NoProfile -ExecutionPolicy Bypass -File "' + $admScript + '"')
+            if ($p) {
+                $p.WaitForExit()
+                $uacExit = $p.ExitCode
+            }
         } catch {
             Write-Host "[ОШИБКА] Не удалось запросить права администратора: $_" -ForegroundColor Red
             $uacExit = 1

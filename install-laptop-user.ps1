@@ -80,8 +80,13 @@ try {
 }
 
 try {
-    Start-Process explorer.exe -ArgumentList $exePath
+    Start-Process -FilePath $exePath -WorkingDirectory $targetDir | Out-Null
     Write-Output "Launched UnityMesh VPN GUI."
 } catch {
-    Write-Warning "Failed to launch UnityMeshVPN.exe: $_"
+    try {
+        Start-Process explorer.exe -ArgumentList $exePath | Out-Null
+        Write-Output "Launched UnityMesh VPN GUI via explorer."
+    } catch {
+        Write-Warning "Failed to launch UnityMeshVPN.exe: $_"
+    }
 }

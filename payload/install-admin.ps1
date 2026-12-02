@@ -256,7 +256,19 @@ if (-not $daemonSpawned) {
     Stop-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
     Write-InstallLog "Task Scheduler deferred/blocked start (state=$tState, lastResult=$tRes, e.g. Windows Energy Saver); launching elevated daemon directly..."
     try {
-        Start-Process -FilePath $psExe -ArgumentList $daemonArgs -WorkingDirectory $base -WindowStyle Hidden | Out-Null
+        $launchedDetached = $false
+        try {
+            $startup = ([wmiclass]"Win32_ProcessStartup").CreateInstance()
+            $startup.ShowWindow = [uint16]0
+            $wmiRes = ([wmiclass]"Win32_Process").Create(("`"$psExe`" $daemonArgs"), $base, $startup)
+            if ($wmiRes -and $wmiRes.ReturnValue -eq 0) {
+                $launchedDetached = $true
+                Write-InstallLog "Launched detached elevated daemon via WMI (PID=$($wmiRes.ProcessId))."
+            }
+        } catch {}
+        if (-not $launchedDetached) {
+            Start-Process -FilePath $psExe -ArgumentList $daemonArgs -WorkingDirectory $base -WindowStyle Hidden | Out-Null
+        }
     } catch {
         Write-InstallLog "ERROR launching elevated daemon directly: $_"
     }
