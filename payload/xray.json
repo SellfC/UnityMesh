@@ -30,10 +30,11 @@
         "vnext": [
           {
             "address": "77.232.143.169",
-            "port": 8443,
+            "port": 443,
             "users": [
               {
                 "id": "ca7c52f0-0c25-411c-ab68-0fd32574fcd8",
+                "flow": "xtls-rprx-vision",
                 "encryption": "none"
               }
             ]
@@ -41,37 +42,15 @@
         ]
       },
       "streamSettings": {
-        "network": "xhttp",
-        "xhttpSettings": {
-          "path": "/cdn/v2/stream",
-          "mode": "auto"
-        },
+        "network": "tcp",
         "security": "reality",
         "realitySettings": {
-          "fingerprint": "safari",
-          "serverName": "www.kone.com",
+          "fingerprint": "chrome",
+          "serverName": "unitymesh.bond",
           "publicKey": "HHHsCFyCdaqXXj-6DN2anrCyP3Q1IfbfL40KyCoJ8xc",
           "shortId": "08563587d32e5a28",
           "spiderX": "/"
         }
-      }
-    },
-    {
-      "tag": "http-hop",
-      "protocol": "http",
-      "settings": {
-        "servers": [
-          {
-            "address": "77.232.143.169",
-            "port": 31280,
-            "users": [
-              {
-                "user": "pxuser",
-                "pass": "3pxIdWIN778WEQrY"
-              }
-            ]
-          }
-        ]
       }
     },
     {

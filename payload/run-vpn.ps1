@@ -238,16 +238,19 @@ function New-DefaultApps([bool]$discordEnabled) {
 }
 
 $script:vpnProfiles = @(
-    @{ id = "xhttp-8443";  label = "XHTTP :8443";            port = 8443;  network = "xhttp";      sni = "www.kone.com";   flow = "" },
-    @{ id = "hop-31280";   label = "Relay :31280 -> :443";   port = 31280; network = "hop_vision"; sni = "unitymesh.bond"; flow = "xtls-rprx-vision" }
+    @{ id = "xhttp-443";   label = "XHTTP :443 (TLS)";        port = 443;  network = "xhttp_tls"; sni = "unitymesh.bond";          flow = "" },
+    @{ id = "vision-443";  label = "Vision :443 (Reality)";   port = 443;  network = "vision";    sni = "unitymesh.bond";          flow = "xtls-rprx-vision" },
+    @{ id = "xhttp-8443";  label = "XHTTP :8443 (Резерв)";    port = 8443; network = "xhttp";     sni = "guesswho.unitymesh.bond"; flow = "" },
+    @{ id = "mobile-2083"; label = "Mobile :2083 (Обход БС)"; port = 2083; network = "vision";    sni = "ya.ru";                   flow = "xtls-rprx-vision" }
 )
 
 $script:state = [ordered]@{
     autostart_vpn         = $true
     discord_tun_enabled   = $true
     bypass_ru             = $true
-    active_profile        = "xhttp-8443"
+    active_profile        = "xhttp-443"
     preferred_profile     = "auto"
+    profile_epoch         = 2
     apps                  = (New-DefaultApps $true)
     ignored_exes          = @()
     custom_direct_domains = @()
@@ -351,7 +354,8 @@ function Save-State {
         $custDirectArr = if ($script:state.custom_direct_domains) { [string[]]@($script:state.custom_direct_domains) } else { [string[]]@() }
         $custProxyArr = if ($script:state.custom_proxy_domains) { [string[]]@($script:state.custom_proxy_domains) } else { [string[]]@() }
         $netProfJson = Format-JsonStringMap $script:state.network_profiles
-        $json = '{{"autostart_vpn":{0},"discord_tun_enabled":{1},"bypass_ru":{2},"active_profile":"{3}","preferred_profile":"{4}","apps":{5},"ignored_exes":{6},"custom_direct_domains":{7},"custom_proxy_domains":{8},"network_profiles":{9}}}' -f `
+        $profEpoch = if ($script:state.profile_epoch) { [int]$script:state.profile_epoch } else { 2 }
+        $json = '{{"autostart_vpn":{0},"discord_tun_enabled":{1},"bypass_ru":{2},"active_profile":"{3}","preferred_profile":"{4}","profile_epoch":{10},"apps":{5},"ignored_exes":{6},"custom_direct_domains":{7},"custom_proxy_domains":{8},"network_profiles":{9}}}' -f `
             (& $b ([bool]$script:state.autostart_vpn)),
             (& $b ([bool]$script:state.discord_tun_enabled)),
             (& $b ([bool]$script:state.bypass_ru)),
@@ -361,7 +365,8 @@ function Save-State {
             (Format-JsonStringArray $ignoredArr),
             (Format-JsonStringArray $custDirectArr),
             (Format-JsonStringArray $custProxyArr),
-            $netProfJson
+            $netProfJson,
+            $profEpoch
         [System.IO.File]::WriteAllText($statePath, $json, $utf8NoBom)
     } catch {
         Write-DaemonLog "ERROR: Failed to save state.json: $_"
@@ -590,8 +595,9 @@ function Load-State {
     $needsSave = $false
     $discFlag = $true
     $script:state.bypass_ru = $true
-    $script:state.active_profile = "hop-31280"
+    $script:state.active_profile = "xhttp-443"
     $script:state.preferred_profile = "auto"
+    $script:state.profile_epoch = 2
     $script:state.ignored_exes = @()
     $script:state.custom_direct_domains = @()
     $script:state.custom_proxy_domains = @()
@@ -610,40 +616,55 @@ function Load-State {
             } else {
                 $needsSave = $true
             }
-            if ($null -ne $obj.preferred_profile -and -not [string]::IsNullOrWhiteSpace([string]$obj.preferred_profile)) {
-                $candPref = ([string]$obj.preferred_profile).Trim()
-                if ($candPref -eq "auto") {
-                    $script:state.preferred_profile = "auto"
-                } else {
-                    $validPref = $false
-                    foreach ($p in $script:vpnProfiles) {
-                        if ($p.id -eq $candPref) { $validPref = $true; break }
-                    }
-                    if ($validPref) {
-                        $script:state.preferred_profile = $candPref
-                        $script:state.active_profile = $candPref
-                    } else {
-                        $needsSave = $true
-                    }
-                }
-            } else {
+            $loadedEpoch = if ($null -ne $obj.profile_epoch) { [int]$obj.profile_epoch } else { 0 }
+            $migratingEpoch = ($loadedEpoch -lt 2)
+            $script:state.profile_epoch = 2
+            if ($migratingEpoch) {
                 $needsSave = $true
-            }
-            if ($null -ne $obj.active_profile -and -not [string]::IsNullOrWhiteSpace([string]$obj.active_profile)) {
-                $candProf = ([string]$obj.active_profile).Trim()
-                $validProf = $false
-                foreach ($p in $script:vpnProfiles) {
-                    if ($p.id -eq $candProf) { $validProf = $true; break }
+                $script:state.preferred_profile = "auto"
+                $candOldActive = if ($null -ne $obj.active_profile) { ([string]$obj.active_profile).Trim() } else { "" }
+                if ($candOldActive -in @("xhttp-443", "vision-443")) {
+                    $script:state.active_profile = $candOldActive
+                } else {
+                    $script:state.active_profile = "xhttp-443"
                 }
-                if ($validProf) {
-                    if ($script:state.preferred_profile -eq "auto") {
-                        $script:state.active_profile = $candProf
+                Write-DaemonLog "Migrated state.json to profile_epoch=2 (preferred_profile -> auto, active_profile -> $($script:state.active_profile))"
+            } else {
+                if ($null -ne $obj.preferred_profile -and -not [string]::IsNullOrWhiteSpace([string]$obj.preferred_profile)) {
+                    $candPref = ([string]$obj.preferred_profile).Trim()
+                    if ($candPref -eq "auto") {
+                        $script:state.preferred_profile = "auto"
+                    } else {
+                        $validPref = $false
+                        foreach ($p in $script:vpnProfiles) {
+                            if ($p.id -eq $candPref) { $validPref = $true; break }
+                        }
+                        if ($validPref) {
+                            $script:state.preferred_profile = $candPref
+                            $script:state.active_profile = $candPref
+                        } else {
+                            $needsSave = $true
+                        }
                     }
                 } else {
                     $needsSave = $true
                 }
-            } else {
-                $needsSave = $true
+                if ($null -ne $obj.active_profile -and -not [string]::IsNullOrWhiteSpace([string]$obj.active_profile)) {
+                    $candProf = ([string]$obj.active_profile).Trim()
+                    $validProf = $false
+                    foreach ($p in $script:vpnProfiles) {
+                        if ($p.id -eq $candProf) { $validProf = $true; break }
+                    }
+                    if ($validProf) {
+                        if ($script:state.preferred_profile -eq "auto") {
+                            $script:state.active_profile = $candProf
+                        }
+                    } else {
+                        $needsSave = $true
+                    }
+                } else {
+                    $needsSave = $true
+                }
             }
             if ($null -ne $obj.ignored_exes) {
                 $ign = @()
@@ -666,14 +687,20 @@ function Load-State {
                 foreach ($prop in $obj.network_profiles.PSObject.Properties) {
                     $nk = ([string]$prop.Name).Trim()
                     $nv = ([string]$prop.Value).Trim()
-                    if ([string]::IsNullOrWhiteSpace($nk) -or [string]::IsNullOrWhiteSpace($nv)) { continue }
+                    if ([string]::IsNullOrWhiteSpace($nk) -or [string]::IsNullOrWhiteSpace($nv)) { $needsSave = $true; continue }
                     $validNv = $false
-                    foreach ($p in $script:vpnProfiles) {
-                        if ($p.id -eq $nv) { $validNv = $true; break }
+                    if ($migratingEpoch) {
+                        $validNv = ($nv -in @("xhttp-443", "vision-443"))
+                    } else {
+                        foreach ($p in $script:vpnProfiles) {
+                            if ($p.id -eq $nv) { $validNv = $true; break }
+                        }
                     }
                     if ($validNv) {
                         $loadedNetProfs[$nk] = $nv
                         if ($loadedNetProfs.Count -ge 20) { break }
+                    } else {
+                        $needsSave = $true
                     }
                 }
                 $script:state.network_profiles = $loadedNetProfs
@@ -2071,20 +2098,23 @@ function Build-XrayOutboundsForProfile($prof) {
     $xh = $st.xhttpSettings
     $rl = $st.realitySettings
 
-    $fp = if ($rl.fingerprint) { [string]$rl.fingerprint } else { "safari" }
-    $hopOb = $baseObj.outbounds | Where-Object { $_.tag -eq "http-hop" } | Select-Object -First 1
-    if ($prof.network -eq "hop_vision" -and $null -eq $hopOb) {
-        $fallbackProf = $script:vpnProfiles | Where-Object { $_.id -eq "xhttp-8443" } | Select-Object -First 1
-        if ($null -eq $fallbackProf) { $fallbackProf = $script:vpnProfiles[0] }
-        $prof = $fallbackProf
-    }
+    $fp = if ($rl -and $rl.fingerprint) { [string]$rl.fingerprint } else { "chrome" }
+    $xhPath = if ($xh -and $xh.path) { [string]$xh.path } else { "/cdn/v2/stream" }
+    $xhMode = if ($xh -and $xh.mode) { [string]$xh.mode } else { "auto" }
 
     $srvHost = [string]$vn.address
     $srvPort = [int]$prof.port
 
-    if ($prof.network -eq "xhttp") {
-        $xhPath = if ($xh -and $xh.path) { [string]$xh.path } else { "/cdn/v2/stream" }
-        $xhMode = if ($xh -and $xh.mode) { [string]$xh.mode } else { "auto" }
+    if ($prof.network -eq "xhttp_tls") {
+        $outboundsJson = '[{{"tag":"proxy","protocol":"vless","settings":{{"vnext":[{{"address":"{0}","port":{1},"users":[{{"id":"{2}","encryption":"none"}}]}}]}},"streamSettings":{{"network":"xhttp","xhttpSettings":{{"path":"{3}","mode":"{4}"}},"security":"tls","tlsSettings":{{"serverName":"{5}","fingerprint":"{6}","alpn":["h2"]}},"sockopt":{{"tcpKeepAliveIdle":15,"tcpKeepAliveInterval":5,"tcpNoDelay":true}}}}}},{{"tag":"direct","protocol":"freedom"}}]' -f `
+            (Escape-JsonAscii $vn.address),
+            ([int]$prof.port),
+            (Escape-JsonAscii $u.id),
+            (Escape-JsonAscii $xhPath),
+            (Escape-JsonAscii $xhMode),
+            (Escape-JsonAscii $prof.sni),
+            (Escape-JsonAscii $fp)
+    } elseif ($prof.network -eq "xhttp") {
         $outboundsJson = '[{{"tag":"proxy","protocol":"vless","settings":{{"vnext":[{{"address":"{0}","port":{1},"users":[{{"id":"{2}","encryption":"none"}}]}}]}},"streamSettings":{{"network":"xhttp","xhttpSettings":{{"path":"{3}","mode":"{4}"}},"security":"reality","realitySettings":{{"fingerprint":"{5}","serverName":"{6}","publicKey":"{7}","shortId":"{8}","spiderX":"{9}"}},"sockopt":{{"tcpKeepAliveIdle":15,"tcpKeepAliveInterval":5,"tcpNoDelay":true}}}}}},{{"tag":"direct","protocol":"freedom"}}]' -f `
             (Escape-JsonAscii $vn.address),
             ([int]$prof.port),
@@ -2096,27 +2126,6 @@ function Build-XrayOutboundsForProfile($prof) {
             (Escape-JsonAscii $rl.publicKey),
             (Escape-JsonAscii $rl.shortId),
             (Escape-JsonAscii $rl.spiderX)
-    } elseif ($prof.network -eq "hop_vision") {
-        $hopSrv = $hopOb.settings.servers[0]
-        $hopUsr = if ($hopSrv.users -and $hopSrv.users.Count -gt 0) { $hopSrv.users[0] } else { $null }
-        $srvHost = [string]$hopSrv.address
-        $srvPort = [int]$hopSrv.port
-        $hopUsersJson = if ($hopUsr) {
-            ',"users":[{{"user":"{0}","pass":"{1}"}}]' -f (Escape-JsonAscii ([string]$hopUsr.user)), (Escape-JsonAscii ([string]$hopUsr.pass))
-        } else { "" }
-        $flowStr = if ($prof.flow) { [string]$prof.flow } else { "xtls-rprx-vision" }
-        $outboundsJson = '[{{"tag":"proxy","protocol":"vless","settings":{{"vnext":[{{"address":"{0}","port":443,"users":[{{"id":"{1}","encryption":"none","flow":"{2}"}}]}}]}},"streamSettings":{{"network":"tcp","security":"reality","realitySettings":{{"fingerprint":"{3}","serverName":"{4}","publicKey":"{5}","shortId":"{6}","spiderX":"{7}"}},"sockopt":{{"dialerProxy":"http-hop","tcpKeepAliveIdle":15,"tcpKeepAliveInterval":5,"tcpNoDelay":true}}}}}},{{"tag":"http-hop","protocol":"http","settings":{{"servers":[{{"address":"{8}","port":{9}{10}}}]}},"streamSettings":{{"sockopt":{{"tcpKeepAliveIdle":15,"tcpKeepAliveInterval":5,"tcpNoDelay":true}}}}}},{{"tag":"direct","protocol":"freedom"}}]' -f `
-            (Escape-JsonAscii $prof.sni),
-            (Escape-JsonAscii $u.id),
-            (Escape-JsonAscii $flowStr),
-            (Escape-JsonAscii $fp),
-            (Escape-JsonAscii $prof.sni),
-            (Escape-JsonAscii $rl.publicKey),
-            (Escape-JsonAscii $rl.shortId),
-            (Escape-JsonAscii $rl.spiderX),
-            (Escape-JsonAscii ([string]$hopSrv.address)),
-            ([int]$hopSrv.port),
-            $hopUsersJson
     } else {
         $flowStr = if ($prof.flow) { [string]$prof.flow } else { "xtls-rprx-vision" }
         $outboundsJson = '[{{"tag":"proxy","protocol":"vless","settings":{{"vnext":[{{"address":"{0}","port":{1},"users":[{{"id":"{2}","encryption":"none","flow":"{3}"}}]}}]}},"streamSettings":{{"network":"tcp","security":"reality","realitySettings":{{"fingerprint":"{4}","serverName":"{5}","publicKey":"{6}","shortId":"{7}","spiderX":"{8}"}},"sockopt":{{"tcpKeepAliveIdle":15,"tcpKeepAliveInterval":5,"tcpNoDelay":true}}}}}},{{"tag":"direct","protocol":"freedom"}}]' -f `
@@ -2262,6 +2271,13 @@ function Test-ProfileLive($prof) {
     return $ok
 }
 
+function Get-ProfileTier($prof) {
+    if ($null -eq $prof) { return 3 }
+    if ($prof.id -eq "xhttp-443") { return 1 }
+    if ([int]$prof.port -eq 443) { return 2 }
+    return 3
+}
+
 function Select-FastestProfileParallel([array]$candidates, [int]$timeoutMs = 9000) {
     $validCands = @($candidates | Where-Object { $null -ne $_ })
     if ($validCands.Count -eq 0) { return $null }
@@ -2318,19 +2334,19 @@ function Select-FastestProfileParallel([array]$candidates, [int]$timeoutMs = 900
         if ($slots.Count -eq 0) { return $null }
 
         $deadline = (Get-Date).AddMilliseconds($timeoutMs)
-        $fallbackWin = $null
-        $graceUntil = [DateTime]::MaxValue
+        $bestPendingWin = $null
+        $graceUntil = $deadline
         while ((Get-Date) -lt $deadline -and $null -eq $winner) {
-            if ($null -ne $fallbackWin) {
-                $xhttpAlive = $false
+            if ($null -ne $bestPendingWin) {
+                $higherAlive = $false
                 foreach ($xs in $slots) {
-                    if ($xs.prof.id -eq "xhttp-8443" -and (-not $xs.failed) -and (-not $xs.done)) {
-                        $xhttpAlive = $true
+                    if ((-not $xs.failed) -and (-not $xs.done) -and ((Get-ProfileTier $xs.prof) -lt $bestPendingWin.tier)) {
+                        $higherAlive = $true
                         break
                     }
                 }
-                if ((-not $xhttpAlive) -or ((Get-Date) -ge $graceUntil)) {
-                    $winner = $fallbackWin
+                if ((-not $higherAlive) -or ((Get-Date) -ge $graceUntil)) {
+                    $winner = $bestPendingWin
                     break
                 }
             }
@@ -2367,29 +2383,33 @@ function Select-FastestProfileParallel([array]$candidates, [int]$timeoutMs = 900
                         if ($null -ne $resp) { $resp.Close() }
                         $rttMs = [int][Math]::Max(1, [Math]::Round(((Get-Date) - $s.reqAt).TotalMilliseconds))
                         $s.done = $true
-                        $resObj = @{ prof = $s.prof; rtt = $rttMs }
-                        if ($s.prof.id -eq "xhttp-8443") {
-                            if ($null -eq $fallbackWin -or $rttMs -le 1500) {
-                                $winner = $resObj
+                        $tier = Get-ProfileTier $s.prof
+                        $resObj = @{ prof = $s.prof; rtt = $rttMs; tier = $tier }
+
+                        $higherPending = $false
+                        foreach ($xs in $slots) {
+                            if ((-not $xs.failed) -and (-not $xs.done) -and ((Get-ProfileTier $xs.prof) -lt $tier)) {
+                                $higherPending = $true
                                 break
                             }
-                        } else {
-                            $xhttpPending = $false
-                            foreach ($xs in $slots) {
-                                if ($xs.prof.id -eq "xhttp-8443" -and (-not $xs.failed) -and (-not $xs.done)) {
-                                    $xhttpPending = $true
-                                    break
-                                }
+                        }
+
+                        if (-not $higherPending -and ($null -eq $bestPendingWin -or $tier -lt $bestPendingWin.tier -or $rttMs -le 1500)) {
+                            $winner = $resObj
+                            break
+                        }
+
+                        if ($rttMs -le 1500) {
+                            if ($null -eq $bestPendingWin -or $tier -lt $bestPendingWin.tier -or ($tier -eq $bestPendingWin.tier -and $rttMs -lt $bestPendingWin.rtt)) {
+                                $bestPendingWin = $resObj
                             }
-                            if ($xhttpPending -and $rttMs -le 1500) {
-                                if ($null -eq $fallbackWin) {
-                                    $fallbackWin = $resObj
-                                    $graceUntil = (Get-Date).AddMilliseconds(600)
-                                }
-                            } else {
-                                $winner = $resObj
-                                break
+                            $graceMs = if ($tier -eq 2) { 350 } else { 600 }
+                            $wantGrace = (Get-Date).AddMilliseconds($graceMs)
+                            if ($wantGrace -lt $graceUntil) {
+                                $graceUntil = $wantGrace
                             }
+                        } elseif ($null -eq $bestPendingWin -or $tier -lt $bestPendingWin.tier) {
+                            $bestPendingWin = $resObj
                         }
                     } catch {
                         $s.failed = $true
@@ -2399,8 +2419,8 @@ function Select-FastestProfileParallel([array]$candidates, [int]$timeoutMs = 900
             if ($null -ne $winner -or $activeCount -eq 0) { break }
             Start-Sleep -Milliseconds 50
         }
-        if ($null -eq $winner -and $null -ne $fallbackWin) {
-            $winner = $fallbackWin
+        if ($null -eq $winner -and $null -ne $bestPendingWin) {
+            $winner = $bestPendingWin
         }
     } catch {
     } finally {
@@ -2467,12 +2487,12 @@ function Select-WorkingProfile([string]$reason, [bool]$preferDifferent, [bool]$a
             if ($p.id -eq $pref) { $pinned = $p; break }
         }
         if ($null -ne $pinned) {
-            if ($script:state.active_profile -ne $pinned.id) {
-                $script:state.active_profile = $pinned.id
-                Save-State
-            }
             if (Test-ProfileLive $pinned) {
                 $script:lastProbeRttMs = $script:lastLiveProbeRttMs
+                if ($script:state.active_profile -ne $pinned.id) {
+                    $script:state.active_profile = $pinned.id
+                    Save-State
+                }
                 Write-DaemonLog "Verified pinned VPN profile ($($pinned.id)): $reason"
                 return $true
             }
@@ -2480,11 +2500,30 @@ function Select-WorkingProfile([string]$reason, [bool]$preferDifferent, [bool]$a
             if ($fpClock.has_net -and (Sync-SystemClockIfSkewed)) {
                 if (Test-ProfileLive $pinned) {
                     $script:lastProbeRttMs = $script:lastLiveProbeRttMs
+                    if ($script:state.active_profile -ne $pinned.id) {
+                        $script:state.active_profile = $pinned.id
+                        Save-State
+                    }
                     Write-DaemonLog "Verified pinned VPN profile ($($pinned.id)) after clock sync: $reason"
                     return $true
                 }
             }
-            Write-DaemonLog "WARNING: Pinned VPN profile ($($pinned.id)) failed probe ($reason); keeping pinned profile."
+            $altCands = @($script:vpnProfiles | Where-Object { $_.id -ne $pinned.id })
+            $altWin = Select-FastestProfileParallel $altCands 9000
+            if ($null -ne $altWin -and $null -ne $altWin.prof) {
+                $script:lastProbeRttMs = [int]$altWin.rtt
+                if ($script:state.active_profile -ne $altWin.prof.id) {
+                    $script:state.active_profile = $altWin.prof.id
+                    Save-State
+                }
+                Write-DaemonLog "WARNING: Pinned VPN profile ($($pinned.id)) failed probe ($reason); temporary emergency failover -> $($altWin.prof.id) ($($altWin.rtt)ms)"
+                return $true
+            }
+            if ($script:state.active_profile -ne $pinned.id) {
+                $script:state.active_profile = $pinned.id
+                Save-State
+            }
+            Write-DaemonLog "WARNING: Pinned VPN profile ($($pinned.id)) failed probe ($reason) and no emergency fallback succeeded; keeping pinned profile."
             return $false
         }
     }
@@ -2530,7 +2569,7 @@ function Select-WorkingProfile([string]$reason, [bool]$preferDifferent, [bool]$a
         }
     }
 
-    if (-not $preferDifferent -and $null -ne $memProf -and $memProf.id -eq "xhttp-8443") {
+    if (-not $preferDifferent -and $null -ne $memProf -and [int]$memProf.port -eq 443) {
         if (Test-ProfileLive $memProf) {
             $script:lastProbeRttMs = $script:lastLiveProbeRttMs
             if ($memProf.id -ne $cur.id) {
@@ -2915,8 +2954,9 @@ function Test-TcpPortFast([string]$targetHost, [int]$targetPort) {
 
 function Test-VpnServerReachable {
     if (Test-TcpPortFast $script:vpnServerHost $script:vpnServerPort) { return $true }
-    if ($script:vpnServerPort -ne 31280 -and (Test-TcpPortFast $script:vpnServerHost 31280)) { return $true }
-    if ($script:vpnServerPort -ne 443 -and (Test-TcpPortFast $script:vpnServerHost 443)) { return $true }
+    foreach ($p in @(443, 8443, 2083)) {
+        if ($script:vpnServerPort -ne $p -and (Test-TcpPortFast $script:vpnServerHost $p)) { return $true }
+    }
     return $false
 }
 
@@ -4093,9 +4133,18 @@ function Handle-ControlRequest($client) {
                 }
                 $script:state.preferred_profile = $reqProf
                 if ($reqProf -ne "auto") {
-                    $script:state.active_profile = $reqProf
                     Save-State
                     Write-DaemonLog "Pinned VPN profile -> $reqProf"
+                    if ($script:vpnEnabled) {
+                        $foundPin = Select-WorkingProfile "manual pin $reqProf" $false $true
+                        if (-not $foundPin -and $script:state.active_profile -ne $reqProf) {
+                            $script:state.active_profile = $reqProf
+                            Save-State
+                        }
+                    } else {
+                        $script:state.active_profile = $reqProf
+                        Save-State
+                    }
                 } else {
                     Save-State
                     Write-DaemonLog "VPN profile mode -> auto"

@@ -1615,7 +1615,7 @@ namespace UnityMeshVPNApp
         private long _prevTrafficSampleTicks;
         private bool _cachedRegAutostart;
         private string _vpnServerHost = "77.232.143.169";
-        private int _vpnServerPort = 8443;
+        private int _vpnServerPort = 443;
         private string _nodeLabel = "FI-Laptop";
         private string _appVersion = "";
         private volatile bool _updateCheckInFlight;
@@ -3269,8 +3269,10 @@ namespace UnityMeshVPNApp
 
         private static string FormatPreferredProfileShort(string pref)
         {
-            if (pref == "hop-31280") return "Relay :31280 \u25BE";
+            if (pref == "xhttp-443") return "XHTTP :443 \u25BE";
+            if (pref == "vision-443") return "Vision :443 \u25BE";
             if (pref == "xhttp-8443") return "XHTTP :8443 \u25BE";
+            if (pref == "mobile-2083") return "Mobile :2083 \u25BE";
             return "Авто \u25BE";
         }
 
@@ -3306,9 +3308,11 @@ namespace UnityMeshVPNApp
             string curPref = string.IsNullOrEmpty(_lastStatus.PreferredProfile) ? "auto" : _lastStatus.PreferredProfile;
             string[,] opts = new string[,]
             {
-                { "auto",        "Авто (приоритет XHTTP :8443)" },
-                { "hop-31280",   "Только Relay :31280 -> :443" },
-                { "xhttp-8443",  "Только XHTTP :8443" }
+                { "auto",        "Авто (приоритет :443)" },
+                { "xhttp-443",   "Только XHTTP :443 (TLS)" },
+                { "vision-443",  "Только Vision :443 (Reality)" },
+                { "xhttp-8443",  "Только XHTTP :8443 (Резерв)" },
+                { "mobile-2083", "Только Mobile :2083 (Обход БС)" }
             };
             for (int i = 0; i < opts.GetLength(0); i++)
             {
@@ -4996,8 +5000,14 @@ namespace UnityMeshVPNApp
 
             if (st.VpnEnabled)
             {
-                string profLabel = !string.IsNullOrEmpty(st.ActiveProfileLabel) ? st.ActiveProfileLabel : "XHTTP Reality";
-                string pinTag = (st.PreferredProfile != "auto") ? " \u2022 закреплён" : "";
+                string profLabel = !string.IsNullOrEmpty(st.ActiveProfileLabel) ? st.ActiveProfileLabel : "XHTTP :443 (TLS)";
+                string pinTag = "";
+                if (!string.IsNullOrEmpty(st.PreferredProfile) && st.PreferredProfile != "auto")
+                {
+                    pinTag = (st.PreferredProfile == st.ActiveProfile)
+                        ? " \u2022 закреплён"
+                        : " \u2022 резерв (аварийно)";
+                }
                 string heroSub = "Финляндия \u2022 " + profLabel + pinTag;
                 if (_lastHeroVisualState != "on")
                 {
