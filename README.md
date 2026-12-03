@@ -1,4 +1,4 @@
-# UnityMesh VPN (v2.2.1)
+# UnityMesh VPN (v2.3.0)
 
 Лёгкий сплит-туннельный VPN-клиент для Windows без глобального перехвата всей системы: **игры, локальная сеть и сайты РФ работают напрямую с минимальным пингом**, а **браузеры, мессенджеры (Discord, Serein, Telegram), Spotify и выбранные программы** идут через защищённый VLESS + Reality туннель.
 
@@ -47,7 +47,7 @@
 
 ## Архитектура и локальные порты
 
-Приложение состоит из **системного контроллера** (запускается через Планировщик задач Windows `UnityMeshVPN` от `SYSTEM`) и **WPF-интерфейса** (`UnityMeshVPN.exe`):
+Приложение состоит из **системного контроллера** (нативная служба Windows `UnityMeshVPN` от `LocalSystem` через `UnityMeshService.exe`, надёжно стартует даже при включённой экономии энергии) и **WPF-интерфейса** (`UnityMeshVPN.exe`):
 
 | Компонент / Порт | Назначение |
 |---|---|
@@ -113,9 +113,10 @@ UnityMeshVPN-Laptop/
 ├── README.md                              # Полное описание приложения
 └── payload/
     ├── UnityMeshVPN.exe                   # Скомпилированный WPF-клиент (.NET 4.x x64)
+    ├── UnityMeshService.exe               # Нативный хост системной службы Windows (LocalSystem)
     ├── version.txt                        # Текущая версия релиза
     ├── run-vpn.ps1                        # Основной демон-контроллер (SYSTEM + HTTP API)
-    ├── install-admin.ps1                  # Регистрация задачи SYSTEM, ACL и остановка конфликтов
+    ├── install-admin.ps1                  # Регистрация службы Windows, ACL и остановка конфликтов
     ├── uninstall-admin.ps1                # Полная очистка системы при удалении
     ├── Uninstall-UnityMeshVPN.cmd         # Встраиваемый батник удаления в папке установки
     ├── update-from-github.ps1             # Инкрементальный апдейтер (поддерживает -CheckOnly и -Silent)
@@ -123,7 +124,8 @@ UnityMeshVPN-Laptop/
     ├── xray.json                          # Базовый конфиг Xray (VLESS Reality)
     ├── xray-direct.json                   # Прямой конфиг Xray при выключенном VPN
     ├── src/
-    │   └── UnityMeshVPN.cs                # Исходный код WPF-клиента (C#)
+    │   ├── UnityMeshVPN.cs                # Исходный код WPF-клиента (C#)
+    │   └── UnityMeshService.cs            # Исходный код службы Windows (C#)
     └── bin/
         ├── xray.exe                       # Ядро Xray
         ├── sing-box.exe                   # Ядро sing-box (Wintun Mini-TUN)

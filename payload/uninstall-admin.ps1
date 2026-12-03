@@ -23,6 +23,16 @@ Get-Process -Name "UnityMeshVPN" -ErrorAction SilentlyContinue | ForEach-Object 
     Write-Output "Stopped UnityMeshVPN.exe PID=$($_.Id)"
 }
 
+$svc = Get-Service -Name "UnityMeshVPN" -ErrorAction SilentlyContinue
+if ($svc) {
+    if ($svc.Status -ne 'Stopped') {
+        Stop-Service -Name "UnityMeshVPN" -Force -ErrorAction SilentlyContinue
+        try { $svc.WaitForStatus('Stopped', [TimeSpan]::FromSeconds(8)) } catch {}
+    }
+    & sc.exe delete UnityMeshVPN | Out-Null
+    Write-Output "Removed Windows Service UnityMeshVPN."
+}
+
 $task = Get-ScheduledTask -TaskName "UnityMeshVPN" -ErrorAction SilentlyContinue
 if ($task) {
     Stop-ScheduledTask -TaskName "UnityMeshVPN" -ErrorAction SilentlyContinue
@@ -31,6 +41,7 @@ if ($task) {
 }
 
 Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object {
+    $_.ExecutablePath -eq "$base\UnityMeshService.exe" -or
     $_.ExecutablePath -eq $xrayExe -or
     $_.ExecutablePath -eq $sbExe -or
     ($_.Name -eq "powershell.exe" -and $_.CommandLine -and ($_.CommandLine -match 'UnityMeshVPN\\(run-vpn|logs\\geodata-worker)\.ps1'))
@@ -42,13 +53,14 @@ Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object {
 $stopDeadline = (Get-Date).AddSeconds(5)
 while ((Get-Date) -lt $stopDeadline) {
     $guiAlive = Get-Process -Name "UnityMeshVPN" -ErrorAction SilentlyContinue
+    $svcAlive = Get-Process -Name "UnityMeshService" -ErrorAction SilentlyContinue
     $coreAlive = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object {
         $_.ExecutablePath -eq $xrayExe -or
         $_.ExecutablePath -eq $sbExe -or
         ($_.Name -eq "powershell.exe" -and $_.CommandLine -and ($_.CommandLine -match 'UnityMeshVPN\\(run-vpn|logs\\geodata-worker)\.ps1'))
     }
     $tunAlive = Get-NetIPInterface -InterfaceAlias "unitymesh-discord" -ErrorAction SilentlyContinue
-    if (-not $guiAlive -and -not $coreAlive -and -not $tunAlive) { break }
+    if (-not $guiAlive -and -not $svcAlive -and -not $coreAlive -and -not $tunAlive) { break }
     Start-Sleep -Milliseconds 200
 }
 

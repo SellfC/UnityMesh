@@ -109,7 +109,7 @@ foreach ($subDir in @("$base\bin", "$base\logs", "$base\src")) {
         & icacls.exe $subDir /reset /T /C | Out-Null
     }
 }
-foreach ($sysFile in @("$base\run-vpn.ps1", "$base\install-admin.ps1", "$base\uninstall-admin.ps1", "$base\install-admin.cmd", "$base\Uninstall-UnityMeshVPN.cmd")) {
+foreach ($sysFile in @("$base\UnityMeshService.exe", "$base\run-vpn.ps1", "$base\install-admin.ps1", "$base\uninstall-admin.ps1", "$base\install-admin.cmd", "$base\Uninstall-UnityMeshVPN.cmd")) {
     if (Test-Path -LiteralPath $sysFile) {
         & icacls.exe $sysFile /reset /C | Out-Null
     }
@@ -175,17 +175,28 @@ try {
     if ($null -ne $parsed.discord_tun_enabled) { $stateObj.discord_tun_enabled = [bool]$parsed.discord_tun_enabled }
 } catch {}
 
-# 3. Stop existing task & stale binaries, then register and start UnityMeshVPN task
+# 3. Stop legacy task / existing service & stale binaries, then register and start native Windows Service
 $taskName = "UnityMeshVPN"
+$svcName  = "UnityMeshVPN"
+$svcExe   = "$base\UnityMeshService.exe"
+
 $oldTask = Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
 if ($oldTask) {
-    Write-InstallLog "Stopping and replacing existing Scheduled Task '$taskName'..."
+    Write-InstallLog "Removing legacy Scheduled Task '$taskName'..."
     Stop-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
-    Start-Sleep -Seconds 1
+    Start-Sleep -Milliseconds 500
     Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction SilentlyContinue
 }
 
+$curSvc = Get-Service -Name $svcName -ErrorAction SilentlyContinue
+if ($curSvc -and $curSvc.Status -ne 'Stopped') {
+    Write-InstallLog "Stopping existing Windows Service '$svcName'..."
+    Stop-Service -Name $svcName -Force -ErrorAction SilentlyContinue
+    try { $curSvc.WaitForStatus('Stopped', [TimeSpan]::FromSeconds(8)) } catch {}
+}
+
 Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object {
+    $_.ExecutablePath -eq $svcExe -or
     $_.ExecutablePath -eq "$base\bin\xray.exe" -or
     $_.ExecutablePath -eq "$base\bin\sing-box.exe" -or
     ($_.Name -eq "powershell.exe" -and $_.CommandLine -and ($_.CommandLine -match 'UnityMeshVPN\\(run-vpn|logs\\geodata-worker)\.ps1'))
@@ -197,13 +208,46 @@ Get-DnsClientNrptRule -ErrorAction SilentlyContinue | Where-Object { $_.Comment 
 
 $psExe = Join-Path $env:SystemRoot "System32\WindowsPowerShell\v1.0\powershell.exe"
 $daemonArgs = "-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$base\run-vpn.ps1`""
-$action = New-ScheduledTaskAction -Execute $psExe -Argument $daemonArgs
-$trigger = New-ScheduledTaskTrigger -AtStartup
-$principal = New-ScheduledTaskPrincipal -UserId "SYSTEM" -LogonType ServiceAccount -RunLevel Highest
-$settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -MultipleInstances IgnoreNew -Priority 4
+$usedWinService = $false
 
-Register-ScheduledTask -TaskName $taskName -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Force | Out-Null
-Write-InstallLog "Registered Scheduled Task '$taskName' (SYSTEM, AtStartup)."
+if (Test-Path -LiteralPath $svcExe -PathType Leaf) {
+    $existingSvc = Get-Service -Name $svcName -ErrorAction SilentlyContinue
+    if ($existingSvc) {
+        & sc.exe config $svcName binPath= $svcExe start= auto obj= LocalSystem DisplayName= "UnityMesh VPN Service" | Out-Null
+    } else {
+        & sc.exe create $svcName binPath= $svcExe start= auto obj= LocalSystem DisplayName= "UnityMesh VPN Service" | Out-Null
+    }
+    if ($LASTEXITCODE -eq 0) {
+        & sc.exe description $svcName "UnityMesh VPN background controller (auto-starts reliably on boot regardless of Windows Energy Saver)" | Out-Null
+        & sc.exe failure $svcName reset= 86400 actions= restart/3000/restart/5000/restart/10000 | Out-Null
+        Write-InstallLog "Registered Windows Service '$svcName' (LocalSystem, Automatic)."
+        try {
+            Start-Service -Name $svcName -ErrorAction Stop
+            $usedWinService = $true
+            Write-InstallLog "Started Windows Service '$svcName'."
+        } catch {
+            & sc.exe start $svcName | Out-Null
+            if ($LASTEXITCODE -eq 0) {
+                $usedWinService = $true
+                Write-InstallLog "Started Windows Service '$svcName' via sc.exe."
+            } else {
+                Write-InstallLog "WARNING: Failed to start Windows Service '$svcName': $_"
+            }
+        }
+    } else {
+        Write-InstallLog "WARNING: sc.exe failed registering '$svcName' (exit=$LASTEXITCODE); falling back to Scheduled Task."
+    }
+}
+
+if (-not $usedWinService) {
+    $action = New-ScheduledTaskAction -Execute $psExe -Argument $daemonArgs
+    $trigger = New-ScheduledTaskTrigger -AtStartup
+    $principal = New-ScheduledTaskPrincipal -UserId "SYSTEM" -LogonType ServiceAccount -RunLevel Highest
+    $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -MultipleInstances IgnoreNew -Priority 4
+    Register-ScheduledTask -TaskName $taskName -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Force | Out-Null
+    Write-InstallLog "Registered fallback Scheduled Task '$taskName' (SYSTEM, AtStartup)."
+    Start-ScheduledTask -TaskName $taskName
+}
 
 # Register Windows Apps & Features uninstaller entry
 try {
@@ -228,11 +272,10 @@ try {
     Write-InstallLog "WARNING: Failed registering Uninstall entry: $_"
 }
 
-Start-ScheduledTask -TaskName $taskName
-Write-InstallLog "Started Scheduled Task '$taskName'. Checking if daemon spawned (up to 4s)..."
+Write-InstallLog "Checking if daemon spawned (up to 6s)..."
 
 $daemonSpawned = $false
-$spawnDeadline = (Get-Date).AddSeconds(4)
+$spawnDeadline = (Get-Date).AddSeconds(6)
 while ((Get-Date) -lt $spawnDeadline) {
     $dProc = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object {
         $_.Name -eq "powershell.exe" -and $_.CommandLine -and ($_.CommandLine -match 'UnityMeshVPN\\run-vpn\.ps1')
