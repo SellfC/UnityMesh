@@ -3270,8 +3270,10 @@ namespace UnityMeshVPNApp
         private static string FormatPreferredProfileShort(string pref)
         {
             if (pref == "xhttp-443") return "XHTTP :443 \u25BE";
+            if (pref == "hy2-udp") return "Hysteria2 UDP \u25BE";
             if (pref == "vision-443") return "Vision :443 \u25BE";
             if (pref == "xhttp-8443") return "XHTTP :8443 \u25BE";
+            if (pref == "ws-80") return "WS :80 \u25BE";
             if (pref == "mobile-2083") return "Mobile :2083 \u25BE";
             return "Авто \u25BE";
         }
@@ -3308,10 +3310,12 @@ namespace UnityMeshVPNApp
             string curPref = string.IsNullOrEmpty(_lastStatus.PreferredProfile) ? "auto" : _lastStatus.PreferredProfile;
             string[,] opts = new string[,]
             {
-                { "auto",        "Авто (приоритет :443)" },
+                { "auto",        "Авто (приоритет :443 / UDP)" },
                 { "xhttp-443",   "Только XHTTP :443 (TLS)" },
+                { "hy2-udp",     "Только Hysteria2 (UDP)" },
                 { "vision-443",  "Только Vision :443 (Reality)" },
                 { "xhttp-8443",  "Только XHTTP :8443 (Резерв)" },
+                { "ws-80",       "Только WS :80 (HTTP Резерв)" },
                 { "mobile-2083", "Только Mobile :2083 (Обход БС)" }
             };
             for (int i = 0; i < opts.GetLength(0); i++)

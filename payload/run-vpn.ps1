@@ -70,8 +70,10 @@ $xrayRulesCfg   = "$base\xray.rules.json"
 $xrayDirectCfg  = "$base\xray-direct.json"
 $sbCfg          = "$base\sing-box.json"
 $sbRuntimeCfg   = "$base\sing-box.runtime.json"
+$hy2Cfg         = "$base\hy2-relay.json"
 $statePath      = "$base\state.json"
 $tokenPath      = "$base\auth.token"
+$script:hy2Proc = $null
 
 try { [System.Diagnostics.Process]::GetCurrentProcess().PriorityClass = [System.Diagnostics.ProcessPriorityClass]::Normal } catch {}
 
@@ -238,10 +240,12 @@ function New-DefaultApps([bool]$discordEnabled) {
 }
 
 $script:vpnProfiles = @(
-    @{ id = "xhttp-443";   label = "XHTTP :443 (TLS)";        port = 443;  network = "xhttp_tls"; sni = "unitymesh.bond";          flow = "" },
-    @{ id = "vision-443";  label = "Vision :443 (Reality)";   port = 443;  network = "vision";    sni = "unitymesh.bond";          flow = "xtls-rprx-vision" },
-    @{ id = "xhttp-8443";  label = "XHTTP :8443 (Резерв)";    port = 8443; network = "xhttp";     sni = "guesswho.unitymesh.bond"; flow = "" },
-    @{ id = "mobile-2083"; label = "Mobile :2083 (Обход БС)"; port = 2083; network = "vision";    sni = "ya.ru";                   flow = "xtls-rprx-vision" }
+    @{ id = "xhttp-443";   label = "XHTTP :443 (TLS)";        port = 443;   network = "xhttp_tls"; sni = "unitymesh.bond";          flow = "" },
+    @{ id = "hy2-udp";     label = "Hysteria2 (UDP)";         port = 20443; network = "hy2_udp";   sni = "unitymesh.bond";          flow = "" },
+    @{ id = "vision-443";  label = "Vision :443 (Reality)";   port = 443;   network = "vision";    sni = "unitymesh.bond";          flow = "xtls-rprx-vision" },
+    @{ id = "xhttp-8443";  label = "XHTTP :8443 (Резерв)";    port = 8443;  network = "xhttp";     sni = "guesswho.unitymesh.bond"; flow = "" },
+    @{ id = "ws-80";       label = "WS :80 (HTTP Резерв)";    port = 80;    network = "vmess_ws";  sni = "unitymesh.bond";          flow = "" },
+    @{ id = "mobile-2083"; label = "Mobile :2083 (Обход БС)"; port = 2083;  network = "vision";    sni = "ya.ru";                   flow = "xtls-rprx-vision" }
 )
 
 $script:state = [ordered]@{
@@ -2126,6 +2130,14 @@ function Build-XrayOutboundsForProfile($prof) {
             (Escape-JsonAscii $rl.publicKey),
             (Escape-JsonAscii $rl.shortId),
             (Escape-JsonAscii $rl.spiderX)
+    } elseif ($prof.network -eq "hy2_udp") {
+        $outboundsJson = '[{"tag":"proxy","protocol":"socks","settings":{"servers":[{"address":"127.0.0.1","port":10895}]}},{"tag":"direct","protocol":"freedom"}]'
+    } elseif ($prof.network -eq "vmess_ws") {
+        $outboundsJson = '[{{"tag":"proxy","protocol":"vmess","settings":{{"vnext":[{{"address":"{0}","port":{1},"users":[{{"id":"{2}","alterId":0,"security":"auto"}}]}}]}},"streamSettings":{{"network":"ws","security":"none","wsSettings":{{"path":"/ws/v2/assets","host":"{3}"}},"sockopt":{{"tcpKeepAliveIdle":15,"tcpKeepAliveInterval":5,"tcpNoDelay":true}}}}}},{{"tag":"direct","protocol":"freedom"}}]' -f `
+            (Escape-JsonAscii $vn.address),
+            ([int]$prof.port),
+            (Escape-JsonAscii $u.id),
+            (Escape-JsonAscii $prof.sni)
     } else {
         $flowStr = if ($prof.flow) { [string]$prof.flow } else { "xtls-rprx-vision" }
         $outboundsJson = '[{{"tag":"proxy","protocol":"vless","settings":{{"vnext":[{{"address":"{0}","port":{1},"users":[{{"id":"{2}","encryption":"none","flow":"{3}"}}]}}]}},"streamSettings":{{"network":"tcp","security":"reality","realitySettings":{{"fingerprint":"{4}","serverName":"{5}","publicKey":"{6}","shortId":"{7}","spiderX":"{8}"}},"sockopt":{{"tcpKeepAliveIdle":15,"tcpKeepAliveInterval":5,"tcpNoDelay":true}}}}}},{{"tag":"direct","protocol":"freedom"}}]' -f `
@@ -2204,6 +2216,78 @@ function Hot-UpdateXrayRouting {
     }
 }
 
+function Build-Hy2SingBoxConfigJson($prof, [int]$socksPort, [int]$httpPort) {
+    $baseObj = (Get-Content -Path $xrayCfg -Raw -Encoding UTF8) | ConvertFrom-Json
+    $px = $baseObj.outbounds | Where-Object { $_.tag -eq "proxy" } | Select-Object -First 1
+    $vn = $px.settings.vnext[0]
+    $u  = $vn.users[0]
+    $rl = $px.streamSettings.realitySettings
+    $obfsPass = if ($rl -and $rl.shortId) { [string]$rl.shortId } else { "08563587d32e5a28" }
+    $hy2Auth = "laptop-fast:" + [string]$u.id
+    $inbs = @()
+    if ($socksPort -gt 0) {
+        $inbs += ('{{"type":"socks","tag":"socks-in","listen":"127.0.0.1","listen_port":{0}}}' -f $socksPort)
+    }
+    if ($httpPort -gt 0) {
+        $inbs += ('{{"type":"http","tag":"http-in","listen":"127.0.0.1","listen_port":{0}}}' -f $httpPort)
+    }
+    $inbsJson = "[" + ($inbs -join ",") + "]"
+    $hy2ObJson = '[{{"type":"hysteria2","tag":"hy2","server":"{0}","server_port":{1},"up_mbps":100,"down_mbps":200,"obfs":{{"type":"salamander","password":"{2}"}},"password":"{3}","tls":{{"enabled":true,"server_name":"{4}","alpn":["h3"]}}}}]' -f `
+        (Escape-JsonAscii ([string]$vn.address)),
+        ([int]$prof.port),
+        (Escape-JsonAscii $obfsPass),
+        (Escape-JsonAscii $hy2Auth),
+        (Escape-JsonAscii ([string]$prof.sni))
+    return ('{{"log":{{"level":"warn"}},"inbounds":{0},"outbounds":{1},"route":{{"final":"hy2"}}}}' -f $inbsJson, $hy2ObJson)
+}
+
+function Stop-Hy2Relay {
+    if ($script:hy2Proc -and -not $script:hy2Proc.HasExited) {
+        Write-DaemonLog "Stopping Hysteria2 relay PID=$($script:hy2Proc.Id)"
+        Stop-Process -Id $script:hy2Proc.Id -Force -ErrorAction SilentlyContinue
+        try { $script:hy2Proc.WaitForExit(2000) | Out-Null } catch {}
+    }
+    try {
+        Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object {
+            $_.ExecutablePath -eq $sbExe -and $_.CommandLine -and ($_.CommandLine -match 'hy2-relay\.json')
+        } | ForEach-Object {
+            Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue
+        }
+    } catch {}
+    $script:hy2Proc = $null
+}
+
+function Start-Hy2Relay($prof) {
+    Stop-Hy2Relay
+    Rotate-LogFile "$logDir\hy2.log" 1048576
+    Rotate-LogFile "$logDir\hy2.err.log" 1048576
+    $json = Build-Hy2SingBoxConfigJson $prof 10895 0
+    [System.IO.File]::WriteAllText($hy2Cfg, $json, $utf8NoBom)
+    $p = Start-Process -FilePath $sbExe `
+        -ArgumentList @("run", "-c", $hy2Cfg) `
+        -WorkingDirectory $binDir `
+        -WindowStyle Hidden `
+        -RedirectStandardOutput "$logDir\hy2.log" `
+        -RedirectStandardError "$logDir\hy2.err.log" `
+        -PassThru
+    try { $p.PriorityClass = [System.Diagnostics.ProcessPriorityClass]::AboveNormal } catch {}
+    $script:hy2Proc = $p
+    Write-DaemonLog "Started Hysteria2 relay PID=$($p.Id) on 127.0.0.1:10895"
+    $deadline = (Get-Date).AddSeconds(5)
+    while ((Get-Date) -lt $deadline) {
+        if ($p.HasExited) {
+            Write-DaemonLog "ERROR: Hysteria2 relay exited prematurely with code $($p.ExitCode)"
+            return $null
+        }
+        if (Test-PortListening 10895) {
+            return $p
+        }
+        Start-Sleep -Milliseconds 60
+    }
+    Write-DaemonLog "WARNING: Timed out waiting for Hysteria2 relay 127.0.0.1:10895"
+    return $p
+}
+
 function Test-ProfileLive($prof) {
     $probePort = 10898
     for ($candPort = 10898; $candPort -le 10910; $candPort++) {
@@ -2216,18 +2300,28 @@ function Test-ProfileLive($prof) {
     $p = $null
     $ok = $false
     try {
-        $built = Build-XrayOutboundsForProfile $prof
-        if ([string]$built.prof.id -ne [string]$prof.id) { return $false }
+        if ($prof.network -eq "hy2_udp") {
+            $cfgJson = Build-Hy2SingBoxConfigJson $prof 0 $probePort
+            [System.IO.File]::WriteAllText($probeCfg, $cfgJson, $utf8NoBom)
+            $p = Start-Process -FilePath $sbExe `
+                -ArgumentList @("run", "-c", $probeCfg) `
+                -WorkingDirectory $binDir `
+                -WindowStyle Hidden `
+                -PassThru
+        } else {
+            $built = Build-XrayOutboundsForProfile $prof
+            if ([string]$built.prof.id -ne [string]$prof.id) { return $false }
 
-        $cfgJson = '{{"log":{{"loglevel":"none"}},"inbounds":[{{"tag":"probe-http","listen":"127.0.0.1","port":{0},"protocol":"http"}}],"outbounds":{1},"routing":{{"domainStrategy":"AsIs","rules":[{{"type":"field","inboundTag":["probe-http"],"outboundTag":"proxy"}}]}} }}' -f `
-            $probePort, $built.outboundsJson
-        [System.IO.File]::WriteAllText($probeCfg, $cfgJson, $utf8NoBom)
+            $cfgJson = '{{"log":{{"loglevel":"none"}},"inbounds":[{{"tag":"probe-http","listen":"127.0.0.1","port":{0},"protocol":"http"}}],"outbounds":{1},"routing":{{"domainStrategy":"AsIs","rules":[{{"type":"field","inboundTag":["probe-http"],"outboundTag":"proxy"}}]}} }}' -f `
+                $probePort, $built.outboundsJson
+            [System.IO.File]::WriteAllText($probeCfg, $cfgJson, $utf8NoBom)
 
-        $p = Start-Process -FilePath $xrayExe `
-            -ArgumentList @("run", "-c", $probeCfg) `
-            -WorkingDirectory $binDir `
-            -WindowStyle Hidden `
-            -PassThru
+            $p = Start-Process -FilePath $xrayExe `
+                -ArgumentList @("run", "-c", $probeCfg) `
+                -WorkingDirectory $binDir `
+                -WindowStyle Hidden `
+                -PassThru
+        }
 
         $deadline = (Get-Date).AddSeconds(4)
         while ((Get-Date) -lt $deadline) {
@@ -2274,7 +2368,7 @@ function Test-ProfileLive($prof) {
 function Get-ProfileTier($prof) {
     if ($null -eq $prof) { return 3 }
     if ($prof.id -eq "xhttp-443") { return 1 }
-    if ([int]$prof.port -eq 443) { return 2 }
+    if ([int]$prof.port -eq 443 -or $prof.id -eq "hy2-udp") { return 2 }
     return 3
 }
 
@@ -2304,19 +2398,29 @@ function Select-FastestProfileParallel([array]$candidates, [int]$timeoutMs = 900
             }
             if ($probePort -le 0) { continue }
 
-            $built = Build-XrayOutboundsForProfile $cand
-            if ([string]$built.prof.id -ne [string]$cand.id) { continue }
-
             $cfgPath = "$logDir\probe_$($cand.id).json"
-            $cfgJson = '{{"log":{{"loglevel":"none"}},"inbounds":[{{"tag":"probe-http","listen":"127.0.0.1","port":{0},"protocol":"http"}}],"outbounds":{1},"routing":{{"domainStrategy":"AsIs","rules":[{{"type":"field","inboundTag":["probe-http"],"outboundTag":"proxy"}}]}} }}' -f `
-                $probePort, $built.outboundsJson
-            [System.IO.File]::WriteAllText($cfgPath, $cfgJson, $utf8NoBom)
+            if ($cand.network -eq "hy2_udp") {
+                $cfgJson = Build-Hy2SingBoxConfigJson $cand 0 $probePort
+                [System.IO.File]::WriteAllText($cfgPath, $cfgJson, $utf8NoBom)
+                $proc = Start-Process -FilePath $sbExe `
+                    -ArgumentList @("run", "-c", $cfgPath) `
+                    -WorkingDirectory $binDir `
+                    -WindowStyle Hidden `
+                    -PassThru
+            } else {
+                $built = Build-XrayOutboundsForProfile $cand
+                if ([string]$built.prof.id -ne [string]$cand.id) { continue }
 
-            $proc = Start-Process -FilePath $xrayExe `
-                -ArgumentList @("run", "-c", $cfgPath) `
-                -WorkingDirectory $binDir `
-                -WindowStyle Hidden `
-                -PassThru
+                $cfgJson = '{{"log":{{"loglevel":"none"}},"inbounds":[{{"tag":"probe-http","listen":"127.0.0.1","port":{0},"protocol":"http"}}],"outbounds":{1},"routing":{{"domainStrategy":"AsIs","rules":[{{"type":"field","inboundTag":["probe-http"],"outboundTag":"proxy"}}]}} }}' -f `
+                    $probePort, $built.outboundsJson
+                [System.IO.File]::WriteAllText($cfgPath, $cfgJson, $utf8NoBom)
+
+                $proc = Start-Process -FilePath $xrayExe `
+                    -ArgumentList @("run", "-c", $cfgPath) `
+                    -WorkingDirectory $binDir `
+                    -WindowStyle Hidden `
+                    -PassThru
+            }
 
             $slots.Add(@{
                 prof    = $cand
@@ -2569,7 +2673,7 @@ function Select-WorkingProfile([string]$reason, [bool]$preferDifferent, [bool]$a
         }
     }
 
-    if (-not $preferDifferent -and $null -ne $memProf -and [int]$memProf.port -eq 443) {
+    if (-not $preferDifferent -and $null -ne $memProf -and ([int]$memProf.port -eq 443 -or $memProf.id -eq "hy2-udp")) {
         if (Test-ProfileLive $memProf) {
             $script:lastProbeRttMs = $script:lastLiveProbeRttMs
             if ($memProf.id -ne $cur.id) {
@@ -2876,6 +2980,12 @@ function Remove-DiscordNrpt {
 
 function Start-Xray([bool]$vpnOn) {
     $mode = if ($vpnOn) { "proxy" } else { "direct" }
+    $curProf = Get-ActiveProfile
+    if ($vpnOn -and $curProf.network -eq "hy2_udp") {
+        Start-Hy2Relay $curProf | Out-Null
+    } else {
+        Stop-Hy2Relay
+    }
     $configPath = Prepare-XrayRuntimeConfig $vpnOn
     if ($script:xrayProc -and -not $script:xrayProc.HasExited) {
         Stop-Process -Id $script:xrayProc.Id -Force -ErrorAction SilentlyContinue
@@ -2954,7 +3064,7 @@ function Test-TcpPortFast([string]$targetHost, [int]$targetPort) {
 
 function Test-VpnServerReachable {
     if (Test-TcpPortFast $script:vpnServerHost $script:vpnServerPort) { return $true }
-    foreach ($p in @(443, 8443, 2083)) {
+    foreach ($p in @(443, 8443, 2083, 80)) {
         if ($script:vpnServerPort -ne $p -and (Test-TcpPortFast $script:vpnServerHost $p)) { return $true }
     }
     return $false
@@ -3164,7 +3274,13 @@ function Stop-SingBox {
         Stop-Process -Id $script:sbProc.Id -Force -ErrorAction SilentlyContinue
         try { $script:sbProc.WaitForExit(3000) | Out-Null } catch {}
     }
-    Stop-ByExactPath $sbExe
+    try {
+        Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object {
+            $_.ExecutablePath -eq $sbExe -and $_.CommandLine -and ($_.CommandLine -match 'sing-box\.runtime\.json')
+        } | ForEach-Object {
+            Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue
+        }
+    } catch {}
     $script:sbProc = $null
     $deadline = (Get-Date).AddSeconds(3)
     while ((Get-Date) -lt $deadline) {
@@ -3201,6 +3317,7 @@ function Stop-Xray {
         try { $script:xrayProc.WaitForExit(3000) | Out-Null } catch {}
     }
     Stop-ByExactPath $xrayExe
+    Stop-Hy2Relay
     $script:xrayProc = $null
     $script:xrayMode = "stopped"
     $deadline = (Get-Date).AddSeconds(2)
@@ -4627,6 +4744,10 @@ try {
                     Write-DaemonLog "Watchdog: xray.exe stopped (exit=$ec), restarting..."
                     $script:socksDeadStreak = 0
                     Start-Xray $true | Out-Null
+                } elseif ((Get-ActiveProfile).network -eq "hy2_udp" -and ($null -eq $script:hy2Proc -or $script:hy2Proc.HasExited)) {
+                    $hec = if ($script:hy2Proc) { $script:hy2Proc.ExitCode } else { "null" }
+                    Write-DaemonLog "Watchdog: Hysteria2 relay stopped (exit=$hec), restarting..."
+                    Start-Hy2Relay (Get-ActiveProfile) | Out-Null
                 } elseif (((Get-Date) - $script:lastXrayStartedAt).TotalSeconds -ge 20) {
                     if (Test-SocksListening) {
                         $script:socksDeadStreak = 0
