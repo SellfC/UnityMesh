@@ -1778,18 +1778,59 @@ $script:lastNetFingerprint = ""
 $script:healthProbeReq    = $null
 $script:healthProbeIar    = $null
 $script:healthProbeStartedAt = [DateTime]::MinValue
-$script:healthFailCount   = 0
-$script:failoverStreak    = 0
-$script:healthProbeToggle = $false
-$script:lastHealthProbeAt = [DateTime]::MinValue
-$script:lastProbeRttMs     = -1
-$script:lastLiveProbeRttMs = -1
-$script:highRttStreak      = 0
-$script:lastDegradeSwitchAt   = [DateTime]::MinValue
-$script:degradeRttThresholdMs = 1800
-$script:degradeStreakRequired = 4
-$script:degradeCooldownSec    = 600
-$script:socksDeadStreak       = 0
+$script:healthFailCount      = 0
+$script:failoverStreak       = 0
+$script:healthProbeToggle    = $false
+$script:lastHealthProbeAt    = [DateTime]::MinValue
+$script:healthIntervalSec    = 15
+$script:healthRetryIntervalSec = 1
+$script:healthProbeTimeoutMs = 3500
+$script:lastProbeRttMs       = -1
+$script:lastLiveProbeRttMs   = -1
+$script:highRttStreak        = 0
+$script:lastDegradeSwitchAt  = [DateTime]::MinValue
+$script:degradeRttThresholdMs = 1100
+$script:degradeStreakRequired = 2
+$script:degradeCooldownSec   = 120
+$script:socksDeadStreak      = 0
+$script:profileFailStreak    = @{}
+$script:profilePenaltyUntil  = @{}
+$script:profileStableSince   = [DateTime]::MinValue
+
+function Mark-ProfileFailed([string]$profileId) {
+    if ([string]::IsNullOrWhiteSpace($profileId)) { return }
+    $cnt = 1
+    if ($script:profileFailStreak.ContainsKey($profileId)) {
+        $cnt = [int]$script:profileFailStreak[$profileId] + 1
+    }
+    $script:profileFailStreak[$profileId] = $cnt
+    $penSec = if ($cnt -eq 1) { 90 } elseif ($cnt -eq 2) { 180 } else { 360 }
+    $script:profilePenaltyUntil[$profileId] = (Get-Date).AddSeconds($penSec)
+    $script:profileStableSince = [DateTime]::MinValue
+    Write-DaemonLog "Profile penalty ($profileId): fail#$cnt -> ${penSec}s cooldown"
+}
+
+function Test-ProfilePenalized([string]$profileId) {
+    if ([string]::IsNullOrWhiteSpace($profileId)) { return $false }
+    if ($script:profilePenaltyUntil.ContainsKey($profileId)) {
+        if ((Get-Date) -lt $script:profilePenaltyUntil[$profileId]) {
+            return $true
+        }
+    }
+    return $false
+}
+
+function Clear-ProfilePenalty([string]$profileId) {
+    if ([string]::IsNullOrWhiteSpace($profileId)) { return }
+    if ($script:profilePenaltyUntil.ContainsKey($profileId)) { $script:profilePenaltyUntil.Remove($profileId) }
+    if ($script:profileFailStreak.ContainsKey($profileId)) { $script:profileFailStreak.Remove($profileId) }
+}
+
+function Clear-AllProfilePenalties {
+    $script:profileFailStreak.Clear()
+    $script:profilePenaltyUntil.Clear()
+    $script:profileStableSince = [DateTime]::MinValue
+}
 
 $script:geodataLastCheckPath = "$base\geodata-lastcheck.txt"
 $script:geodataReadyDir      = "$logDir\geodata-ready"
@@ -2323,7 +2364,7 @@ function Test-ProfileLive($prof) {
                 -PassThru
         }
 
-        $deadline = (Get-Date).AddSeconds(4)
+        $deadline = (Get-Date).AddSeconds(3)
         while ((Get-Date) -lt $deadline) {
             if ($p.HasExited) { break }
             if (Test-PortListening $probePort) { break }
@@ -2337,8 +2378,8 @@ function Test-ProfileLive($prof) {
                     $req.Proxy = New-Object System.Net.WebProxy("http://127.0.0.1:$probePort")
                     $req.KeepAlive = $false
                     $req.AllowAutoRedirect = $false
-                    $req.Timeout = 7000
-                    $req.ReadWriteTimeout = 7000
+                    $req.Timeout = 3500
+                    $req.ReadWriteTimeout = 3500
                     $sw = [System.Diagnostics.Stopwatch]::StartNew()
                     $resp = $req.GetResponse()
                     $sw.Stop()
@@ -2367,12 +2408,12 @@ function Test-ProfileLive($prof) {
 
 function Get-ProfileTier($prof) {
     if ($null -eq $prof) { return 3 }
-    if ($prof.id -eq "xhttp-443") { return 1 }
-    if ([int]$prof.port -eq 443 -or $prof.id -eq "hy2-udp") { return 2 }
+    if ($prof.id -eq "xhttp-443" -or $prof.id -eq "hy2-udp") { return 1 }
+    if ($prof.id -eq "vision-443") { return 2 }
     return 3
 }
 
-function Select-FastestProfileParallel([array]$candidates, [int]$timeoutMs = 9000) {
+function Select-FastestProfileParallel([array]$candidates, [int]$timeoutMs = 4500) {
     $validCands = @($candidates | Where-Object { $null -ne $_ })
     if ($validCands.Count -eq 0) { return $null }
     if ($validCands.Count -eq 1) {
@@ -2472,8 +2513,8 @@ function Select-FastestProfileParallel([array]$candidates, [int]$timeoutMs = 900
                             $req.Proxy = New-Object System.Net.WebProxy("http://127.0.0.1:$($s.port)")
                             $req.KeepAlive = $false
                             $req.AllowAutoRedirect = $false
-                            $req.Timeout = 7000
-                            $req.ReadWriteTimeout = 7000
+                            $req.Timeout = 3500
+                            $req.ReadWriteTimeout = 3500
                             $s.req = $req
                             $s.reqAt = Get-Date
                             $s.iar = $req.BeginGetResponse($null, $null)
@@ -2498,16 +2539,16 @@ function Select-FastestProfileParallel([array]$candidates, [int]$timeoutMs = 900
                             }
                         }
 
-                        if (-not $higherPending -and ($null -eq $bestPendingWin -or $tier -lt $bestPendingWin.tier -or $rttMs -le 1500)) {
+                        if (-not $higherPending -and ($null -eq $bestPendingWin -or $tier -lt $bestPendingWin.tier -or $rttMs -le 1200)) {
                             $winner = $resObj
                             break
                         }
 
-                        if ($rttMs -le 1500) {
+                        if ($rttMs -le 1200) {
                             if ($null -eq $bestPendingWin -or $tier -lt $bestPendingWin.tier -or ($tier -eq $bestPendingWin.tier -and $rttMs -lt $bestPendingWin.rtt)) {
                                 $bestPendingWin = $resObj
                             }
-                            $graceMs = if ($tier -eq 2) { 350 } else { 600 }
+                            $graceMs = if ($tier -eq 2) { 250 } else { 350 }
                             $wantGrace = (Get-Date).AddMilliseconds($graceMs)
                             if ($wantGrace -lt $graceUntil) {
                                 $graceUntil = $wantGrace
@@ -2612,10 +2653,20 @@ function Select-WorkingProfile([string]$reason, [bool]$preferDifferent, [bool]$a
                     return $true
                 }
             }
-            $altCands = @($script:vpnProfiles | Where-Object { $_.id -ne $pinned.id })
-            $altWin = Select-FastestProfileParallel $altCands 9000
+            $altAll = @($script:vpnProfiles | Where-Object { $_.id -ne $pinned.id })
+            $altHealthy = @($altAll | Where-Object { -not (Test-ProfilePenalized $_.id) })
+            $altPenalized = @($altAll | Where-Object { Test-ProfilePenalized $_.id })
+            $altWin = $null
+            if ($altHealthy.Count -gt 0) {
+                $altWin = Select-FastestProfileParallel $altHealthy 4500
+            }
+            if (($null -eq $altWin -or $null -eq $altWin.prof) -and $altPenalized.Count -gt 0) {
+                $altWin = Select-FastestProfileParallel $altPenalized 4500
+            }
             if ($null -ne $altWin -and $null -ne $altWin.prof) {
                 $script:lastProbeRttMs = [int]$altWin.rtt
+                Clear-ProfilePenalty $altWin.prof.id
+                $script:profileStableSince = Get-Date
                 if ($script:state.active_profile -ne $altWin.prof.id) {
                     $script:state.active_profile = $altWin.prof.id
                     Save-State
@@ -2673,9 +2724,11 @@ function Select-WorkingProfile([string]$reason, [bool]$preferDifferent, [bool]$a
         }
     }
 
-    if (-not $preferDifferent -and $null -ne $memProf -and ([int]$memProf.port -eq 443 -or $memProf.id -eq "hy2-udp")) {
+    if (-not $preferDifferent -and $null -ne $memProf -and (-not (Test-ProfilePenalized $memProf.id)) -and ([int]$memProf.port -eq 443 -or $memProf.id -eq "hy2-udp")) {
         if (Test-ProfileLive $memProf) {
             $script:lastProbeRttMs = $script:lastLiveProbeRttMs
+            Clear-ProfilePenalty $memProf.id
+            $script:profileStableSince = Get-Date
             if ($memProf.id -ne $cur.id) {
                 $script:state.active_profile = $memProf.id
                 Save-State
@@ -2686,19 +2739,30 @@ function Select-WorkingProfile([string]$reason, [bool]$preferDifferent, [bool]$a
             Remember-NetworkProfile $memProf.id
             return $true
         }
+        Mark-ProfileFailed $memProf.id
         $candidates = @($candidates | Where-Object { $_.id -ne $memProf.id })
     }
 
-    $raceRes = Select-FastestProfileParallel $candidates 9000
+    $healthyCands = @($candidates | Where-Object { -not (Test-ProfilePenalized $_.id) })
+    $penalizedCands = @($candidates | Where-Object { Test-ProfilePenalized $_.id })
+    $raceRes = $null
+    if ($healthyCands.Count -gt 0) {
+        $raceRes = Select-FastestProfileParallel $healthyCands 4500
+    }
+    if (($null -eq $raceRes -or $null -eq $raceRes.prof) -and $penalizedCands.Count -gt 0) {
+        $raceRes = Select-FastestProfileParallel $penalizedCands 4500
+    }
     if ($null -eq $raceRes -or $null -eq $raceRes.prof) {
         $fpRaceClock = Get-NetFingerprint
         if ($fpRaceClock.has_net -and (Sync-SystemClockIfSkewed)) {
-            $raceRes = Select-FastestProfileParallel @($script:vpnProfiles) 9000
+            $raceRes = Select-FastestProfileParallel @($script:vpnProfiles) 4500
         }
     }
     if ($null -ne $raceRes -and $null -ne $raceRes.prof) {
         $winProf = $raceRes.prof
         $script:lastProbeRttMs = [int]$raceRes.rtt
+        Clear-ProfilePenalty $winProf.id
+        $script:profileStableSince = Get-Date
         if ($winProf.id -ne $cur.id) {
             $script:state.active_profile = $winProf.id
             Save-State
@@ -2720,14 +2784,17 @@ function Try-SwitchToFasterProfile([int]$currentRtt) {
     if ($pref -and $pref -ne "auto") { return $false }
 
     $cur = Get-ActiveProfile
-    $alts = @($script:vpnProfiles | Where-Object { $_.id -ne $cur.id })
-    $raceRes = Select-FastestProfileParallel $alts 9000
+    $alts = @($script:vpnProfiles | Where-Object { $_.id -ne $cur.id -and (-not (Test-ProfilePenalized $_.id)) })
+    if ($alts.Count -eq 0) { return $false }
+    $raceRes = Select-FastestProfileParallel $alts 4500
 
     $maxAllowed = [int][Math]::Round($currentRtt * 0.65)
     if ($null -ne $raceRes -and $null -ne $raceRes.prof) {
         $bestProf = $raceRes.prof
         $bestRtt = [int]$raceRes.rtt
-        if ($bestRtt -gt 0 -and $bestRtt -le $maxAllowed -and (($currentRtt - $bestRtt) -ge 250)) {
+        if ($bestRtt -gt 0 -and $bestRtt -le $maxAllowed -and (($currentRtt - $bestRtt) -ge 200)) {
+            Clear-ProfilePenalty $bestProf.id
+            $script:profileStableSince = Get-Date
             $script:state.active_profile = $bestProf.id
             Save-State
             Remember-NetworkProfile $bestProf.id
@@ -3013,7 +3080,8 @@ function Start-Xray([bool]$vpnOn) {
     $script:xrayProc = $p
     $script:xrayMode = $mode
     $script:lastXrayStartedAt = Get-Date
-    $script:lastHealthProbeAt = (Get-Date).AddSeconds(-42)
+    $script:lastHealthProbeAt = (Get-Date).AddSeconds(-($script:healthIntervalSec - 6))
+    $script:profileStableSince = Get-Date
     $script:socksDeadStreak = 0
     Write-DaemonLog "Started xray.exe PID=$($p.Id) mode=$mode"
 
@@ -3051,7 +3119,7 @@ function Test-TcpPortFast([string]$targetHost, [int]$targetPort) {
     try {
         $tcp = New-Object System.Net.Sockets.TcpClient
         $iar = $tcp.BeginConnect($targetHost, $targetPort, $null, $null)
-        if ($iar.AsyncWaitHandle.WaitOne(2500)) {
+        if ($iar.AsyncWaitHandle.WaitOne(1000)) {
             $tcp.EndConnect($iar)
             return $true
         }
@@ -3064,7 +3132,7 @@ function Test-TcpPortFast([string]$targetHost, [int]$targetPort) {
 
 function Test-VpnServerReachable {
     if (Test-TcpPortFast $script:vpnServerHost $script:vpnServerPort) { return $true }
-    foreach ($p in @(443, 8443, 2083, 80)) {
+    foreach ($p in @(80, 443, 8443, 2083)) {
         if ($script:vpnServerPort -ne $p -and (Test-TcpPortFast $script:vpnServerHost $p)) { return $true }
     }
     return $false
@@ -3078,8 +3146,8 @@ function Test-ActiveTunnelFast {
             $req.Proxy = New-Object System.Net.WebProxy("http://127.0.0.1:10813")
             $req.KeepAlive = $false
             $req.AllowAutoRedirect = $false
-            $req.Timeout = 6000
-            $req.ReadWriteTimeout = 6000
+            $req.Timeout = 3500
+            $req.ReadWriteTimeout = 3500
             $sw = [System.Diagnostics.Stopwatch]::StartNew()
             $resp = $req.GetResponse()
             $sw.Stop()
@@ -3101,8 +3169,8 @@ function Start-HealthProbe {
         $req.Proxy = New-Object System.Net.WebProxy("http://127.0.0.1:10813")
         $req.KeepAlive = $false
         $req.AllowAutoRedirect = $false
-        $req.Timeout = 9000
-        $req.ReadWriteTimeout = 9000
+        $req.Timeout = $script:healthProbeTimeoutMs
+        $req.ReadWriteTimeout = $script:healthProbeTimeoutMs
         $script:healthProbeReq = $req
         $script:healthProbeStartedAt = Get-Date
         $script:healthProbeIar = $req.BeginGetResponse($null, $null)
@@ -3124,7 +3192,7 @@ function Step-HealthProbe {
         } catch {
             $ok = $false
         }
-    } elseif (((Get-Date) - $script:healthProbeStartedAt).TotalSeconds -ge 10) {
+    } elseif (((Get-Date) - $script:healthProbeStartedAt).TotalSeconds -ge 4) {
         $done = $true
         $ok = $false
         try { $script:healthProbeReq.Abort() } catch {}
@@ -3144,6 +3212,13 @@ function Step-HealthProbe {
         $script:healthFailCount = 0
         $script:failoverStreak = 0
         $script:lastProbeRttMs = $probeMs
+        if ($script:profileStableSince -eq [DateTime]::MinValue) {
+            $script:profileStableSince = Get-Date
+        }
+        $curProfObj = Get-ActiveProfile
+        if (((Get-Date) - $script:profileStableSince).TotalSeconds -ge 90 -and $probeMs -lt 900) {
+            Clear-ProfilePenalty $curProfObj.id
+        }
         $prefMode = [string]$script:state.preferred_profile
         if (($prefMode -eq "" -or $prefMode -eq "auto") -and $probeMs -ge $script:degradeRttThresholdMs) {
             $script:highRttStreak++
@@ -3152,7 +3227,7 @@ function Step-HealthProbe {
                 $script:lastDegradeSwitchAt = Get-Date
                 $null = Try-SwitchToFasterProfile $probeMs
             } elseif ($script:highRttStreak -lt $script:degradeStreakRequired) {
-                $script:lastHealthProbeAt = (Get-Date).AddSeconds(-40)
+                $script:lastHealthProbeAt = (Get-Date).AddSeconds(-($script:healthIntervalSec - 4))
             }
         } else {
             $script:highRttStreak = 0
@@ -3162,24 +3237,21 @@ function Step-HealthProbe {
 
     $script:healthFailCount++
     if ($script:healthFailCount -eq 1) {
-        $script:lastHealthProbeAt = (Get-Date).AddSeconds(-56)
-        return
-    }
-    if ($script:healthFailCount -eq 2) {
-        $script:lastProbeRttMs = -1
-        $script:lastHealthProbeAt = (Get-Date).AddSeconds(-54)
+        $script:lastHealthProbeAt = (Get-Date).AddSeconds(-($script:healthIntervalSec - $script:healthRetryIntervalSec))
         return
     }
 
-    if ($script:healthFailCount -ge 3) {
+    if ($script:healthFailCount -ge 2) {
         $script:lastProbeRttMs = -1
-        $cooldownSec = if ($script:failoverStreak -lt $script:vpnProfiles.Count) { 20 } else { 180 }
+        $cooldownSec = if ($script:failoverStreak -eq 0) { 6 } elseif ($script:failoverStreak -eq 1) { 10 } elseif ($script:failoverStreak -eq 2) { 20 } else { 30 }
         if (((Get-Date) - $script:lastXrayStartedAt).TotalSeconds -lt $cooldownSec) {
-            $script:lastHealthProbeAt = (Get-Date).AddSeconds(-55)
+            $script:lastHealthProbeAt = (Get-Date).AddSeconds(-($script:healthIntervalSec - 2))
             return
         }
         if (Test-VpnServerReachable) {
-            $found = Select-WorkingProfile "health probe failed $($script:healthFailCount)x (streak=$($script:failoverStreak))" $true $true
+            $failedProf = Get-ActiveProfile
+            Mark-ProfileFailed $failedProf.id
+            $found = Select-WorkingProfile "health probe failed $($script:healthFailCount)x (streak=$($script:failoverStreak))" $true $false
             $script:healthFailCount = 0
             if ($found) {
                 $script:failoverStreak = 0
@@ -3187,6 +3259,8 @@ function Step-HealthProbe {
                 Flush-SystemDnsCache
             } else {
                 $script:failoverStreak++
+                $nextRetrySec = [Math]::Min(30, 8 * $script:failoverStreak)
+                $script:lastHealthProbeAt = (Get-Date).AddSeconds(-($script:healthIntervalSec - $nextRetrySec))
             }
         } else {
             Write-DaemonLog "Health probe failed $($script:healthFailCount)x and VPN server is unreachable (Wi-Fi offline); waiting for network."
@@ -3334,6 +3408,7 @@ function Enable-Vpn {
     $script:highRttStreak = 0
     $plan = Get-ActiveTunPlan
     Write-DaemonLog "Enable-Vpn requested (discord=$($plan.discord_on), domains=$($plan.domains.Count))"
+    Clear-AllProfilePenalties
     $null = Select-WorkingProfile "vpn enable" $false
     Start-Xray $true | Out-Null
     if ($plan.need_singbox) {
@@ -3387,6 +3462,7 @@ function Invoke-WakeRecovery([string]$reason) {
     }
     Write-DaemonLog "Wake/resume recovery ($reason)..."
     Reset-HealthProbe
+    Clear-AllProfilePenalties
     $script:healthFailCount = 0
     $script:failoverStreak = 0
     $script:highRttStreak = 0
@@ -3411,7 +3487,7 @@ function Invoke-WakeRecovery([string]$reason) {
         Write-DaemonLog "Wake: Wi-Fi/VPN server not reachable yet after 15s; deferring recovery until network returns."
         $script:lastHasNet = $false
         $script:lastNetFingerprint = ""
-        $script:lastHealthProbeAt = (Get-Date).AddSeconds(-52)
+        $script:lastHealthProbeAt = (Get-Date).AddSeconds(-($script:healthIntervalSec - 5))
         try { [UnityMeshNetWatcher]::ConsumeWake() | Out-Null } catch {}
         return
     }
@@ -3424,7 +3500,7 @@ function Invoke-WakeRecovery([string]$reason) {
             $found = Select-WorkingProfile $reason $false
             Start-Xray $true | Out-Null
             if (-not $found) {
-                $script:lastHealthProbeAt = (Get-Date).AddSeconds(-55)
+                $script:lastHealthProbeAt = (Get-Date).AddSeconds(-($script:healthIntervalSec - 3))
             }
         } else {
             Write-DaemonLog "Active xray tunnel survived sleep; keeping PID=$($script:xrayProc.Id)."
@@ -3450,13 +3526,14 @@ function Invoke-NetChangeRecovery([string]$reason, $fp) {
     if ($script:vpnEnabled -and $fp.has_net) {
         Write-DaemonLog "Network change recovery ($reason): $($script:lastNetFingerprint) -> $($fp.fingerprint)"
         Reset-HealthProbe
+        Clear-AllProfilePenalties
         $script:healthFailCount = 0
         $script:failoverStreak = 0
         $script:highRttStreak = 0
         $found = Select-WorkingProfile $reason $false
         Start-Xray $true | Out-Null
         if (-not $found) {
-            $script:lastHealthProbeAt = (Get-Date).AddSeconds(-55)
+            $script:lastHealthProbeAt = (Get-Date).AddSeconds(-($script:healthIntervalSec - 3))
         }
         if ($plan.need_singbox) {
             if (-not $script:cachedTunUp -or $null -eq $script:sbProc -or $script:sbProc.HasExited -or ($script:cachedLocalDns -and $script:cachedLocalDns -ne $script:activeSingBoxLocalDns)) {
@@ -4721,6 +4798,12 @@ try {
 
         if ($script:vpnEnabled) {
             Step-HealthProbe
+            if ($script:lastHasNet -and ($null -eq $script:healthProbeReq) -and
+                (((Get-Date) - $script:lastXrayStartedAt).TotalSeconds -ge 6) -and
+                (((Get-Date) - $script:lastHealthProbeAt).TotalSeconds -ge $script:healthIntervalSec)) {
+                $script:lastHealthProbeAt = Get-Date
+                Start-HealthProbe
+            }
         }
 
         if (((Get-Date) - $lastBrowserSync).TotalSeconds -ge 1800) {
@@ -4785,13 +4868,6 @@ try {
             }
             $script:lastHasNet = $fp.has_net
             $script:lastNetFingerprint = $fp.fingerprint
-
-            if ($script:vpnEnabled -and $script:lastHasNet -and ($null -eq $script:healthProbeReq) -and
-                (((Get-Date) - $script:lastXrayStartedAt).TotalSeconds -ge 15) -and
-                (((Get-Date) - $script:lastHealthProbeAt).TotalSeconds -ge 60)) {
-                $script:lastHealthProbeAt = Get-Date
-                Start-HealthProbe
-            }
         }
 
         Start-Sleep -Milliseconds 150
