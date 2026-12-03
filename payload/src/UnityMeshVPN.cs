@@ -2860,8 +2860,8 @@ namespace UnityMeshVPNApp
             utilGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(6) });
             utilGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
 
-            _copyProxyBtn = CreateCompactBottomButton("Прокси :10813", _flatBtnTemplate);
-            _copyProxyBtn.ToolTip = "Скопировать http://127.0.0.1:10813 (для AI Unlocker и др.)";
+            _copyProxyBtn = CreateCompactBottomButton("Прокси \u25BE", _flatBtnTemplate);
+            _copyProxyBtn.ToolTip = "Скопировать локальный HTTP (:10813) или SOCKS5 (:10808) прокси";
             _copyProxyBtn.Click += CopyProxyBtn_Click;
             Grid.SetRow(_copyProxyBtn, 0);
             Grid.SetColumn(_copyProxyBtn, 0);
@@ -5643,18 +5643,69 @@ namespace UnityMeshVPNApp
 
         private void CopyProxyBtn_Click(object sender, RoutedEventArgs e)
         {
+            System.Windows.Controls.ContextMenu cm = new System.Windows.Controls.ContextMenu();
+            cm.Background = WpfBrushes.Transparent;
+            cm.BorderThickness = new Thickness(0);
+            cm.HasDropShadow = false;
             try
             {
-                CopyTextToClipboardSafe("http://127.0.0.1:10813");
-                FlashButtonLabel(_copyProxyBtn, "\u2713 Скопировано", "Прокси :10813");
-                _diagText.Text = "Скопировано: http://127.0.0.1:10813 (HTTP-прокси для AI Unlocker и др.)";
-                _diagText.Foreground = BrushFromHex("#4ADE80");
+                string cmXaml =
+                    "<ControlTemplate xmlns=\"http://schemas.microsoft.com/winfx/2006/xaml/presentation\" xmlns:x=\"http://schemas.microsoft.com/winfx/2006/xaml\" TargetType=\"ContextMenu\">" +
+                    "<Border CornerRadius=\"12\" Background=\"#121A2C\" BorderBrush=\"#2A3B5E\" BorderThickness=\"1\" Padding=\"4\" SnapsToDevicePixels=\"True\">" +
+                    "<StackPanel IsItemsHost=\"True\" KeyboardNavigation.DirectionalNavigation=\"Cycle\"/>" +
+                    "</Border></ControlTemplate>";
+                cm.Template = (ControlTemplate)XamlReader.Parse(cmXaml);
             }
-            catch (Exception ex)
+            catch { }
+
+            string miXaml =
+                "<ControlTemplate xmlns=\"http://schemas.microsoft.com/winfx/2006/xaml/presentation\" xmlns:x=\"http://schemas.microsoft.com/winfx/2006/xaml\" TargetType=\"MenuItem\">" +
+                "<Border x:Name=\"bd\" CornerRadius=\"8\" Background=\"Transparent\" Padding=\"10,7,12,7\" SnapsToDevicePixels=\"True\">" +
+                "<ContentPresenter ContentSource=\"Header\" VerticalAlignment=\"Center\"/>" +
+                "</Border>" +
+                "<ControlTemplate.Triggers>" +
+                "<Trigger Property=\"IsHighlighted\" Value=\"True\"><Setter TargetName=\"bd\" Property=\"Background\" Value=\"#1F2E4A\"/></Trigger>" +
+                "</ControlTemplate.Triggers></ControlTemplate>";
+            ControlTemplate miTemplate = null;
+            try { miTemplate = (ControlTemplate)XamlReader.Parse(miXaml); } catch { }
+
+            string[,] opts = new string[,]
             {
-                _diagText.Text = "Не удалось скопировать: " + ex.Message;
-                _diagText.Foreground = BrushFromHex("#F87171");
+                { "http://127.0.0.1:10813",   "HTTP — http://127.0.0.1:10813" },
+                { "socks5://127.0.0.1:10808", "SOCKS5 — socks5://127.0.0.1:10808 (UDP)" },
+                { "127.0.0.1:10813",          "Адрес HTTP — 127.0.0.1:10813" },
+                { "127.0.0.1:10808",          "Адрес SOCKS5 — 127.0.0.1:10808" }
+            };
+            for (int i = 0; i < opts.GetLength(0); i++)
+            {
+                string val = opts[i, 0];
+                string title = opts[i, 1];
+                System.Windows.Controls.MenuItem mi = new System.Windows.Controls.MenuItem();
+                if (miTemplate != null) mi.Template = miTemplate;
+                mi.Header = title;
+                mi.Foreground = BrushFromHex("#E2E8F0");
+                mi.FontSize = 11.8;
+                mi.Cursor = System.Windows.Input.Cursors.Hand;
+                mi.Click += delegate
+                {
+                    try
+                    {
+                        CopyTextToClipboardSafe(val);
+                        FlashButtonLabel(_copyProxyBtn, "\u2713 Скопировано", "Прокси \u25BE");
+                        _diagText.Text = "Скопировано: " + val;
+                        _diagText.Foreground = BrushFromHex("#4ADE80");
+                    }
+                    catch (Exception ex)
+                    {
+                        _diagText.Text = "Не удалось скопировать: " + ex.Message;
+                        _diagText.Foreground = BrushFromHex("#F87171");
+                    }
+                };
+                cm.Items.Add(mi);
             }
+            cm.PlacementTarget = _copyProxyBtn;
+            cm.Placement = PlacementMode.Top;
+            cm.IsOpen = true;
         }
 
         private void CopyReportBtn_Click(object sender, RoutedEventArgs e)
