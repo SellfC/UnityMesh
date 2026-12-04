@@ -73,8 +73,10 @@ $sbRuntimeCfg   = "$base\sing-box.runtime.json"
 $hy2Cfg         = "$base\hy2-relay.json"
 $xrayAccessLog  = "$logDir\xray-access.log"
 $statePath      = "$base\state.json"
+$subsPath       = "$base\subscriptions.json"
 $tokenPath      = "$base\auth.token"
 $script:hy2Proc = $null
+$script:nativeServerHost = ""
 
 try { [System.Diagnostics.Process]::GetCurrentProcess().PriorityClass = [System.Diagnostics.ProcessPriorityClass]::Normal } catch {}
 
@@ -248,6 +250,7 @@ $script:vpnProfiles = @(
     @{ id = "ws-80";       label = "WS :80 (HTTP Резерв)";    port = 80;    network = "vmess_ws";  sni = "unitymesh.bond";          flow = "" },
     @{ id = "mobile-2083"; label = "Mobile :2083 (Обход БС)"; port = 2083;  network = "vision";    sni = "ya.ru";                   flow = "xtls-rprx-vision" }
 )
+$script:subscriptions = New-Object System.Collections.ArrayList
 
 $script:state = [ordered]@{
     autostart_vpn         = $true
@@ -323,16 +326,54 @@ function Get-AppById([string]$id) {
     return $null
 }
 
+function Get-ProfileById([string]$id) {
+    if ([string]::IsNullOrWhiteSpace($id)) { return $null }
+    foreach ($p in $script:vpnProfiles) {
+        if ($p.id -eq $id) { return $p }
+    }
+    foreach ($sub in $script:subscriptions) {
+        if ($null -eq $sub -or $null -eq $sub.nodes) { continue }
+        foreach ($n in $sub.nodes) {
+            if ($n.id -eq $id) { return $n }
+        }
+    }
+    return $null
+}
+
+function Get-SubscriptionById([string]$subId) {
+    if ([string]::IsNullOrWhiteSpace($subId)) { return $null }
+    foreach ($sub in $script:subscriptions) {
+        if ($sub.id -eq $subId) { return $sub }
+    }
+    return $null
+}
+
 function Get-ActiveProfile {
     $curId = [string]$script:state.active_profile
-    foreach ($p in $script:vpnProfiles) {
-        if ($p.id -eq $curId) { return $p }
-    }
+    $found = Get-ProfileById $curId
+    if ($null -ne $found) { return $found }
     return $script:vpnProfiles[0]
 }
 
 function Switch-NextProfile([string]$reason) {
     $cur = Get-ActiveProfile
+    if ($cur.is_sub -and $cur.sub_id) {
+        $sub = Get-SubscriptionById $cur.sub_id
+        if ($sub -and $sub.nodes.Count -gt 1) {
+            $idx = 0
+            for ($i = 0; $i -lt $sub.nodes.Count; $i++) {
+                if ($sub.nodes[$i].id -eq $cur.id) {
+                    $idx = ($i + 1) % $sub.nodes.Count
+                    break
+                }
+            }
+            $next = $sub.nodes[$idx]
+            $script:state.active_profile = $next.id
+            Save-State
+            Write-DaemonLog "Switching subscription node ($($cur.id) -> $($next.id)): $reason"
+            return $next
+        }
+    }
     $idx = 0
     for ($i = 0; $i -lt $script:vpnProfiles.Count; $i++) {
         if ($script:vpnProfiles[$i].id -eq $cur.id) {
@@ -345,6 +386,404 @@ function Switch-NextProfile([string]$reason) {
     Save-State
     Write-DaemonLog "Switching VPN profile ($($cur.id) -> $($next.id)): $reason"
     return $next
+}
+
+function ConvertFrom-SafeBase64([string]$b64) {
+    if ([string]::IsNullOrWhiteSpace($b64)) { return "" }
+    $clean = ($b64.Trim() -replace '\s+', '').Replace('-', '+').Replace('_', '/')
+    while (($clean.Length % 4) -ne 0) { $clean += "=" }
+    try {
+        return [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($clean))
+    } catch {
+        return ""
+    }
+}
+
+function Parse-UriQueryMap([string]$qStr) {
+    $map = @{}
+    if ([string]::IsNullOrWhiteSpace($qStr)) { return $map }
+    foreach ($pair in ($qStr -split '&')) {
+        if ([string]::IsNullOrWhiteSpace($pair)) { continue }
+        $kv = $pair -split '=', 2
+        $k = ([Uri]::UnescapeDataString($kv[0])).Trim().ToLowerInvariant()
+        $v = if ($kv.Count -gt 1) { [Uri]::UnescapeDataString($kv[1]) } else { "" }
+        if ($k) { $map[$k] = $v }
+    }
+    return $map
+}
+
+function Test-IsRuNode([string]$name, [string]$hostStr) {
+    $n = if ($name) { $name } else { "" }
+    $h = if ($hostStr) { $hostStr.Trim().ToLowerInvariant() } else { "" }
+    if ($h -match '\.(ru|su)$') { return $true }
+    if ($n -match [char]0xD83C) {
+        if ($n.Contains([char]::ConvertFromUtf32(0x1F1F7) + [char]::ConvertFromUtf32(0x1F1FA))) { return $true }
+    }
+    if ($n -match '(?i)(москва|moscow|питер|санкт-петербург|spb|россия|russia|\bрф\b|\bртк\b|beeline|билайн|мегафон|megafon|\bмтс\b|\bmts\b|теле2|yota|\bru\b)') {
+        return $true
+    }
+    return $false
+}
+
+function Detect-NodeCountry([string]$name, [bool]$isRu) {
+    if ($isRu) { return "RU" }
+    $n = if ($name) { $name } else { "" }
+    $flagPairs = @(
+        @{ e = ([char]::ConvertFromUtf32(0x1F1F3) + [char]::ConvertFromUtf32(0x1F1F1)); c = "NL" },
+        @{ e = ([char]::ConvertFromUtf32(0x1F1E9) + [char]::ConvertFromUtf32(0x1F1EA)); c = "DE" },
+        @{ e = ([char]::ConvertFromUtf32(0x1F1F5) + [char]::ConvertFromUtf32(0x1F1F1)); c = "PL" },
+        @{ e = ([char]::ConvertFromUtf32(0x1F1EB) + [char]::ConvertFromUtf32(0x1F1EE)); c = "FI" },
+        @{ e = ([char]::ConvertFromUtf32(0x1F1FA) + [char]::ConvertFromUtf32(0x1F1F8)); c = "US" },
+        @{ e = ([char]::ConvertFromUtf32(0x1F1EC) + [char]::ConvertFromUtf32(0x1F1E7)); c = "GB" },
+        @{ e = ([char]::ConvertFromUtf32(0x1F1EB) + [char]::ConvertFromUtf32(0x1F1F7)); c = "FR" },
+        @{ e = ([char]::ConvertFromUtf32(0x1F1F8) + [char]::ConvertFromUtf32(0x1F1EA)); c = "SE" },
+        @{ e = ([char]::ConvertFromUtf32(0x1F1F9) + [char]::ConvertFromUtf32(0x1F1F7)); c = "TR" },
+        @{ e = ([char]::ConvertFromUtf32(0x1F1E8) + [char]::ConvertFromUtf32(0x1F1ED)); c = "CH" },
+        @{ e = ([char]::ConvertFromUtf32(0x1F1E6) + [char]::ConvertFromUtf32(0x1F1F9)); c = "AT" },
+        @{ e = ([char]::ConvertFromUtf32(0x1F1EA) + [char]::ConvertFromUtf32(0x1F1FA)); c = "EU" },
+        @{ e = ([char]::ConvertFromUtf32(0x1F1EF) + [char]::ConvertFromUtf32(0x1F1F5)); c = "JP" },
+        @{ e = ([char]::ConvertFromUtf32(0x1F1F8) + [char]::ConvertFromUtf32(0x1F1EC)); c = "SG" }
+    )
+    foreach ($fp in $flagPairs) {
+        if ($n.Contains($fp.e)) { return $fp.c }
+    }
+    if ($n -match '(?i)(нидерланд|netherland|amsterdam|\bnl\b)') { return "NL" }
+    if ($n -match '(?i)(герман|german|frankfurt|\bde\b)') { return "DE" }
+    if ($n -match '(?i)(польш|poland|warsaw|\bpl\b)') { return "PL" }
+    if ($n -match '(?i)(финлянд|finland|helsinki|\bfi\b)') { return "FI" }
+    if ($n -match '(?i)(сша|usa|united states|\bus\b)') { return "US" }
+    if ($n -match '(?i)(великобр|london|\buk\b|\bgb\b)') { return "GB" }
+    if ($n -match '(?i)(евро|euro|\beu\b)') { return "EU" }
+    return "WW"
+}
+
+function Get-NodeStableKey([string]$scheme, [string]$hostStr, [int]$port, [string]$cleanName) {
+    $raw = "{0}|{1}|{2}|{3}" -f $scheme.ToLowerInvariant(), $hostStr.ToLowerInvariant(), $port, $cleanName
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        $bytes = $sha.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($raw))
+        return ([BitConverter]::ToString($bytes, 0, 6)).Replace("-", "").ToLowerInvariant()
+    } finally {
+        $sha.Dispose()
+    }
+}
+
+function Parse-SubscriptionUri([string]$uriLine, [string]$subId, [int]$idx) {
+    if ([string]::IsNullOrWhiteSpace($uriLine)) { return $null }
+    $line = $uriLine.Trim()
+    if ($line -notmatch '^([a-zA-Z0-9+.-]+)://(.*)$') { return $null }
+    $scheme = $matches[1].ToLowerInvariant()
+    $body = $matches[2]
+    if ($scheme -eq "hy2") { $scheme = "hysteria2" }
+    if ($scheme -notin @("vless", "trojan", "hysteria2", "vmess", "ss")) { return $null }
+
+    $remark = ""
+    $hashIdx = $body.IndexOf('#')
+    if ($hashIdx -ge 0) {
+        $remarkRaw = $body.Substring($hashIdx + 1)
+        $body = $body.Substring(0, $hashIdx)
+        try { $remark = [Uri]::UnescapeDataString($remarkRaw).Trim() } catch { $remark = $remarkRaw.Trim() }
+    }
+
+    if ($remark -match ([char]::ConvertFromUtf32(0x2B07) + '|⬇️|↓')) { return $null }
+
+    if ($scheme -eq "vmess" -and ($body -notmatch '@')) {
+        $vmJsonRaw = ConvertFrom-SafeBase64 $body
+        if ([string]::IsNullOrWhiteSpace($vmJsonRaw)) { return $null }
+        try {
+            $vm = $vmJsonRaw | ConvertFrom-Json
+            $vmHost = [string]$vm.add
+            $vmPort = [int]$vm.port
+            if ([string]::IsNullOrWhiteSpace($vmHost) -or ($vmHost -in @("127.0.0.1", "0.0.0.0", "localhost")) -or $vmPort -le 0 -or $vmPort -gt 65535) { return $null }
+            $nm = if (-not [string]::IsNullOrWhiteSpace([string]$vm.ps)) { [string]$vm.ps } elseif (-not [string]::IsNullOrWhiteSpace($remark)) { $remark } else { "$vmHost`:$vmPort" }
+            $isRu = Test-IsRuNode $nm $vmHost
+            $cCode = Detect-NodeCountry $nm $isRu
+            $nKey = Get-NodeStableKey "vmess" $vmHost $vmPort $nm
+            $qMap = @{
+                uuid = [string]$vm.id
+                aid  = $(if ($null -ne $vm.aid) { [int]$vm.aid } else { 0 })
+                scy  = $(if ($vm.scy) { [string]$vm.scy } else { "auto" })
+                type = $(if ($vm.net) { ([string]$vm.net).ToLowerInvariant() } else { "tcp" })
+                security = $(if ($vm.tls) { ([string]$vm.tls).ToLowerInvariant() } else { "none" })
+                path = [string]$vm.path
+                host = [string]$vm.host
+                sni  = $(if ($vm.sni) { [string]$vm.sni } else { [string]$vm.host })
+                fp   = [string]$vm.fp
+                alpn = [string]$vm.alpn
+            }
+            return @{
+                id       = ("sub_" + $subId + "_" + $nKey)
+                key      = $nKey
+                sub_id   = $subId
+                name     = $nm
+                label    = $nm
+                scheme   = "vmess"
+                network  = "sub_xray"
+                host     = $vmHost
+                port     = $vmPort
+                country  = $cCode
+                is_ru    = $isRu
+                uri      = $line
+                rtt_ms   = -1
+                is_sub   = $true
+                info     = $qMap
+            }
+        } catch {
+            return $null
+        }
+    }
+
+    if ($scheme -eq "ss" -and ($body -notmatch '@')) {
+        $decSs = ConvertFrom-SafeBase64 $body
+        if ($decSs) { $body = $decSs }
+    }
+
+    if ($body -notmatch '^([^@]+)@(\[[^\]]+\]|[^:/?#]+):(\d+)(?:[^?#]*)(?:\?(.*))?$') { return $null }
+    $userRaw = $matches[1]
+    $hostStr = $matches[2].Trim('[', ']')
+    $portVal = 0
+    if (-not [int]::TryParse($matches[3], [ref]$portVal)) { return $null }
+    $qStr = if ($matches[4]) { $matches[4] } else { "" }
+
+    if ([string]::IsNullOrWhiteSpace($hostStr) -or ($hostStr -in @("127.0.0.1", "0.0.0.0", "localhost")) -or $portVal -le 0 -or $portVal -gt 65535) {
+        return $null
+    }
+
+    $userDecoded = $userRaw
+    try { $userDecoded = [Uri]::UnescapeDataString($userRaw) } catch {}
+    $qMap = Parse-UriQueryMap $qStr
+
+    if ($scheme -eq "ss" -and ($userDecoded -notmatch ':')) {
+        $ssAuth = ConvertFrom-SafeBase64 $userDecoded
+        if ($ssAuth -match ':') { $userDecoded = $ssAuth }
+    }
+
+    $nm = if (-not [string]::IsNullOrWhiteSpace($remark)) { $remark } else { "$hostStr`:$portVal" }
+    $isRu = Test-IsRuNode $nm $hostStr
+    $cCode = Detect-NodeCountry $nm $isRu
+    $nKey = Get-NodeStableKey $scheme $hostStr $portVal $nm
+
+    $infoObj = @{
+        user  = $userDecoded
+        host  = $hostStr
+        port  = $portVal
+        query = $qMap
+    }
+    $netKind = if ($scheme -eq "hysteria2") { "hy2_udp" } else { "sub_xray" }
+
+    return @{
+        id       = ("sub_" + $subId + "_" + $nKey)
+        key      = $nKey
+        sub_id   = $subId
+        name     = $nm
+        label    = $nm
+        scheme   = $scheme
+        network  = $netKind
+        host     = $hostStr
+        port     = $portVal
+        country  = $cCode
+        is_ru    = $isRu
+        uri      = $line
+        rtt_ms   = -1
+        is_sub   = $true
+        sni      = $(if ($qMap["sni"]) { $qMap["sni"] } else { $hostStr })
+        info     = $infoObj
+    }
+}
+
+function Rebuild-SubscriptionNodes($sub, $oldRttByKey) {
+    $exclSet = @{}
+    foreach ($ek in @($sub.excluded_keys)) {
+        if (-not [string]::IsNullOrWhiteSpace([string]$ek)) {
+            $exclSet[([string]$ek).Trim()] = $true
+        }
+    }
+    $nodesList = New-Object System.Collections.ArrayList
+    $seenKeys = @{}
+    $idx = 0
+    foreach ($u in @($sub.raw_uris)) {
+        $parsed = Parse-SubscriptionUri ([string]$u) ([string]$sub.id) $idx
+        $idx++
+        if ($null -eq $parsed) { continue }
+        if ($seenKeys.ContainsKey($parsed.key)) { continue }
+        $seenKeys[$parsed.key] = $true
+        if ($exclSet.ContainsKey($parsed.key)) { continue }
+        if ($null -ne $oldRttByKey -and $oldRttByKey.ContainsKey($parsed.key)) {
+            $parsed.rtt_ms = [int]$oldRttByKey[$parsed.key]
+        }
+        [void]$nodesList.Add($parsed)
+    }
+    $sub.nodes = $nodesList
+}
+
+function Fetch-SubscriptionPayload([string]$url) {
+    if ([string]::IsNullOrWhiteSpace($url)) { return $null }
+    try { [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 } catch {}
+
+    $attempts = @("")
+    if (Test-PortListening 10813) { $attempts = @("", "http://127.0.0.1:10813") }
+
+    $rawBody = ""
+    $profTitle = ""
+    foreach ($px in $attempts) {
+        $resp = $null
+        try {
+            $req = [System.Net.HttpWebRequest]::Create($url)
+            $req.Method = "GET"
+            $req.UserAgent = "v2rayN/6.45"
+            $req.Timeout = 15000
+            $req.ReadWriteTimeout = 15000
+            if ($px) {
+                $req.Proxy = New-Object System.Net.WebProxy($px)
+            } else {
+                $req.Proxy = $null
+            }
+            $resp = $req.GetResponse()
+            $hdrTitle = $resp.Headers["profile-title"]
+            if (-not [string]::IsNullOrWhiteSpace($hdrTitle)) {
+                $ht = $hdrTitle.Trim()
+                if ($ht -match '^base64:(.+)$') {
+                    $decTitle = ConvertFrom-SafeBase64 $matches[1]
+                    if ($decTitle) { $profTitle = $decTitle.Trim() }
+                } else {
+                    $profTitle = $ht
+                }
+            }
+            $sr = New-Object System.IO.StreamReader($resp.GetResponseStream(), [System.Text.Encoding]::UTF8)
+            $rawBody = $sr.ReadToEnd()
+            $sr.Close()
+            if (-not [string]::IsNullOrWhiteSpace($rawBody)) { break }
+        } catch {
+            $rawBody = ""
+        } finally {
+            if ($null -ne $resp) { try { $resp.Close() } catch {} }
+        }
+    }
+
+    if ([string]::IsNullOrWhiteSpace($rawBody)) { return $null }
+    $trimmed = $rawBody.Trim()
+    $textContent = $trimmed
+    if ($trimmed -notmatch '^(vless|trojan|hysteria2|hy2|vmess|ss)://') {
+        $decoded = ConvertFrom-SafeBase64 $trimmed
+        if (-not [string]::IsNullOrWhiteSpace($decoded)) {
+            $textContent = $decoded
+        }
+    }
+
+    $uris = New-Object System.Collections.ArrayList
+    foreach ($ln in ($textContent -split "`r?`n")) {
+        $t = $ln.Trim()
+        if ($t -match '^(vless|trojan|hysteria2|hy2|vmess|ss)://') {
+            [void]$uris.Add($t)
+        }
+    }
+    return @{
+        title = $profTitle
+        uris  = $uris.ToArray()
+    }
+}
+
+function Load-Subscriptions {
+    $script:subscriptions = New-Object System.Collections.ArrayList
+    if (-not (Test-Path -LiteralPath $subsPath)) { return }
+    try {
+        $raw = [System.IO.File]::ReadAllText($subsPath, [System.Text.Encoding]::UTF8)
+        if ([string]::IsNullOrWhiteSpace($raw)) { return }
+        $parsed = $raw | ConvertFrom-Json
+        if ($null -eq $parsed -or $null -eq $parsed.subscriptions) { return }
+        foreach ($item in @($parsed.subscriptions)) {
+            $sid = ([string]$item.id).Trim()
+            if ([string]::IsNullOrWhiteSpace($sid)) { continue }
+            $excl = New-Object System.Collections.ArrayList
+            foreach ($ek in @($item.excluded_keys)) {
+                if (-not [string]::IsNullOrWhiteSpace([string]$ek)) {
+                    [void]$excl.Add(([string]$ek).Trim())
+                }
+            }
+            $rawUris = New-Object System.Collections.ArrayList
+            foreach ($ru in @($item.raw_uris)) {
+                if (-not [string]::IsNullOrWhiteSpace([string]$ru)) {
+                    [void]$rawUris.Add(([string]$ru).Trim())
+                }
+            }
+            $subObj = @{
+                id            = $sid
+                name          = $(if ($item.name) { [string]$item.name } else { "Подписка" })
+                url           = [string]$item.url
+                updated_at    = [string]$item.updated_at
+                excluded_keys = $excl
+                raw_uris      = $rawUris
+                nodes         = (New-Object System.Collections.ArrayList)
+            }
+            Rebuild-SubscriptionNodes $subObj $null
+            [void]$script:subscriptions.Add($subObj)
+        }
+    } catch {
+        Write-DaemonLog "WARNING: Failed loading subscriptions.json: $_"
+    }
+}
+
+function Save-Subscriptions {
+    try {
+        $arr = New-Object System.Collections.ArrayList
+        foreach ($sub in $script:subscriptions) {
+            [void]$arr.Add([ordered]@{
+                id            = [string]$sub.id
+                name          = [string]$sub.name
+                url           = [string]$sub.url
+                updated_at    = [string]$sub.updated_at
+                excluded_keys = @($sub.excluded_keys)
+                raw_uris      = @($sub.raw_uris)
+            })
+        }
+        $payloadObj = [ordered]@{
+            subscriptions = $arr.ToArray()
+        }
+        $json = $payloadObj | ConvertTo-Json -Depth 8 -Compress
+        [System.IO.File]::WriteAllText($subsPath, $json, $utf8NoBom)
+    } catch {
+        Write-DaemonLog "ERROR saving subscriptions.json: $_"
+    }
+}
+
+function Get-MaskedUrl([string]$url) {
+    if ([string]::IsNullOrWhiteSpace($url)) { return "" }
+    try {
+        $u = New-Object System.Uri($url)
+        return "{0}://{1}/***" -f $u.Scheme, $u.Host
+    } catch {
+        return "https://***/"
+    }
+}
+
+function Get-SubscriptionsJson {
+    $subArr = New-Object System.Collections.ArrayList
+    foreach ($sub in $script:subscriptions) {
+        $nodeArr = New-Object System.Collections.ArrayList
+        foreach ($n in $sub.nodes) {
+            [void]$nodeArr.Add([ordered]@{
+                id      = [string]$n.id
+                key     = [string]$n.key
+                name    = [string]$n.name
+                scheme  = [string]$n.scheme
+                host    = [string]$n.host
+                port    = [int]$n.port
+                country = [string]$n.country
+                is_ru   = [bool]$n.is_ru
+                rtt_ms  = [int]$n.rtt_ms
+            })
+        }
+        [void]$subArr.Add([ordered]@{
+            id             = [string]$sub.id
+            name           = [string]$sub.name
+            url_masked     = (Get-MaskedUrl ([string]$sub.url))
+            updated_at     = [string]$sub.updated_at
+            excluded_count = [int]$sub.excluded_keys.Count
+            total_count    = [int]($sub.nodes.Count + $sub.excluded_keys.Count)
+            nodes          = $nodeArr.ToArray()
+        })
+    }
+    return ([ordered]@{ subscriptions = $subArr.ToArray() } | ConvertTo-Json -Depth 8 -Compress)
 }
 
 function Save-State {
@@ -639,12 +1078,11 @@ function Load-State {
                     $candPref = ([string]$obj.preferred_profile).Trim()
                     if ($candPref -eq "auto") {
                         $script:state.preferred_profile = "auto"
+                    } elseif ($candPref.StartsWith("sub_auto_") -and $null -ne (Get-SubscriptionById $candPref.Substring(9))) {
+                        $script:state.preferred_profile = $candPref
                     } else {
-                        $validPref = $false
-                        foreach ($p in $script:vpnProfiles) {
-                            if ($p.id -eq $candPref) { $validPref = $true; break }
-                        }
-                        if ($validPref) {
+                        $foundPref = Get-ProfileById $candPref
+                        if ($null -ne $foundPref) {
                             $script:state.preferred_profile = $candPref
                             $script:state.active_profile = $candPref
                         } else {
@@ -656,12 +1094,9 @@ function Load-State {
                 }
                 if ($null -ne $obj.active_profile -and -not [string]::IsNullOrWhiteSpace([string]$obj.active_profile)) {
                     $candProf = ([string]$obj.active_profile).Trim()
-                    $validProf = $false
-                    foreach ($p in $script:vpnProfiles) {
-                        if ($p.id -eq $candProf) { $validProf = $true; break }
-                    }
-                    if ($validProf) {
-                        if ($script:state.preferred_profile -eq "auto") {
+                    $foundActive = Get-ProfileById $candProf
+                    if ($null -ne $foundActive) {
+                        if ($script:state.preferred_profile -eq "auto" -or $script:state.preferred_profile.StartsWith("sub_auto_")) {
                             $script:state.active_profile = $candProf
                         }
                     } else {
@@ -2153,7 +2588,120 @@ function Build-XrayRoutingRules([string[]]$proxyTags, [string[]]$directTags, [bo
     return '{{"domainStrategy":"AsIs","rules":[{0}]}}' -f ($rules -join ",")
 }
 
+function Build-SubXrayStreamSettings($qMap, [string]$defaultHost, [string]$scheme) {
+    $net = if ($qMap["type"]) { $qMap["type"].ToLowerInvariant() } else { "tcp" }
+    $sec = if ($qMap["security"]) { $qMap["security"].ToLowerInvariant() } else { "none" }
+    if ($scheme -eq "trojan" -and $sec -eq "none" -and $qMap["security"] -ne "none") { $sec = "tls" }
+
+    $ss = [ordered]@{ network = $net }
+    if ($net -eq "ws") {
+        $wsSet = [ordered]@{ path = $(if ($qMap["path"]) { $qMap["path"] } else { "/" }) }
+        if ($qMap["host"]) { $wsSet.host = $qMap["host"] }
+        $ss.wsSettings = $wsSet
+    } elseif ($net -eq "grpc") {
+        $grpcSet = [ordered]@{ serviceName = $(if ($qMap["servicename"]) { $qMap["servicename"] } else { "" }) }
+        if ($qMap["mode"] -eq "multi") { $grpcSet.multiMode = $true }
+        $ss.grpcSettings = $grpcSet
+    } elseif ($net -eq "xhttp" -or $net -eq "splithttp") {
+        $ss.network = "xhttp"
+        $xhSet = [ordered]@{
+            path = $(if ($qMap["path"]) { $qMap["path"] } else { "/" })
+            mode = $(if ($qMap["mode"]) { $qMap["mode"] } else { "auto" })
+        }
+        if ($qMap["host"]) { $xhSet.host = $qMap["host"] }
+        $ss.xhttpSettings = $xhSet
+    }
+
+    if ($sec -eq "reality") {
+        $ss.security = "reality"
+        $ss.realitySettings = [ordered]@{
+            fingerprint = $(if ($qMap["fp"]) { $qMap["fp"] } else { "chrome" })
+            serverName  = $(if ($qMap["sni"]) { $qMap["sni"] } else { $defaultHost })
+            publicKey   = [string]$qMap["pbk"]
+            shortId     = [string]$qMap["sid"]
+            spiderX     = $(if ($qMap["spx"]) { $qMap["spx"] } else { "/" })
+        }
+    } elseif ($sec -eq "tls") {
+        $ss.security = "tls"
+        $tlsSet = [ordered]@{
+            serverName  = $(if ($qMap["sni"]) { $qMap["sni"] } elseif ($qMap["host"]) { $qMap["host"] } else { $defaultHost })
+            fingerprint = $(if ($qMap["fp"]) { $qMap["fp"] } else { "chrome" })
+        }
+        if ($qMap["alpn"]) {
+            $alpnArr = @($qMap["alpn"] -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne "" })
+            if ($alpnArr.Count -gt 0) { $tlsSet.alpn = $alpnArr }
+        }
+        if ($qMap["allowinsecure"] -eq "1" -or $qMap["allowinsecure"] -eq "true" -or $qMap["insecure"] -eq "1") {
+            $tlsSet.allowInsecure = $true
+        }
+        $ss.tlsSettings = $tlsSet
+    }
+
+    $ss.sockopt = [ordered]@{ tcpKeepAliveIdle = 15; tcpKeepAliveInterval = 5; tcpNoDelay = $true }
+    return $ss
+}
+
 function Build-XrayOutboundsForProfile($prof) {
+    if ($prof.is_sub -eq $true) {
+        if ($prof.network -eq "hy2_udp") {
+            return [ordered]@{
+                prof          = $prof
+                host          = [string]$prof.host
+                port          = [int]$prof.port
+                outboundsJson = '[{"tag":"proxy","protocol":"socks","settings":{"servers":[{"address":"127.0.0.1","port":10895}]}},{"tag":"direct","protocol":"freedom"}]'
+            }
+        }
+        $parsedNode = Parse-SubscriptionUri ([string]$prof.uri) ([string]$prof.sub_id) 0
+        $pHost = [string]$prof.host
+        $pPort = [int]$prof.port
+        $ob = $null
+        if ($prof.scheme -eq "vless") {
+            $qMap = $parsedNode.info.query
+            $encStr = if ($qMap["encryption"]) { $qMap["encryption"] } else { "none" }
+            $userObj = [ordered]@{ id = [string]$parsedNode.info.user; encryption = $encStr }
+            if ($qMap["flow"]) { $userObj.flow = [string]$qMap["flow"] }
+            $ob = [ordered]@{
+                tag            = "proxy"
+                protocol       = "vless"
+                settings       = [ordered]@{ vnext = @( [ordered]@{ address = $pHost; port = $pPort; users = @( $userObj ) } ) }
+                streamSettings = (Build-SubXrayStreamSettings $qMap $pHost "vless")
+            }
+        } elseif ($prof.scheme -eq "trojan") {
+            $qMap = $parsedNode.info.query
+            $ob = [ordered]@{
+                tag            = "proxy"
+                protocol       = "trojan"
+                settings       = [ordered]@{ servers = @( [ordered]@{ address = $pHost; port = $pPort; password = [string]$parsedNode.info.user } ) }
+                streamSettings = (Build-SubXrayStreamSettings $qMap $pHost "trojan")
+            }
+        } elseif ($prof.scheme -eq "vmess") {
+            $vm = $parsedNode.info
+            $qMap = @{ type = $vm.type; security = $vm.security; path = $vm.path; host = $vm.host; sni = $vm.sni; fp = $vm.fp; alpn = $vm.alpn }
+            $ob = [ordered]@{
+                tag            = "proxy"
+                protocol       = "vmess"
+                settings       = [ordered]@{ vnext = @( [ordered]@{ address = $pHost; port = $pPort; users = @( [ordered]@{ id = [string]$vm.uuid; alterId = [int]$vm.aid; security = [string]$vm.scy } ) } ) }
+                streamSettings = (Build-SubXrayStreamSettings $qMap $pHost "vmess")
+            }
+        } elseif ($prof.scheme -eq "ss") {
+            $uParts = ([string]$parsedNode.info.user) -split ':', 2
+            $ssMethod = if ($uParts.Count -gt 0) { $uParts[0] } else { "aes-256-gcm" }
+            $ssPass = if ($uParts.Count -gt 1) { $uParts[1] } else { "" }
+            $ob = [ordered]@{
+                tag      = "proxy"
+                protocol = "shadowsocks"
+                settings = [ordered]@{ servers = @( [ordered]@{ address = $pHost; port = $pPort; method = $ssMethod; password = $ssPass } ) }
+            }
+        }
+        $obsJson = (@( $ob, [ordered]@{ tag = "direct"; protocol = "freedom" } ) | ConvertTo-Json -Depth 12 -Compress)
+        return [ordered]@{
+            prof          = $prof
+            host          = $pHost
+            port          = $pPort
+            outboundsJson = $obsJson
+        }
+    }
+
     $baseObj = (Get-Content -Path $xrayCfg -Raw -Encoding UTF8) | ConvertFrom-Json
     $px = $baseObj.outbounds | Where-Object { $_.tag -eq "proxy" } | Select-Object -First 1
     $vn = $px.settings.vnext[0]
@@ -2161,6 +2709,7 @@ function Build-XrayOutboundsForProfile($prof) {
     $st = $px.streamSettings
     $xh = $st.xhttpSettings
     $rl = $st.realitySettings
+    $script:nativeServerHost = [string]$vn.address
 
     $fp = if ($rl -and $rl.fingerprint) { [string]$rl.fingerprint } else { "chrome" }
     $xhPath = if ($xh -and $xh.path) { [string]$xh.path } else { "/cdn/v2/stream" }
@@ -2292,6 +2841,37 @@ function Hot-UpdateXrayRouting {
 }
 
 function Build-Hy2SingBoxConfigJson($prof, [int]$socksPort, [int]$httpPort) {
+    $inbs = @()
+    if ($socksPort -gt 0) {
+        $inbs += [ordered]@{ type = "socks"; tag = "socks-in"; listen = "127.0.0.1"; listen_port = $socksPort }
+    }
+    if ($httpPort -gt 0) {
+        $inbs += [ordered]@{ type = "http"; tag = "http-in"; listen = "127.0.0.1"; listen_port = $httpPort }
+    }
+
+    if ($prof.is_sub -eq $true) {
+        $parsedNode = Parse-SubscriptionUri ([string]$prof.uri) ([string]$prof.sub_id) 0
+        $qMap = $parsedNode.info.query
+        $sniStr = if ($qMap["sni"]) { $qMap["sni"] } else { [string]$prof.host }
+        $isInsecure = ($qMap["insecure"] -eq "1" -or $qMap["allowinsecure"] -eq "1" -or $qMap["allowinsecure"] -eq "true")
+        $tlsObj = [ordered]@{ enabled = $true; server_name = $sniStr; alpn = @("h3") }
+        if ($isInsecure) { $tlsObj.insecure = $true }
+        $hy2Ob = [ordered]@{
+            type        = "hysteria2"
+            tag         = "hy2"
+            server      = [string]$prof.host
+            server_port = [int]$prof.port
+            up_mbps     = 100
+            down_mbps   = 200
+            password    = [string]$parsedNode.info.user
+            tls         = $tlsObj
+        }
+        if ($qMap["obfs"]) {
+            $hy2Ob.obfs = [ordered]@{ type = [string]$qMap["obfs"]; password = [string]$qMap["obfs-password"] }
+        }
+        return ([ordered]@{ log = [ordered]@{ level = "warn" }; inbounds = $inbs; outbounds = @( $hy2Ob ); route = [ordered]@{ final = "hy2" } } | ConvertTo-Json -Depth 10 -Compress)
+    }
+
     $baseObj = (Get-Content -Path $xrayCfg -Raw -Encoding UTF8) | ConvertFrom-Json
     $px = $baseObj.outbounds | Where-Object { $_.tag -eq "proxy" } | Select-Object -First 1
     $vn = $px.settings.vnext[0]
@@ -2299,14 +2879,14 @@ function Build-Hy2SingBoxConfigJson($prof, [int]$socksPort, [int]$httpPort) {
     $rl = $px.streamSettings.realitySettings
     $obfsPass = if ($rl -and $rl.shortId) { [string]$rl.shortId } else { "08563587d32e5a28" }
     $hy2Auth = "laptop-fast:" + [string]$u.id
-    $inbs = @()
+    $inbJsonParts = @()
     if ($socksPort -gt 0) {
-        $inbs += ('{{"type":"socks","tag":"socks-in","listen":"127.0.0.1","listen_port":{0}}}' -f $socksPort)
+        $inbJsonParts += ('{{"type":"socks","tag":"socks-in","listen":"127.0.0.1","listen_port":{0}}}' -f $socksPort)
     }
     if ($httpPort -gt 0) {
-        $inbs += ('{{"type":"http","tag":"http-in","listen":"127.0.0.1","listen_port":{0}}}' -f $httpPort)
+        $inbJsonParts += ('{{"type":"http","tag":"http-in","listen":"127.0.0.1","listen_port":{0}}}' -f $httpPort)
     }
-    $inbsJson = "[" + ($inbs -join ",") + "]"
+    $inbsJson = "[" + ($inbJsonParts -join ",") + "]"
     $hy2ObJson = '[{{"type":"hysteria2","tag":"hy2","server":"{0}","server_ports":["20400:20499"],"hop_interval":"30s","up_mbps":100,"down_mbps":200,"obfs":{{"type":"salamander","password":"{1}"}},"password":"{2}","tls":{{"enabled":true,"server_name":"{3}","alpn":["h3"]}}}}]' -f `
         (Escape-JsonAscii ([string]$vn.address)),
         (Escape-JsonAscii $obfsPass),
@@ -3058,6 +3638,98 @@ function Sync-SystemClockIfSkewed {
     return $false
 }
 
+function Test-NodesTcpFast([array]$nodes, [int]$timeoutMs = 1400) {
+    $res = @{}
+    if (-not $nodes -or $nodes.Count -eq 0) { return $res }
+    $slots = New-Object System.Collections.ArrayList
+    foreach ($n in $nodes) {
+        if ($n.network -eq "hy2_udp") {
+            $n.rtt_ms = 50
+            $res[$n.id] = 50
+            continue
+        }
+        try {
+            $tcp = New-Object System.Net.Sockets.TcpClient
+            $sw = [System.Diagnostics.Stopwatch]::StartNew()
+            $iar = $tcp.BeginConnect([string]$n.host, [int]$n.port, $null, $null)
+            [void]$slots.Add(@{ node = $n; tcp = $tcp; iar = $iar; sw = $sw; done = $false })
+        } catch {
+            $n.rtt_ms = -1
+            $res[$n.id] = -1
+        }
+    }
+    $deadline = (Get-Date).AddMilliseconds($timeoutMs)
+    while ((Get-Date) -lt $deadline) {
+        $pending = 0
+        foreach ($s in $slots) {
+            if ($s.done) { continue }
+            if ($s.iar.IsCompleted) {
+                $s.done = $true
+                $s.sw.Stop()
+                try {
+                    $s.tcp.EndConnect($s.iar)
+                    $ms = [int][Math]::Max(1, $s.sw.ElapsedMilliseconds)
+                    $s.node.rtt_ms = $ms
+                    $res[$s.node.id] = $ms
+                } catch {
+                    $s.node.rtt_ms = -1
+                    $res[$s.node.id] = -1
+                } finally {
+                    try { $s.tcp.Close() } catch {}
+                }
+            } else {
+                $pending++
+            }
+        }
+        if ($pending -eq 0) { break }
+        Start-Sleep -Milliseconds 30
+    }
+    foreach ($s in $slots) {
+        if (-not $s.done) {
+            $s.node.rtt_ms = -1
+            $res[$s.node.id] = -1
+            try { $s.tcp.Close() } catch {}
+        }
+    }
+    return $res
+}
+
+function Select-WorkingSubAutoProfile([string]$subId, [string]$reason, [string]$excludeNodeId = "") {
+    $sub = Get-SubscriptionById $subId
+    if ($null -eq $sub -or $null -eq $sub.nodes -or $sub.nodes.Count -eq 0) { return $false }
+    $activePool = @($sub.nodes | Where-Object { $_.id -ne $excludeNodeId -and (-not (Test-ProfilePenalized $_.id)) })
+    if ($activePool.Count -eq 0) {
+        $activePool = @($sub.nodes | Where-Object { $_.id -ne $excludeNodeId })
+    }
+    if ($activePool.Count -eq 0) { return $false }
+
+    $null = Test-NodesTcpFast $activePool 1400
+    $reachableTcp = @($activePool | Where-Object { $_.rtt_ms -gt 0 } | Sort-Object { [int]$_.rtt_ms })
+    $cands = New-Object System.Collections.ArrayList
+    foreach ($rn in $reachableTcp) {
+        if ($cands.Count -ge 7) { break }
+        [void]$cands.Add($rn)
+    }
+    if ($cands.Count -lt 3) {
+        foreach ($fn in $activePool) {
+            if ($cands.Count -ge 6) { break }
+            if ($cands -notcontains $fn) { [void]$cands.Add($fn) }
+        }
+    }
+    if ($cands.Count -eq 0) { return $false }
+    $win = Select-FastestProfileParallel $cands.ToArray() 5500
+    if ($null -ne $win -and $null -ne $win.prof) {
+        $script:lastProbeRttMs = [int]$win.rtt
+        Clear-ProfilePenalty $win.prof.id
+        $script:profileStableSince = Get-Date
+        $script:state.active_profile = $win.prof.id
+        Save-State
+        Write-DaemonLog "Selected fastest subscription node ($($win.prof.id), $($win.rtt)ms): $reason"
+        return $true
+    }
+    return $false
+}
+
 function Select-WorkingProfile([string]$reason, [bool]$preferDifferent, [bool]$allowSameFirst = $false, [bool]$ignoreRemembered = $false) {
     if ($ignoreRemembered) {
         $script:profilePenaltyUntil = @{}
@@ -3066,59 +3738,70 @@ function Select-WorkingProfile([string]$reason, [bool]$preferDifferent, [bool]$a
     $cur = Get-ActiveProfile
     $pref = [string]$script:state.preferred_profile
     if ($pref -and $pref -ne "auto") {
-        $pinned = $null
-        foreach ($p in $script:vpnProfiles) {
-            if ($p.id -eq $pref) { $pinned = $p; break }
-        }
-        if ($null -ne $pinned) {
-            if (Test-ProfileLive $pinned) {
-                $script:lastProbeRttMs = $script:lastLiveProbeRttMs
-                if ($script:state.active_profile -ne $pinned.id) {
-                    $script:state.active_profile = $pinned.id
-                    Save-State
-                }
-                Write-DaemonLog "Verified pinned VPN profile ($($pinned.id)): $reason"
+        if ($pref.StartsWith("sub_auto_")) {
+            $subId = $pref.Substring(9)
+            $exclId = if ($preferDifferent -and $cur -and $cur.sub_id -eq $subId) { [string]$cur.id } else { "" }
+            if (Select-WorkingSubAutoProfile $subId $reason $exclId) {
                 return $true
             }
-            $fpClock = Get-NetFingerprint
-            if ($fpClock.has_net -and (Sync-SystemClockIfSkewed)) {
+            Write-DaemonLog "WARNING: Subscription auto-select ($subId) found no working node ($reason); falling back to native channels."
+        } else {
+            $pinned = Get-ProfileById $pref
+            if ($null -ne $pinned) {
                 if (Test-ProfileLive $pinned) {
                     $script:lastProbeRttMs = $script:lastLiveProbeRttMs
                     if ($script:state.active_profile -ne $pinned.id) {
                         $script:state.active_profile = $pinned.id
                         Save-State
                     }
-                    Write-DaemonLog "Verified pinned VPN profile ($($pinned.id)) after clock sync: $reason"
+                    Write-DaemonLog "Verified pinned VPN profile ($($pinned.id)): $reason"
                     return $true
                 }
-            }
-            $altAll = @($script:vpnProfiles | Where-Object { $_.id -ne $pinned.id })
-            $altHealthy = @($altAll | Where-Object { -not (Test-ProfilePenalized $_.id) })
-            $altPenalized = @($altAll | Where-Object { Test-ProfilePenalized $_.id })
-            $altWin = $null
-            if ($altHealthy.Count -gt 0) {
-                $altWin = Select-FastestProfileParallel $altHealthy 4500
-            }
-            if (($null -eq $altWin -or $null -eq $altWin.prof) -and $altPenalized.Count -gt 0) {
-                $altWin = Select-FastestProfileParallel $altPenalized 4500
-            }
-            if ($null -ne $altWin -and $null -ne $altWin.prof) {
-                $script:lastProbeRttMs = [int]$altWin.rtt
-                Clear-ProfilePenalty $altWin.prof.id
-                $script:profileStableSince = Get-Date
-                if ($script:state.active_profile -ne $altWin.prof.id) {
-                    $script:state.active_profile = $altWin.prof.id
+                if ($pinned.is_sub -eq $true -and $pinned.sub_id) {
+                    if (Select-WorkingSubAutoProfile $pinned.sub_id "failover from $($pinned.id): $reason" $pinned.id) {
+                        return $true
+                    }
+                }
+                $fpClock = Get-NetFingerprint
+                if ($fpClock.has_net -and (Sync-SystemClockIfSkewed)) {
+                    if (Test-ProfileLive $pinned) {
+                        $script:lastProbeRttMs = $script:lastLiveProbeRttMs
+                        if ($script:state.active_profile -ne $pinned.id) {
+                            $script:state.active_profile = $pinned.id
+                            Save-State
+                        }
+                        Write-DaemonLog "Verified pinned VPN profile ($($pinned.id)) after clock sync: $reason"
+                        return $true
+                    }
+                }
+                $altAll = @($script:vpnProfiles | Where-Object { $_.id -ne $pinned.id })
+                $altHealthy = @($altAll | Where-Object { -not (Test-ProfilePenalized $_.id) })
+                $altPenalized = @($altAll | Where-Object { Test-ProfilePenalized $_.id })
+                $altWin = $null
+                if ($altHealthy.Count -gt 0) {
+                    $altWin = Select-FastestProfileParallel $altHealthy 4500
+                }
+                if (($null -eq $altWin -or $null -eq $altWin.prof) -and $altPenalized.Count -gt 0) {
+                    $altWin = Select-FastestProfileParallel $altPenalized 4500
+                }
+                if ($null -ne $altWin -and $null -ne $altWin.prof) {
+                    $script:lastProbeRttMs = [int]$altWin.rtt
+                    Clear-ProfilePenalty $altWin.prof.id
+                    $script:profileStableSince = Get-Date
+                    if ($script:state.active_profile -ne $altWin.prof.id) {
+                        $script:state.active_profile = $altWin.prof.id
+                        Save-State
+                    }
+                    Write-DaemonLog "WARNING: Pinned VPN profile ($($pinned.id)) failed probe ($reason); temporary emergency failover -> $($altWin.prof.id) ($($altWin.rtt)ms)"
+                    return $true
+                }
+                if ($script:state.active_profile -ne $pinned.id) {
+                    $script:state.active_profile = $pinned.id
                     Save-State
                 }
-                Write-DaemonLog "WARNING: Pinned VPN profile ($($pinned.id)) failed probe ($reason); temporary emergency failover -> $($altWin.prof.id) ($($altWin.rtt)ms)"
-                return $true
+                Write-DaemonLog "WARNING: Pinned VPN profile ($($pinned.id)) failed probe ($reason) and no emergency fallback succeeded; keeping pinned profile."
+                return $false
             }
-            if ($script:state.active_profile -ne $pinned.id) {
-                $script:state.active_profile = $pinned.id
-                Save-State
-            }
-            Write-DaemonLog "WARNING: Pinned VPN profile ($($pinned.id)) failed probe ($reason) and no emergency fallback succeeded; keeping pinned profile."
-            return $false
         }
     }
 
@@ -4623,9 +5306,18 @@ function Get-StatusJson {
     $latMs = if ($script:vpnEnabled) { [int]$script:lastProbeRttMs } else { -1 }
     $custDirectArr = if ($script:state.custom_direct_domains) { [string[]]@($script:state.custom_direct_domains) } else { [string[]]@() }
     $custProxyArr = if ($script:state.custom_proxy_domains) { [string[]]@($script:state.custom_proxy_domains) } else { [string[]]@() }
-    $srvHost = if ($script:vpnServerHost) { [string]$script:vpnServerHost } else { "" }
+    $srvHost = if ($prof -and $prof.is_sub -eq $true -and $prof.host) {
+        [string]$prof.host
+    } elseif ($script:vpnServerHost) {
+        [string]$script:vpnServerHost
+    } elseif ($script:nativeServerHost) {
+        [string]$script:nativeServerHost
+    } else {
+        "77.232.143.169"
+    }
+    $subsCnt = [int]$script:subscriptions.Count
     $b = { param([bool]$v) if ($v) { "true" } else { "false" } }
-    return ('{{"vpn_enabled":{0},"discord_tun_enabled":{1},"autostart_vpn":{2},"bypass_ru":{3},"xray_running":{4},"xray_mode":"{5}","singbox_running":{6},"socks_listening":{7},"tun_up":{8},"tun_metric":{9},"default_route_iface":"{10}","nrpt_active":{11},"uptime_sec":{12},"active_profile":"{13}","active_profile_label":"{14}","active_port":{15},"preferred_profile":"{16}","latency_ms":{17},"custom_direct_domains":{18},"custom_proxy_domains":{19},"apps":{20},"server_host":"{21}","starting":{22}}}' -f `
+    return ('{{"vpn_enabled":{0},"discord_tun_enabled":{1},"autostart_vpn":{2},"bypass_ru":{3},"xray_running":{4},"xray_mode":"{5}","singbox_running":{6},"socks_listening":{7},"tun_up":{8},"tun_metric":{9},"default_route_iface":"{10}","nrpt_active":{11},"uptime_sec":{12},"active_profile":"{13}","active_profile_label":"{14}","active_port":{15},"preferred_profile":"{16}","latency_ms":{17},"custom_direct_domains":{18},"custom_proxy_domains":{19},"apps":{20},"server_host":"{21}","starting":{22},"subscriptions_count":{23}}}' -f `
         (& $b $script:vpnEnabled),
         (& $b $discEnabled),
         (& $b $script:state.autostart_vpn),
@@ -4648,7 +5340,8 @@ function Get-StatusJson {
         (Format-JsonStringArray $custProxyArr),
         (Format-AppsJson $script:state.apps),
         (Escape-JsonAscii $srvHost),
-        (& $b $script:vpnStarting))
+        (& $b $script:vpnStarting),
+        $subsCnt)
 }
 
 function Send-HttpResponse($client, [int]$statusCode, [string]$statusText, [string]$jsonBody) {
@@ -4846,19 +5539,48 @@ function Handle-ControlRequest($client) {
                 }
                 $reqProf = ([string]$payload.profile).Trim()
                 $validProf = ($reqProf -eq "auto")
+                if (-not $validProf -and $reqProf.StartsWith("sub_auto_")) {
+                    $validProf = ($null -ne (Get-SubscriptionById $reqProf.Substring(9)))
+                }
                 if (-not $validProf) {
-                    foreach ($p in $script:vpnProfiles) {
-                        if ($p.id -eq $reqProf) { $validProf = $true; break }
-                    }
+                    $validProf = ($null -ne (Get-ProfileById $reqProf))
                 }
                 if (-not $validProf) {
                     Send-HttpResponse $client 400 "Bad Request" '{"error":"invalid_profile"}'
                     return
                 }
                 $script:state.preferred_profile = $reqProf
-                if ($reqProf -ne "auto") {
+                if ($reqProf -eq "auto") {
+                    Save-State
+                    Write-DaemonLog "VPN profile mode -> auto (fresh race)"
+                    if ($script:vpnEnabled) {
+                        $null = Select-WorkingProfile "switched to auto (fresh race)" $false $false $true
+                    } else {
+                        $script:state.active_profile = "xhttp-443"
+                        if ($script:nativeServerHost) { $script:vpnServerHost = $script:nativeServerHost } else { $script:vpnServerHost = "77.232.143.169" }
+                        Save-State
+                    }
+                } elseif ($reqProf.StartsWith("sub_auto_")) {
+                    $subTargetId = $reqProf.Substring(9)
+                    Save-State
+                    Write-DaemonLog "VPN profile mode -> $reqProf"
+                    if ($script:vpnEnabled) {
+                        $null = Select-WorkingSubAutoProfile $subTargetId "switched to sub_auto" ""
+                    } else {
+                        $subObj = Get-SubscriptionById $subTargetId
+                        if ($subObj -and $subObj.nodes.Count -gt 0) {
+                            $script:state.active_profile = [string]$subObj.nodes[0].id
+                            $script:vpnServerHost = [string]$subObj.nodes[0].host
+                            Save-State
+                        }
+                    }
+                } else {
                     Save-State
                     Write-DaemonLog "Pinned VPN profile -> $reqProf"
+                    $pinnedTarget = Get-ProfileById $reqProf
+                    if ($pinnedTarget -and $pinnedTarget.is_sub) { $script:vpnServerHost = [string]$pinnedTarget.host }
+                    elseif ($script:nativeServerHost) { $script:vpnServerHost = $script:nativeServerHost }
+                    else { $script:vpnServerHost = "77.232.143.169" }
                     if ($script:vpnEnabled) {
                         $foundPin = Select-WorkingProfile "manual pin $reqProf" $false $true
                         if (-not $foundPin -and $script:state.active_profile -ne $reqProf) {
@@ -4868,12 +5590,6 @@ function Handle-ControlRequest($client) {
                     } else {
                         $script:state.active_profile = $reqProf
                         Save-State
-                    }
-                } else {
-                    Save-State
-                    Write-DaemonLog "VPN profile mode -> auto (fresh race)"
-                    if ($script:vpnEnabled) {
-                        $null = Select-WorkingProfile "switched to auto (fresh race)" $false $false $true
                     }
                 }
                 if ($script:vpnEnabled) {
@@ -5227,6 +5943,200 @@ function Handle-ControlRequest($client) {
                 }
                 Send-HttpResponse $client 200 "OK" (Get-StatusJson)
             }
+            "GET /subscriptions" {
+                Send-HttpResponse $client 200 "OK" (Get-SubscriptionsJson)
+            }
+            "POST /subscriptions/add" {
+                $payload = Parse-JsonBody $req.body
+                if ($null -eq $payload -or [string]::IsNullOrWhiteSpace([string]$payload.url)) {
+                    Send-HttpResponse $client 400 "Bad Request" '{"error":"missing_url"}'
+                    return
+                }
+                $subUrl = ([string]$payload.url).Trim()
+                if ($subUrl -notmatch '^https?://') {
+                    Send-HttpResponse $client 400 "Bad Request" '{"error":"invalid_url"}'
+                    return
+                }
+                $fetched = Fetch-SubscriptionPayload $subUrl
+                if ($null -eq $fetched -or $fetched.uris.Count -eq 0) {
+                    Send-HttpResponse $client 400 "Bad Request" '{"error":"fetch_or_parse_failed"}'
+                    return
+                }
+                $subName = ([string]$payload.name).Trim()
+                if ([string]::IsNullOrWhiteSpace($subName)) {
+                    $subName = if ($fetched.title) { [string]$fetched.title } else { "Подписка" }
+                }
+                $existing = $null
+                foreach ($es in $script:subscriptions) {
+                    if ($es.url -eq $subUrl) { $existing = $es; break }
+                }
+                if ($null -ne $existing) {
+                    $oldRtt = @{}
+                    foreach ($on in $existing.nodes) { $oldRtt[$on.key] = $on.rtt_ms }
+                    $existing.raw_uris = [System.Collections.ArrayList]@($fetched.uris)
+                    if ($subName -and (-not [string]::IsNullOrWhiteSpace([string]$payload.name) -or $fetched.title)) {
+                        $existing.name = $subName
+                    }
+                    $existing.updated_at = (Get-Date -Format "yyyy-MM-dd HH:mm")
+                    Rebuild-SubscriptionNodes $existing $oldRtt
+                    Save-Subscriptions
+                    Write-DaemonLog "Updated existing subscription id=$($existing.id) nodes=$($existing.nodes.Count)"
+                    Send-HttpResponse $client 200 "OK" (Get-SubscriptionsJson)
+                    return
+                }
+                $newId = "s" + ([Guid]::NewGuid().ToString("N").Substring(0, 6))
+                $newSub = @{
+                    id            = $newId
+                    name          = $subName
+                    url           = $subUrl
+                    updated_at    = (Get-Date -Format "yyyy-MM-dd HH:mm")
+                    excluded_keys = (New-Object System.Collections.ArrayList)
+                    raw_uris      = ([System.Collections.ArrayList]@($fetched.uris))
+                    nodes         = (New-Object System.Collections.ArrayList)
+                }
+                Rebuild-SubscriptionNodes $newSub $null
+                [void]$script:subscriptions.Add($newSub)
+                Save-Subscriptions
+                Write-DaemonLog "Added subscription id=$newId name='$subName' nodes=$($newSub.nodes.Count)"
+                Send-HttpResponse $client 200 "OK" (Get-SubscriptionsJson)
+            }
+            "POST /subscriptions/refresh" {
+                $payload = Parse-JsonBody $req.body
+                $reqId = if ($null -ne $payload) { ([string]$payload.id).Trim() } else { "" }
+                $sub = Get-SubscriptionById $reqId
+                if ($null -eq $sub) {
+                    Send-HttpResponse $client 404 "Not Found" '{"error":"sub_not_found"}'
+                    return
+                }
+                $fetched = Fetch-SubscriptionPayload ([string]$sub.url)
+                if ($null -eq $fetched -or $fetched.uris.Count -eq 0) {
+                    Send-HttpResponse $client 400 "Bad Request" '{"error":"refresh_failed"}'
+                    return
+                }
+                $oldRtt = @{}
+                foreach ($on in $sub.nodes) { $oldRtt[$on.key] = $on.rtt_ms }
+                $sub.raw_uris = [System.Collections.ArrayList]@($fetched.uris)
+                $sub.updated_at = (Get-Date -Format "yyyy-MM-dd HH:mm")
+                Rebuild-SubscriptionNodes $sub $oldRtt
+                Save-Subscriptions
+                Write-DaemonLog "Refreshed subscription id=$($sub.id) active=$($sub.nodes.Count) excluded=$($sub.excluded_keys.Count)"
+                Send-HttpResponse $client 200 "OK" (Get-SubscriptionsJson)
+            }
+            "POST /subscriptions/delete" {
+                $payload = Parse-JsonBody $req.body
+                $reqId = if ($null -ne $payload) { ([string]$payload.id).Trim() } else { "" }
+                $sub = Get-SubscriptionById $reqId
+                if ($null -eq $sub) {
+                    Send-HttpResponse $client 404 "Not Found" '{"error":"sub_not_found"}'
+                    return
+                }
+                [void]$script:subscriptions.Remove($sub)
+                Save-Subscriptions
+
+                $curPref = [string]$script:state.preferred_profile
+                $curAct = [string]$script:state.active_profile
+                $needReconfigure = ($curPref -eq ("sub_auto_" + $reqId) -or $curPref.StartsWith("sub_" + $reqId + "_") -or $curAct.StartsWith("sub_" + $reqId + "_"))
+                if ($needReconfigure) {
+                    $script:state.preferred_profile = "auto"
+                    $script:state.active_profile = "xhttp-443"
+                    Save-State
+                    if ($script:vpnEnabled) {
+                        $null = Select-WorkingProfile "subscription deleted" $false $false $true
+                        Start-Xray $true | Out-Null
+                        Flush-SystemDnsCache
+                    }
+                }
+                Write-DaemonLog "Deleted subscription id=$reqId"
+                Send-HttpResponse $client 200 "OK" (Get-SubscriptionsJson)
+            }
+            "POST /subscriptions/nodes/exclude" {
+                $payload = Parse-JsonBody $req.body
+                $subId = if ($null -ne $payload) { ([string]$payload.sub_id).Trim() } else { "" }
+                $sub = Get-SubscriptionById $subId
+                if ($null -eq $sub) {
+                    Send-HttpResponse $client 404 "Not Found" '{"error":"sub_not_found"}'
+                    return
+                }
+                $keysToExclude = @{}
+                foreach ($k in @($payload.keys)) {
+                    $ks = ([string]$k).Trim()
+                    if (-not [string]::IsNullOrWhiteSpace($ks)) {
+                        $keysToExclude[$ks] = $true
+                        if ($sub.excluded_keys -notcontains $ks) {
+                            [void]$sub.excluded_keys.Add($ks)
+                        }
+                    }
+                }
+                $oldRtt = @{}
+                foreach ($on in $sub.nodes) { $oldRtt[$on.key] = $on.rtt_ms }
+                Rebuild-SubscriptionNodes $sub $oldRtt
+                Save-Subscriptions
+
+                $curPref = [string]$script:state.preferred_profile
+                $curAct = [string]$script:state.active_profile
+                $activeWasDeleted = $false
+                foreach ($ek in $keysToExclude.Keys) {
+                    $delNodeId = "sub_" + $subId + "_" + $ek
+                    if ($curPref -eq $delNodeId -or $curAct -eq $delNodeId) {
+                        $activeWasDeleted = $true
+                        break
+                    }
+                }
+                if ($activeWasDeleted) {
+                    if ($sub.nodes.Count -gt 0) {
+                        if ($curPref -ne ("sub_auto_" + $subId)) {
+                            $script:state.preferred_profile = "sub_auto_" + $subId
+                        }
+                        if ($script:vpnEnabled) {
+                            $null = Select-WorkingSubAutoProfile $subId "active node excluded" ""
+                            Start-Xray $true | Out-Null
+                            Flush-SystemDnsCache
+                        } else {
+                            $script:state.active_profile = [string]$sub.nodes[0].id
+                            Save-State
+                        }
+                    } else {
+                        $script:state.preferred_profile = "auto"
+                        $script:state.active_profile = "xhttp-443"
+                        Save-State
+                        if ($script:vpnEnabled) {
+                            $null = Select-WorkingProfile "all sub nodes excluded" $false $false $true
+                            Start-Xray $true | Out-Null
+                            Flush-SystemDnsCache
+                        }
+                    }
+                }
+                Write-DaemonLog "Excluded $($keysToExclude.Count) node(s) from subscription id=$subId (remaining=$($sub.nodes.Count))"
+                Send-HttpResponse $client 200 "OK" (Get-SubscriptionsJson)
+            }
+            "POST /subscriptions/nodes/restore" {
+                $payload = Parse-JsonBody $req.body
+                $subId = if ($null -ne $payload) { ([string]$payload.sub_id).Trim() } else { "" }
+                $sub = Get-SubscriptionById $subId
+                if ($null -eq $sub) {
+                    Send-HttpResponse $client 404 "Not Found" '{"error":"sub_not_found"}'
+                    return
+                }
+                $sub.excluded_keys = New-Object System.Collections.ArrayList
+                $oldRtt = @{}
+                foreach ($on in $sub.nodes) { $oldRtt[$on.key] = $on.rtt_ms }
+                Rebuild-SubscriptionNodes $sub $oldRtt
+                Save-Subscriptions
+                Write-DaemonLog "Restored excluded nodes for subscription id=$subId (total=$($sub.nodes.Count))"
+                Send-HttpResponse $client 200 "OK" (Get-SubscriptionsJson)
+            }
+            "POST /subscriptions/probe" {
+                $payload = Parse-JsonBody $req.body
+                $subId = if ($null -ne $payload) { ([string]$payload.sub_id).Trim() } else { "" }
+                $sub = Get-SubscriptionById $subId
+                if ($null -eq $sub) {
+                    Send-HttpResponse $client 404 "Not Found" '{"error":"sub_not_found"}'
+                    return
+                }
+                $null = Test-NodesTcpFast $sub.nodes.ToArray() 1500
+                Write-DaemonLog "Probed subscription id=$subId nodes=$($sub.nodes.Count)"
+                Send-HttpResponse $client 200 "OK" (Get-SubscriptionsJson)
+            }
             default {
                 Send-HttpResponse $client 404 "Not Found" '{"error":"not_found"}'
             }
@@ -5299,6 +6209,7 @@ $listener = $null
 try {
     Stop-UnityMeshProcesses
     Start-Sleep -Milliseconds 200
+    Load-Subscriptions
     Load-State
     $script:vpnStarting = [bool]$script:state.autostart_vpn
     $listener = New-Object System.Net.Sockets.TcpListener([System.Net.IPAddress]::Loopback, 10810)

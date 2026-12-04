@@ -82,6 +82,7 @@ namespace UnityMeshVPNApp
         public List<AppEntry> Apps;
         public long TrafficDownBytes = -1;
         public long TrafficUpBytes = -1;
+        public int SubscriptionsCount;
 
         public DaemonStatus()
         {
@@ -89,6 +90,30 @@ namespace UnityMeshVPNApp
             CustomProxyDomains = new List<string>();
             Apps = new List<AppEntry>();
         }
+    }
+
+    public class SubNodeItem
+    {
+        public string Id = "";
+        public string Key = "";
+        public string Name = "";
+        public string Scheme = "";
+        public string Host = "";
+        public int Port;
+        public string Country = "";
+        public bool IsRu;
+        public int RttMs = -1;
+    }
+
+    public class SubscriptionItem
+    {
+        public string Id = "";
+        public string Name = "";
+        public string UrlMasked = "";
+        public string UpdatedAt = "";
+        public int ExcludedCount;
+        public int TotalCount;
+        public List<SubNodeItem> Nodes = new List<SubNodeItem>();
     }
 
     public class DiscoveredApp
@@ -2053,6 +2078,809 @@ namespace UnityMeshVPNApp
         public string Message = "";
     }
 
+    public class SubscriptionsDialog : Window
+    {
+        private Func<string, string, string, int, string> _apiCall;
+        private Action _onProfileActivated;
+        private ControlTemplate _flatBtnTemplate;
+        private ControlTemplate _checkBoxTemplate;
+        private ControlTemplate _smallBtnTemplate;
+        private string _activeProfileId = "";
+        private string _preferredProfileId = "";
+        private string _selectedSubId = "";
+        private volatile bool _busy;
+
+        private WpfTextBox _urlBox;
+        private WpfTextBox _searchBox;
+        private WpfCheckBox _selectAllBox;
+        private WpfButton _addBtn;
+        private WrapPanel _subPillsPanel;
+        private Border _subMetaCard;
+        private TextBlock _subMetaTitle;
+        private TextBlock _subMetaStats;
+        private WpfButton _refreshBtn;
+        private WpfButton _probeBtn;
+        private WpfButton _autoBtn;
+        private WpfButton _delSubBtn;
+        private WpfButton _delSelectedBtn;
+        private TextBlock _delSelectedBtnText;
+        private WpfButton _delRuBtn;
+        private TextBlock _delRuBtnText;
+        private WpfButton _restoreBtn;
+        private TextBlock _restoreBtnText;
+        private StackPanel _nodesStack;
+        private TextBlock _statusLabel;
+
+        private HashSet<string> _selectedKeys = new HashSet<string>(StringComparer.Ordinal);
+        public List<SubscriptionItem> Subscriptions = new List<SubscriptionItem>();
+        public bool ProfileChanged;
+
+        public SubscriptionsDialog(Window owner, ControlTemplate flatBtnTemplate, string activeProfileId, string preferredProfileId,
+            Func<string, string, string, int, string> apiCall, Action onProfileActivated)
+        {
+            this.Owner = owner;
+            this.Title = "Подписки VPN";
+            this.Width = 560;
+            this.SizeToContent = SizeToContent.Height;
+            this.ResizeMode = ResizeMode.NoResize;
+            this.WindowStyle = WindowStyle.None;
+            this.AllowsTransparency = true;
+            this.Background = WpfBrushes.Transparent;
+            this.WindowStartupLocation = (owner != null && owner.IsVisible) ? WindowStartupLocation.CenterOwner : WindowStartupLocation.CenterScreen;
+            this.FontFamily = new System.Windows.Media.FontFamily("Segoe UI");
+
+            _flatBtnTemplate = flatBtnTemplate;
+            _activeProfileId = activeProfileId ?? "";
+            _preferredProfileId = preferredProfileId ?? "";
+            _apiCall = apiCall;
+            _onProfileActivated = onProfileActivated;
+
+            string cbXaml =
+                "<ControlTemplate xmlns=\"http://schemas.microsoft.com/winfx/2006/xaml/presentation\" xmlns:x=\"http://schemas.microsoft.com/winfx/2006/xaml\" TargetType=\"CheckBox\">" +
+                "<StackPanel Orientation=\"Horizontal\" VerticalAlignment=\"Center\" Cursor=\"Hand\">" +
+                "<Border x:Name=\"box\" Width=\"15\" Height=\"15\" CornerRadius=\"4\" Background=\"#23272E\" BorderBrush=\"#3B424D\" BorderThickness=\"1\" VerticalAlignment=\"Center\">" +
+                "<Path x:Name=\"chk\" Data=\"M 3,7.5 L 6.2,10.8 L 11.8,4.2\" Stroke=\"#181A1D\" StrokeThickness=\"2\" StrokeStartLineCap=\"Round\" StrokeEndLineCap=\"Round\" StrokeLineJoin=\"Round\" Visibility=\"Collapsed\"/>" +
+                "</Border>" +
+                "<ContentPresenter Margin=\"6,0,0,0\" VerticalAlignment=\"Center\"/>" +
+                "</StackPanel>" +
+                "<ControlTemplate.Triggers>" +
+                "<Trigger Property=\"IsChecked\" Value=\"True\">" +
+                "<Setter TargetName=\"box\" Property=\"Background\" Value=\"#7C9E89\"/>" +
+                "<Setter TargetName=\"box\" Property=\"BorderBrush\" Value=\"#93B5A0\"/>" +
+                "<Setter TargetName=\"chk\" Property=\"Visibility\" Value=\"Visible\"/>" +
+                "</Trigger>" +
+                "<Trigger Property=\"IsMouseOver\" Value=\"True\"><Setter TargetName=\"box\" Property=\"BorderBrush\" Value=\"#626C7C\"/></Trigger>" +
+                "</ControlTemplate.Triggers></ControlTemplate>";
+            _checkBoxTemplate = (ControlTemplate)XamlReader.Parse(cbXaml);
+
+            string sbXaml =
+                "<ControlTemplate xmlns=\"http://schemas.microsoft.com/winfx/2006/xaml/presentation\" xmlns:x=\"http://schemas.microsoft.com/winfx/2006/xaml\" TargetType=\"Button\">" +
+                "<Border x:Name=\"bd\" CornerRadius=\"7\" Background=\"{TemplateBinding Background}\" BorderBrush=\"{TemplateBinding BorderBrush}\" BorderThickness=\"{TemplateBinding BorderThickness}\" Padding=\"{TemplateBinding Padding}\" SnapsToDevicePixels=\"True\">" +
+                "<ContentPresenter HorizontalAlignment=\"Center\" VerticalAlignment=\"Center\"/>" +
+                "</Border>" +
+                "<ControlTemplate.Triggers>" +
+                "<Trigger Property=\"IsMouseOver\" Value=\"True\"><Setter TargetName=\"bd\" Property=\"Opacity\" Value=\"0.88\"/></Trigger>" +
+                "<Trigger Property=\"IsEnabled\" Value=\"False\"><Setter TargetName=\"bd\" Property=\"Opacity\" Value=\"0.42\"/></Trigger>" +
+                "</ControlTemplate.Triggers></ControlTemplate>";
+            _smallBtnTemplate = (ControlTemplate)XamlReader.Parse(sbXaml);
+
+            Border outer = new Border();
+            outer.Padding = new Thickness(4);
+            outer.Background = WpfBrushes.Transparent;
+
+            StackPanel dialogHost;
+            Border card = MainWindow.CreateNordicDialogCard(out dialogHost);
+            StackPanel stack = new StackPanel();
+            stack.Margin = new Thickness(16, 13, 16, 15);
+            dialogHost.Children.Add(stack);
+
+            Grid hdr = new Grid();
+            hdr.Background = WpfBrushes.Transparent;
+            hdr.MouseLeftButtonDown += delegate(object sender, MouseButtonEventArgs e)
+            {
+                if (e.ChangedButton == MouseButton.Left) this.DragMove();
+            };
+            hdr.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            hdr.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            TextBlock title = new TextBlock();
+            title.Text = "Подписки VPN (VLESS / Trojan / Hy2)";
+            title.Foreground = MainWindow.BrushFromHex("#DEDAD2");
+            title.FontSize = 14.2;
+            title.FontWeight = FontWeights.SemiBold;
+            title.VerticalAlignment = VerticalAlignment.Center;
+            Grid.SetColumn(title, 0);
+
+            WpfButton xBtn = MainWindow.CreateDialogCloseButton();
+            xBtn.Click += delegate { this.DialogResult = ProfileChanged; this.Close(); };
+            Grid.SetColumn(xBtn, 1);
+            hdr.Children.Add(title);
+            hdr.Children.Add(xBtn);
+            stack.Children.Add(hdr);
+
+            TextBlock subHint = new TextBlock();
+            subHint.Text = "Подписка и список удалённых серверов хранятся локально на вашем ПК и не попадают в GitHub.";
+            subHint.Foreground = MainWindow.BrushFromHex("#8E9299");
+            subHint.FontSize = 10.6;
+            subHint.TextWrapping = TextWrapping.Wrap;
+            subHint.Margin = new Thickness(0, 3, 0, 10);
+            stack.Children.Add(subHint);
+
+            Grid addRow = new Grid();
+            addRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            addRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            _urlBox = new WpfTextBox();
+            _urlBox.Height = 30;
+            _urlBox.Padding = new Thickness(9, 5, 9, 5);
+            _urlBox.Background = MainWindow.BrushFromHex("#141619");
+            _urlBox.Foreground = MainWindow.BrushFromHex("#DEDAD2");
+            _urlBox.CaretBrush = MainWindow.BrushFromHex("#A8C4B2");
+            _urlBox.BorderBrush = MainWindow.BrushFromHex("#2E333B");
+            _urlBox.BorderThickness = new Thickness(1);
+            _urlBox.FontSize = 11.4;
+            _urlBox.ToolTip = "Вставьте https:// ссылку на подписку (Base64 / vless / trojan / hysteria2)";
+            _urlBox.VerticalContentAlignment = VerticalAlignment.Center;
+            _addBtn = new WpfButton();
+            _addBtn.Template = _flatBtnTemplate ?? _smallBtnTemplate;
+            _addBtn.Content = new TextBlock { Text = "+ Добавить", Foreground = MainWindow.BrushFromHex("#A8C4B2"), FontSize = 11.2, FontWeight = FontWeights.SemiBold };
+            _addBtn.Background = MainWindow.BrushFromHex("#202B25");
+            _addBtn.BorderBrush = MainWindow.BrushFromHex("#3B5244");
+            _addBtn.BorderThickness = new Thickness(1);
+            _addBtn.Padding = new Thickness(11, 5, 11, 5);
+            _addBtn.Height = 30;
+            _addBtn.Margin = new Thickness(7, 0, 0, 0);
+            _addBtn.Cursor = System.Windows.Input.Cursors.Hand;
+            _addBtn.Click += delegate { AddSubscriptionFromBox(); };
+            Grid.SetColumn(_addBtn, 1);
+
+            Grid urlWrap = WrapTextBoxWithHint(_urlBox, "https://... ссылка на подписку");
+            Grid.SetColumn(urlWrap, 0);
+            addRow.Children.Add(urlWrap);
+            addRow.Children.Add(_addBtn);
+            stack.Children.Add(addRow);
+
+            _subPillsPanel = new WrapPanel();
+            _subPillsPanel.Margin = new Thickness(0, 9, 0, 0);
+            stack.Children.Add(_subPillsPanel);
+
+            _subMetaCard = MainWindow.CreateGlassCardBorder(10, new Thickness(10, 7, 10, 7));
+            _subMetaCard.Margin = new Thickness(0, 6, 0, 0);
+            _subMetaCard.Visibility = Visibility.Collapsed;
+
+            Grid metaGrid = new Grid();
+            metaGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            metaGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            StackPanel metaLeft = new StackPanel();
+            metaLeft.VerticalAlignment = VerticalAlignment.Center;
+            metaLeft.Margin = new Thickness(0, 0, 10, 0);
+            _subMetaTitle = new TextBlock { Foreground = MainWindow.BrushFromHex("#DEDAD2"), FontSize = 12.0, FontWeight = FontWeights.SemiBold, TextTrimming = TextTrimming.CharacterEllipsis };
+            _subMetaStats = new TextBlock { Foreground = MainWindow.BrushFromHex("#8E9299"), FontSize = 10.2, Margin = new Thickness(0, 1, 0, 0), TextTrimming = TextTrimming.CharacterEllipsis };
+            metaLeft.Children.Add(_subMetaTitle);
+            metaLeft.Children.Add(_subMetaStats);
+            Grid.SetColumn(metaLeft, 0);
+
+            StackPanel metaBtns = new StackPanel { Orientation = WpfOrientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+            _refreshBtn = MakeCompactActionBtn("\u21BB Обновить", "#252930", "#353B45", "#DEDAD2", delegate { RefreshActiveSub(); });
+            _probeBtn = MakeCompactActionBtn("\u26A1 Пинг", "#252930", "#353B45", "#DEDAD2", delegate { ProbeActiveSub(); });
+            _autoBtn = MakeCompactActionBtn("Автоподбор", "#202B25", "#3B5244", "#A8C4B2", delegate { ActivateSubAuto(); });
+            _delSubBtn = MakeCompactActionBtn("\u2715", "#2B2021", "#4A3234", "#D4A19C", delegate { DeleteActiveSub(); });
+            _delSubBtn.ToolTip = "Удалить всю подписку";
+            _refreshBtn.Margin = new Thickness(0, 0, 5, 0);
+            _probeBtn.Margin = new Thickness(0, 0, 5, 0);
+            _autoBtn.Margin = new Thickness(0, 0, 5, 0);
+            metaBtns.Children.Add(_refreshBtn);
+            metaBtns.Children.Add(_probeBtn);
+            metaBtns.Children.Add(_autoBtn);
+            metaBtns.Children.Add(_delSubBtn);
+            Grid.SetColumn(metaBtns, 1);
+
+            metaGrid.Children.Add(metaLeft);
+            metaGrid.Children.Add(metaBtns);
+            _subMetaCard.Child = metaGrid;
+            stack.Children.Add(_subMetaCard);
+
+            Grid filterRow = new Grid();
+            filterRow.Margin = new Thickness(0, 8, 0, 0);
+            filterRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            filterRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            _searchBox = new WpfTextBox();
+            _searchBox.Height = 27;
+            _searchBox.Padding = new Thickness(8, 3, 8, 3);
+            _searchBox.Background = MainWindow.BrushFromHex("#141619");
+            _searchBox.Foreground = MainWindow.BrushFromHex("#DEDAD2");
+            _searchBox.CaretBrush = MainWindow.BrushFromHex("#A8C4B2");
+            _searchBox.BorderBrush = MainWindow.BrushFromHex("#2A2E36");
+            _searchBox.BorderThickness = new Thickness(1);
+            _searchBox.FontSize = 11.0;
+            _searchBox.ToolTip = "Фильтр по названию, стране или протоколу (например: Нидерланды, Trojan, RU)";
+            _searchBox.VerticalContentAlignment = VerticalAlignment.Center;
+            _searchBox.TextChanged += delegate { RebuildNodesList(); };
+            Grid searchWrap = WrapTextBoxWithHint(_searchBox, "Поиск по названию, стране или протоколу...");
+            Grid.SetColumn(searchWrap, 0);
+
+            _selectAllBox = new WpfCheckBox();
+            _selectAllBox.Template = _checkBoxTemplate;
+            _selectAllBox.Content = new TextBlock { Text = "Все", Foreground = MainWindow.BrushFromHex("#9AA0A8"), FontSize = 10.8 };
+            _selectAllBox.Margin = new Thickness(8, 0, 0, 0);
+            _selectAllBox.VerticalAlignment = VerticalAlignment.Center;
+            _selectAllBox.Click += delegate { ToggleSelectAllVisible(); };
+            Grid.SetColumn(_selectAllBox, 1);
+
+            filterRow.Children.Add(searchWrap);
+            filterRow.Children.Add(_selectAllBox);
+            stack.Children.Add(filterRow);
+
+            WrapPanel bulkBar = new WrapPanel();
+            bulkBar.Margin = new Thickness(0, 6, 0, 0);
+
+            _delSelectedBtnText = new TextBlock { Text = "Удалить выбранные (0)", Foreground = MainWindow.BrushFromHex("#D4A19C"), FontSize = 10.6, FontWeight = FontWeights.Medium };
+            _delSelectedBtn = new WpfButton { Template = _smallBtnTemplate, Content = _delSelectedBtnText, Background = MainWindow.BrushFromHex("#2A2022"), BorderBrush = MainWindow.BrushFromHex("#4B3336"), BorderThickness = new Thickness(1), Padding = new Thickness(8, 4, 8, 4), Margin = new Thickness(0, 0, 6, 0), IsEnabled = false, Cursor = System.Windows.Input.Cursors.Hand };
+            _delSelectedBtn.Click += delegate { ExcludeSelectedNodes(); };
+
+            _delRuBtnText = new TextBlock { Text = "Удалить РФ (0)", Foreground = MainWindow.BrushFromHex("#D8C3A0"), FontSize = 10.6, FontWeight = FontWeights.SemiBold };
+            _delRuBtn = new WpfButton { Template = _smallBtnTemplate, Content = _delRuBtnText, Background = MainWindow.BrushFromHex("#28231B"), BorderBrush = MainWindow.BrushFromHex("#4E422F"), BorderThickness = new Thickness(1), Padding = new Thickness(8, 4, 8, 4), Margin = new Thickness(0, 0, 6, 0), Visibility = Visibility.Collapsed, Cursor = System.Windows.Input.Cursors.Hand };
+            _delRuBtn.ToolTip = "Удалить все российские серверы из подписки — они не будут выбираться и автоподбором";
+            _delRuBtn.Click += delegate { ExcludeAllRuNodes(); };
+
+            _restoreBtnText = new TextBlock { Text = "Вернуть скрытые (0)", Foreground = MainWindow.BrushFromHex("#9AA0A8"), FontSize = 10.6 };
+            _restoreBtn = new WpfButton { Template = _smallBtnTemplate, Content = _restoreBtnText, Background = MainWindow.BrushFromHex("#22252B"), BorderBrush = MainWindow.BrushFromHex("#333842"), BorderThickness = new Thickness(1), Padding = new Thickness(8, 4, 8, 4), Visibility = Visibility.Collapsed, Cursor = System.Windows.Input.Cursors.Hand };
+            _restoreBtn.Click += delegate { RestoreExcludedNodes(); };
+
+            bulkBar.Children.Add(_delSelectedBtn);
+            bulkBar.Children.Add(_delRuBtn);
+            bulkBar.Children.Add(_restoreBtn);
+            stack.Children.Add(bulkBar);
+
+            Border listCard = MainWindow.CreateGlassCardBorder(10, new Thickness(6, 4, 4, 4));
+            listCard.Margin = new Thickness(0, 7, 0, 0);
+            listCard.Height = 250;
+
+            ScrollViewer sv = new ScrollViewer();
+            sv.VerticalScrollBarVisibility = ScrollBarVisibility.Auto;
+            sv.HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled;
+            _nodesStack = new StackPanel();
+            _nodesStack.Margin = new Thickness(0, 0, 4, 0);
+            sv.Content = _nodesStack;
+            listCard.Child = sv;
+            stack.Children.Add(listCard);
+
+            _statusLabel = new TextBlock();
+            _statusLabel.Text = "Загрузка подписок...";
+            _statusLabel.Foreground = MainWindow.BrushFromHex("#8E9299");
+            _statusLabel.FontSize = 10.6;
+            _statusLabel.Margin = new Thickness(2, 8, 2, 0);
+            _statusLabel.TextTrimming = TextTrimming.CharacterEllipsis;
+            stack.Children.Add(_statusLabel);
+
+            outer.Child = card;
+            this.Content = outer;
+
+            this.Loaded += delegate
+            {
+                if (_apiCall != null && Subscriptions.Count == 0)
+                {
+                    LoadSubscriptionsAsync();
+                }
+            };
+        }
+
+        private static Grid WrapTextBoxWithHint(WpfTextBox tb, string hint)
+        {
+            Grid g = new Grid();
+            TextBlock ph = new TextBlock();
+            ph.Text = hint;
+            ph.Foreground = MainWindow.BrushFromHex("#5C6370");
+            ph.FontSize = tb.FontSize;
+            ph.Margin = new Thickness(tb.Padding.Left + 2, 0, 8, 0);
+            ph.VerticalAlignment = VerticalAlignment.Center;
+            ph.IsHitTestVisible = false;
+            ph.TextTrimming = TextTrimming.CharacterEllipsis;
+            ph.Visibility = string.IsNullOrEmpty(tb.Text) ? Visibility.Visible : Visibility.Collapsed;
+            tb.TextChanged += delegate
+            {
+                ph.Visibility = string.IsNullOrEmpty(tb.Text) ? Visibility.Visible : Visibility.Collapsed;
+            };
+            g.Children.Add(tb);
+            g.Children.Add(ph);
+            return g;
+        }
+
+        private static string FormatShortSubTime(string iso)
+        {
+            if (string.IsNullOrEmpty(iso)) return "";
+            DateTime dt;
+            if (DateTime.TryParse(iso, CultureInfo.InvariantCulture, DateTimeStyles.AssumeLocal, out dt))
+            {
+                return dt.ToString("dd.MM HH:mm", CultureInfo.InvariantCulture);
+            }
+            return (iso.Length > 16) ? iso.Substring(0, 16) : iso;
+        }
+
+        private WpfButton MakeCompactActionBtn(string text, string bgHex, string bdHex, string fgHex, Action onClick)
+        {
+            WpfButton btn = new WpfButton();
+            btn.Template = _smallBtnTemplate;
+            btn.Content = new TextBlock { Text = text, Foreground = MainWindow.BrushFromHex(fgHex), FontSize = 10.4, FontWeight = FontWeights.Medium };
+            btn.Background = MainWindow.BrushFromHex(bgHex);
+            btn.BorderBrush = MainWindow.BrushFromHex(bdHex);
+            btn.BorderThickness = new Thickness(1);
+            btn.Padding = new Thickness(7, 3.5, 7, 3.5);
+            btn.Cursor = System.Windows.Input.Cursors.Hand;
+            btn.Click += delegate { if (onClick != null) onClick(); };
+            return btn;
+        }
+
+        public static List<SubscriptionItem> ParseSubscriptionsListJson(string json)
+        {
+            List<SubscriptionItem> list = new List<SubscriptionItem>();
+            if (string.IsNullOrEmpty(json)) return list;
+            try
+            {
+                JavaScriptSerializer ser = new JavaScriptSerializer();
+                ser.MaxJsonLength = 8 * 1024 * 1024;
+                Dictionary<string, object> root = ser.Deserialize<Dictionary<string, object>>(json);
+                object subsObj;
+                if (root == null || !root.TryGetValue("subscriptions", out subsObj) || !(subsObj is IEnumerable)) return list;
+                foreach (object sItem in (IEnumerable)subsObj)
+                {
+                    Dictionary<string, object> sd = sItem as Dictionary<string, object>;
+                    if (sd == null) continue;
+                    SubscriptionItem sub = new SubscriptionItem();
+                    sub.Id = MainWindow.GetStr(sd, "id");
+                    sub.Name = MainWindow.GetStr(sd, "name");
+                    sub.UrlMasked = MainWindow.GetStr(sd, "url_masked");
+                    sub.UpdatedAt = MainWindow.GetStr(sd, "updated_at");
+                    sub.ExcludedCount = MainWindow.GetInt(sd, "excluded_count");
+                    sub.TotalCount = MainWindow.GetInt(sd, "total_count");
+
+                    object nodesObj;
+                    if (sd.TryGetValue("nodes", out nodesObj) && nodesObj is IEnumerable)
+                    {
+                        foreach (object nItem in (IEnumerable)nodesObj)
+                        {
+                            Dictionary<string, object> nd = nItem as Dictionary<string, object>;
+                            if (nd == null) continue;
+                            SubNodeItem node = new SubNodeItem();
+                            node.Id = MainWindow.GetStr(nd, "id");
+                            node.Key = MainWindow.GetStr(nd, "key");
+                            node.Name = MainWindow.GetStr(nd, "name");
+                            node.Scheme = MainWindow.GetStr(nd, "scheme");
+                            node.Host = MainWindow.GetStr(nd, "host");
+                            node.Port = MainWindow.GetInt(nd, "port");
+                            node.Country = MainWindow.GetStr(nd, "country");
+                            node.IsRu = MainWindow.GetBool(nd, "is_ru");
+                            node.RttMs = nd.ContainsKey("rtt_ms") ? MainWindow.GetInt(nd, "rtt_ms") : -1;
+                            sub.Nodes.Add(node);
+                        }
+                    }
+                    list.Add(sub);
+                }
+            }
+            catch { }
+            return list;
+        }
+
+        private SubscriptionItem GetCurrentSub()
+        {
+            if (Subscriptions.Count == 0) return null;
+            foreach (SubscriptionItem s in Subscriptions)
+            {
+                if (s.Id == _selectedSubId) return s;
+            }
+            _selectedSubId = Subscriptions[0].Id;
+            return Subscriptions[0];
+        }
+
+        public void ApplySubscriptionsData(List<SubscriptionItem> items, string statusText, string statusHex)
+        {
+            Subscriptions = items ?? new List<SubscriptionItem>();
+            _selectedKeys.Clear();
+            if (Subscriptions.Count > 0)
+            {
+                if (string.IsNullOrEmpty(_selectedSubId) || GetCurrentSub() == null)
+                {
+                    _selectedSubId = Subscriptions[0].Id;
+                }
+            }
+            else
+            {
+                _selectedSubId = "";
+            }
+            RebuildSubPills();
+            RebuildNodesList();
+            if (!string.IsNullOrEmpty(statusText))
+            {
+                _statusLabel.Text = statusText;
+                _statusLabel.Foreground = MainWindow.BrushFromHex(statusHex ?? "#8E9299");
+            }
+        }
+
+        private void SetBusy(bool busy, string msg, string hex)
+        {
+            _busy = busy;
+            _addBtn.IsEnabled = !busy;
+            _refreshBtn.IsEnabled = !busy;
+            _probeBtn.IsEnabled = !busy;
+            _autoBtn.IsEnabled = !busy;
+            _delSubBtn.IsEnabled = !busy;
+            _delRuBtn.IsEnabled = !busy;
+            _restoreBtn.IsEnabled = !busy;
+            if (!busy) UpdateBulkButtonsState();
+            else _delSelectedBtn.IsEnabled = false;
+            if (!string.IsNullOrEmpty(msg))
+            {
+                _statusLabel.Text = msg;
+                _statusLabel.Foreground = MainWindow.BrushFromHex(hex ?? "#C2A679");
+            }
+        }
+
+        private void RunSubsApi(string method, string path, string bodyJson, string waitMsg, string okMsg)
+        {
+            if (_busy || _apiCall == null) return;
+            SetBusy(true, waitMsg, "#C2A679");
+            Task.Factory.StartNew(delegate()
+            {
+                return _apiCall(method, path, bodyJson, 25000);
+            }).ContinueWith(delegate(Task<string> t)
+            {
+                this.Dispatcher.BeginInvoke(new Action(delegate()
+                {
+                    string raw = (t.Exception == null) ? t.Result : "";
+                    SetBusy(false, "", "#8E9299");
+                    if (string.IsNullOrEmpty(raw))
+                    {
+                        _statusLabel.Text = "Не удалось выполнить запрос (проверьте ссылку или интернет)";
+                        _statusLabel.Foreground = MainWindow.BrushFromHex("#D4A19C");
+                        return;
+                    }
+                    List<SubscriptionItem> parsed = ParseSubscriptionsListJson(raw);
+                    ApplySubscriptionsData(parsed, okMsg, "#A8C4B2");
+                }));
+            });
+        }
+
+        private void LoadSubscriptionsAsync()
+        {
+            RunSubsApi("GET", "/subscriptions", null, "Загружаем подписки...", "");
+        }
+
+        private void AddSubscriptionFromBox()
+        {
+            string url = (_urlBox.Text ?? "").Trim();
+            if (string.IsNullOrEmpty(url) || (!url.StartsWith("http://", StringComparison.OrdinalIgnoreCase) && !url.StartsWith("https://", StringComparison.OrdinalIgnoreCase)))
+            {
+                _statusLabel.Text = "Введите корректную http:// или https:// ссылку подписки";
+                _statusLabel.Foreground = MainWindow.BrushFromHex("#D4A19C");
+                return;
+            }
+            string body = "{\"url\":\"" + MainWindow.EscapeJson(url) + "\"}";
+            _urlBox.Text = "";
+            RunSubsApi("POST", "/subscriptions/add", body, "Загружаем и разбираем серверы подписки...", "Подписка добавлена");
+        }
+
+        private void RefreshActiveSub()
+        {
+            SubscriptionItem cur = GetCurrentSub();
+            if (cur == null) return;
+            RunSubsApi("POST", "/subscriptions/refresh", "{\"id\":\"" + MainWindow.EscapeJson(cur.Id) + "\"}", "Обновляем список серверов...", "Список серверов обновлён (скрытые остались скрыты)");
+        }
+
+        private void ProbeActiveSub()
+        {
+            SubscriptionItem cur = GetCurrentSub();
+            if (cur == null) return;
+            RunSubsApi("POST", "/subscriptions/probe", "{\"id\":\"" + MainWindow.EscapeJson(cur.Id) + "\"}", "Замеряем задержку до серверов...", "Пинг серверов обновлён");
+        }
+
+        private void DeleteActiveSub()
+        {
+            SubscriptionItem cur = GetCurrentSub();
+            if (cur == null) return;
+            ProfileChanged = true;
+            RunSubsApi("POST", "/subscriptions/delete", "{\"id\":\"" + MainWindow.EscapeJson(cur.Id) + "\"}", "Удаляем подписку...", "Подписка удалена");
+        }
+
+        private void RestoreExcludedNodes()
+        {
+            SubscriptionItem cur = GetCurrentSub();
+            if (cur == null) return;
+            RunSubsApi("POST", "/subscriptions/nodes/restore", "{\"sub_id\":\"" + MainWindow.EscapeJson(cur.Id) + "\"}", "Возвращаем скрытые серверы...", "Все скрытые серверы восстановлены");
+        }
+
+        private void ExcludeKeys(List<string> keys, string waitMsg, string doneMsg)
+        {
+            SubscriptionItem cur = GetCurrentSub();
+            if (cur == null || keys == null || keys.Count == 0) return;
+            StringBuilder sb = new StringBuilder();
+            sb.Append("{\"sub_id\":\"").Append(MainWindow.EscapeJson(cur.Id)).Append("\",\"keys\":[");
+            for (int i = 0; i < keys.Count; i++)
+            {
+                if (i > 0) sb.Append(",");
+                sb.Append("\"").Append(MainWindow.EscapeJson(keys[i])).Append("\"");
+            }
+            sb.Append("]}");
+            ProfileChanged = true;
+            RunSubsApi("POST", "/subscriptions/nodes/exclude", sb.ToString(), waitMsg, doneMsg);
+        }
+
+        private void ExcludeSelectedNodes()
+        {
+            if (_selectedKeys.Count == 0) return;
+            List<string> ks = new List<string>(_selectedKeys);
+            ExcludeKeys(ks, "Удаляем выбранные серверы (" + ks.Count + ")...", "Удалено серверов: " + ks.Count + " (исключены из автоподбора)");
+        }
+
+        private void ExcludeAllRuNodes()
+        {
+            SubscriptionItem cur = GetCurrentSub();
+            if (cur == null) return;
+            List<string> ks = new List<string>();
+            foreach (SubNodeItem n in cur.Nodes)
+            {
+                if (n.IsRu) ks.Add(n.Key);
+            }
+            if (ks.Count == 0) return;
+            ExcludeKeys(ks, "Удаляем российские серверы (" + ks.Count + ")...", "Все серверы РФ удалены (" + ks.Count + ")");
+        }
+
+        private void ActivateProfileId(string profileId, string waitMsg, string okMsg)
+        {
+            if (_busy || _apiCall == null) return;
+            SetBusy(true, waitMsg, "#C2A679");
+            string body = "{\"profile\":\"" + MainWindow.EscapeJson(profileId) + "\"}";
+            Task.Factory.StartNew(delegate()
+            {
+                return _apiCall("POST", "/config/profile", body, 30000);
+            }).ContinueWith(delegate(Task<string> t)
+            {
+                this.Dispatcher.BeginInvoke(new Action(delegate()
+                {
+                    SetBusy(false, "", "#8E9299");
+                    string raw = (t.Exception == null) ? t.Result : "";
+                    if (!string.IsNullOrEmpty(raw))
+                    {
+                        _preferredProfileId = profileId;
+                        ProfileChanged = true;
+                        DaemonStatus ds = MainWindow.ParseStatusJsonPublic(raw);
+                        if (ds != null && ds.Online) _activeProfileId = ds.ActiveProfile ?? "";
+                        RebuildNodesList();
+                        _statusLabel.Text = okMsg;
+                        _statusLabel.Foreground = MainWindow.BrushFromHex("#A8C4B2");
+                        if (_onProfileActivated != null) _onProfileActivated();
+                    }
+                    else
+                    {
+                        _statusLabel.Text = "Не удалось переключить сервер";
+                        _statusLabel.Foreground = MainWindow.BrushFromHex("#D4A19C");
+                    }
+                }));
+            });
+        }
+
+        private void ActivateSubAuto()
+        {
+            SubscriptionItem cur = GetCurrentSub();
+            if (cur == null || cur.Nodes.Count == 0) return;
+            ActivateProfileId("sub_auto_" + cur.Id, "Запускаем автоподбор быстрого сервера в «" + cur.Name + "»...", "Автоподбор подписки «" + cur.Name + "» включён");
+        }
+
+        private void RebuildSubPills()
+        {
+            _subPillsPanel.Children.Clear();
+            if (Subscriptions.Count == 0)
+            {
+                _subMetaCard.Visibility = Visibility.Collapsed;
+                return;
+            }
+            foreach (SubscriptionItem s in Subscriptions)
+            {
+                bool active = (s.Id == _selectedSubId);
+                string capId = s.Id;
+                WpfButton pill = MakeCompactActionBtn(
+                    s.Name + " (" + s.Nodes.Count + ")",
+                    active ? "#202B25" : "#202327",
+                    active ? "#7C9E89" : "#2E333B",
+                    active ? "#A8C4B2" : "#DEDAD2",
+                    delegate
+                    {
+                        _selectedSubId = capId;
+                        _selectedKeys.Clear();
+                        RebuildSubPills();
+                        RebuildNodesList();
+                    });
+                pill.Margin = new Thickness(0, 0, 6, 4);
+                _subPillsPanel.Children.Add(pill);
+            }
+        }
+
+        private List<SubNodeItem> GetVisibleNodes(SubscriptionItem cur)
+        {
+            List<SubNodeItem> res = new List<SubNodeItem>();
+            if (cur == null) return res;
+            string q = (_searchBox.Text ?? "").Trim().ToLowerInvariant();
+            foreach (SubNodeItem n in cur.Nodes)
+            {
+                if (!string.IsNullOrEmpty(q))
+                {
+                    bool hit = (n.Name != null && n.Name.ToLowerInvariant().IndexOf(q) >= 0) ||
+                               (n.Country != null && n.Country.ToLowerInvariant().IndexOf(q) >= 0) ||
+                               (n.Scheme != null && n.Scheme.ToLowerInvariant().IndexOf(q) >= 0);
+                    if (!hit) continue;
+                }
+                res.Add(n);
+            }
+            return res;
+        }
+
+        private void ToggleSelectAllVisible()
+        {
+            SubscriptionItem cur = GetCurrentSub();
+            if (cur == null) return;
+            List<SubNodeItem> vis = GetVisibleNodes(cur);
+            bool wantChecked = (_selectAllBox.IsChecked == true);
+            foreach (SubNodeItem n in vis)
+            {
+                if (wantChecked) _selectedKeys.Add(n.Key);
+                else _selectedKeys.Remove(n.Key);
+            }
+            RebuildNodesList();
+        }
+
+        private void UpdateBulkButtonsState()
+        {
+            SubscriptionItem cur = GetCurrentSub();
+            int selCount = _selectedKeys.Count;
+            _delSelectedBtnText.Text = "Удалить выбранные (" + selCount + ")";
+            _delSelectedBtn.IsEnabled = (!_busy && selCount > 0);
+
+            int ruCount = 0;
+            if (cur != null)
+            {
+                foreach (SubNodeItem n in cur.Nodes) { if (n.IsRu) ruCount++; }
+            }
+            _delRuBtnText.Text = "Удалить РФ (" + ruCount + ")";
+            _delRuBtn.Visibility = (ruCount > 0) ? Visibility.Visible : Visibility.Collapsed;
+
+            int exclCount = (cur != null) ? cur.ExcludedCount : 0;
+            _restoreBtnText.Text = "Вернуть скрытые (" + exclCount + ")";
+            _restoreBtn.Visibility = (exclCount > 0) ? Visibility.Visible : Visibility.Collapsed;
+        }
+
+        private void RebuildNodesList()
+        {
+            _nodesStack.Children.Clear();
+            SubscriptionItem cur = GetCurrentSub();
+            if (cur == null)
+            {
+                _subMetaCard.Visibility = Visibility.Collapsed;
+                TextBlock empty = new TextBlock { Text = "Пока нет добавленных подписок. Вставьте ссылку сверху и нажмите «+ Добавить».", Foreground = MainWindow.BrushFromHex("#8E9299"), FontSize = 11.2, Margin = new Thickness(6, 12, 6, 12), TextWrapping = TextWrapping.Wrap };
+                _nodesStack.Children.Add(empty);
+                UpdateBulkButtonsState();
+                return;
+            }
+
+            _subMetaCard.Visibility = Visibility.Visible;
+            _subMetaTitle.Text = cur.Name;
+            string shortTs = FormatShortSubTime(cur.UpdatedAt);
+            _subMetaStats.Text = cur.Nodes.Count + " серв." +
+                ((cur.ExcludedCount > 0) ? (" \u2022 скрыто " + cur.ExcludedCount) : "") +
+                ((!string.IsNullOrEmpty(shortTs)) ? (" \u2022 " + shortTs) : "");
+            bool isAutoThisSub = (_preferredProfileId == ("sub_auto_" + cur.Id));
+            TextBlock autoTb = _autoBtn.Content as TextBlock;
+            if (autoTb != null) autoTb.Text = isAutoThisSub ? "\u2713 Автоподбор" : "Автоподбор";
+
+            List<SubNodeItem> vis = GetVisibleNodes(cur);
+            if (vis.Count == 0)
+            {
+                _nodesStack.Children.Add(new TextBlock { Text = "Нет серверов по текущему фильтру.", Foreground = MainWindow.BrushFromHex("#8E9299"), FontSize = 11.0, Margin = new Thickness(6, 10, 6, 10) });
+                UpdateBulkButtonsState();
+                return;
+            }
+
+            for (int i = 0; i < vis.Count; i++)
+            {
+                SubNodeItem n = vis[i];
+                if (i > 0)
+                {
+                    _nodesStack.Children.Add(new Border { Height = 1, Background = MainWindow.BrushFromHex("#24282E"), Margin = new Thickness(4, 1, 4, 1) });
+                }
+                bool isActive = (_activeProfileId == n.Id || _preferredProfileId == n.Id);
+
+                Grid row = new Grid();
+                row.Margin = new Thickness(4, 4, 4, 4);
+                row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+                row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+                WpfCheckBox chk = new WpfCheckBox();
+                chk.Template = _checkBoxTemplate;
+                chk.IsChecked = _selectedKeys.Contains(n.Key);
+                chk.Margin = new Thickness(0, 0, 6, 0);
+                chk.VerticalAlignment = VerticalAlignment.Center;
+                string capKey = n.Key;
+                chk.Click += delegate
+                {
+                    if (chk.IsChecked == true) _selectedKeys.Add(capKey);
+                    else _selectedKeys.Remove(capKey);
+                    UpdateBulkButtonsState();
+                };
+                Grid.SetColumn(chk, 0);
+
+                StackPanel mid = new StackPanel { Orientation = WpfOrientation.Horizontal, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 6, 0) };
+                if (isActive)
+                {
+                    mid.Children.Add(new Ellipse { Width = 6.5, Height = 6.5, Fill = MainWindow.BrushFromHex("#7C9E89"), Margin = new Thickness(0, 0, 6, 0), VerticalAlignment = VerticalAlignment.Center });
+                }
+                TextBlock nm = new TextBlock
+                {
+                    Text = n.Name,
+                    Foreground = MainWindow.BrushFromHex(isActive ? "#A8C4B2" : "#DEDAD2"),
+                    FontSize = 11.2,
+                    FontWeight = isActive ? FontWeights.SemiBold : FontWeights.Normal,
+                    MaxWidth = 228,
+                    TextTrimming = TextTrimming.CharacterEllipsis,
+                    VerticalAlignment = VerticalAlignment.Center
+                };
+                mid.Children.Add(nm);
+
+                Border protoPill = new Border { Background = MainWindow.BrushFromHex("#22262D"), BorderBrush = MainWindow.BrushFromHex("#303640"), BorderThickness = new Thickness(1), CornerRadius = new CornerRadius(5), Padding = new Thickness(4.5, 1, 4.5, 1), Margin = new Thickness(6, 0, 0, 0), VerticalAlignment = VerticalAlignment.Center };
+                string protoTag = (n.Scheme == "hysteria2") ? "HY2" : n.Scheme.ToUpperInvariant();
+                protoPill.Child = new TextBlock { Text = protoTag, Foreground = MainWindow.BrushFromHex("#8E9299"), FontSize = 9.0, FontWeight = FontWeights.SemiBold };
+                mid.Children.Add(protoPill);
+
+                if (n.IsRu)
+                {
+                    Border ruPill = new Border { Background = MainWindow.BrushFromHex("#2A241A"), BorderBrush = MainWindow.BrushFromHex("#52432D"), BorderThickness = new Thickness(1), CornerRadius = new CornerRadius(5), Padding = new Thickness(4.5, 1, 4.5, 1), Margin = new Thickness(4, 0, 0, 0), VerticalAlignment = VerticalAlignment.Center };
+                    ruPill.Child = new TextBlock { Text = "RU", Foreground = MainWindow.BrushFromHex("#D8C3A0"), FontSize = 9.0, FontWeight = FontWeights.SemiBold };
+                    mid.Children.Add(ruPill);
+                }
+                Grid.SetColumn(mid, 1);
+
+                StackPanel right = new StackPanel { Orientation = WpfOrientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+                if (n.RttMs > 0)
+                {
+                    right.Children.Add(new TextBlock
+                    {
+                        Text = n.RttMs + " мс",
+                        Foreground = MainWindow.BrushFromHex((n.RttMs <= 160) ? "#A8C4B2" : "#C2A679"),
+                        FontSize = 10.0,
+                        FontWeight = FontWeights.Medium,
+                        Margin = new Thickness(0, 0, 6, 0),
+                        VerticalAlignment = VerticalAlignment.Center
+                    });
+                }
+
+                SubNodeItem capNode = n;
+                WpfButton useBtn = MakeCompactActionBtn(isActive ? "Активен" : "Выбрать",
+                    isActive ? "#202B25" : "#252930",
+                    isActive ? "#3B5244" : "#353B45",
+                    isActive ? "#A8C4B2" : "#DEDAD2",
+                    delegate { ActivateProfileId(capNode.Id, "Подключаем сервер «" + capNode.Name + "»...", "Выбран сервер: " + capNode.Name); });
+                useBtn.Margin = new Thickness(0, 0, 4, 0);
+
+                WpfButton delOneBtn = MakeCompactActionBtn("\u2715", "#292022", "#463134", "#D4A19C", delegate
+                {
+                    ExcludeKeys(new List<string> { capNode.Key }, "Удаляем сервер...", "Сервер удалён и исключён из автоподбора");
+                });
+                delOneBtn.ToolTip = "Удалить этот сервер";
+
+                right.Children.Add(useBtn);
+                right.Children.Add(delOneBtn);
+                Grid.SetColumn(right, 2);
+
+                row.Children.Add(chk);
+                row.Children.Add(mid);
+                row.Children.Add(right);
+                _nodesStack.Children.Add(row);
+            }
+
+            UpdateBulkButtonsState();
+        }
+    }
+
     internal class MatteTrayColorTable : WinForms.ProfessionalColorTable
     {
         private static readonly System.Drawing.Color BgColor = System.Drawing.Color.FromArgb(24, 26, 29);       // #181A1D
@@ -2527,6 +3355,9 @@ namespace UnityMeshVPNApp
         private TextBlock _profileBtnText;
         private WpfButton _domainsBtn;
         private TextBlock _domainsBtnText;
+        private WpfButton _subsBtn;
+        private TextBlock _subsBtnText;
+        private List<SubscriptionItem> _cachedSubs = new List<SubscriptionItem>();
         private WpfCheckBox _swBypassRu;
         private WpfCheckBox _swAutostart;
         private WpfCheckBox _swMinToTray;
@@ -3199,7 +4030,25 @@ namespace UnityMeshVPNApp
                 {
                     try
                     {
-                        string rawDest = FetchDirectJson("https://ipwho.is/" + Uri.EscapeDataString(destHost) + "?lang=ru", 4000);
+                        string queryHost = destHost;
+                        System.Net.IPAddress parsedIp;
+                        if (!System.Net.IPAddress.TryParse(destHost, out parsedIp))
+                        {
+                            try
+                            {
+                                System.Net.IPAddress[] addrs = Dns.GetHostAddresses(destHost);
+                                foreach (System.Net.IPAddress ipAddr in addrs)
+                                {
+                                    if (ipAddr.AddressFamily == AddressFamily.InterNetwork)
+                                    {
+                                        queryHost = ipAddr.ToString();
+                                        break;
+                                    }
+                                }
+                            }
+                            catch { }
+                        }
+                        string rawDest = FetchDirectJson("https://ipwho.is/" + Uri.EscapeDataString(queryHost) + "?lang=ru", 4000);
                         if (!string.IsNullOrEmpty(rawDest))
                         {
                             JavaScriptSerializer serD = new JavaScriptSerializer();
@@ -5921,6 +6770,56 @@ namespace UnityMeshVPNApp
             domRow.Children.Add(_domainsBtn);
             settingsStack.Children.Add(domRow);
 
+            Border divSubs = new Border();
+            divSubs.Height = 1;
+            divSubs.Background = BrushFromHex("#282B30");
+            settingsStack.Children.Add(divSubs);
+
+            Grid subsRow = new Grid();
+            subsRow.Margin = new Thickness(0, 6, 0, 6);
+            subsRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            subsRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            StackPanel subsTextCol = new StackPanel();
+            subsTextCol.VerticalAlignment = VerticalAlignment.Center;
+            subsTextCol.Margin = new Thickness(0, 0, 8, 0);
+            TextBlock subsTitle = new TextBlock();
+            subsTitle.Text = "Подписки VPN";
+            subsTitle.Foreground = BrushFromHex("#DEDAD2");
+            subsTitle.FontSize = 11.8;
+            subsTitle.FontWeight = FontWeights.Medium;
+            TextBlock subsSub = new TextBlock();
+            subsSub.Text = "Сторонние серверы (VLESS / Trojan / Hy2) с фильтрацией РФ";
+            subsSub.Foreground = BrushFromHex("#8E9299");
+            subsSub.FontSize = 10.1;
+            subsSub.Margin = new Thickness(0, 1, 0, 0);
+            subsTextCol.Children.Add(subsTitle);
+            subsTextCol.Children.Add(subsSub);
+            Grid.SetColumn(subsTextCol, 0);
+
+            _subsBtnText = new TextBlock();
+            _subsBtnText.Text = "Настроить";
+            _subsBtnText.Foreground = BrushFromHex("#DEDAD2");
+            _subsBtnText.FontSize = 11;
+            _subsBtnText.FontWeight = FontWeights.Medium;
+
+            _subsBtn = new WpfButton();
+            _subsBtn.Template = _flatBtnTemplate;
+            _subsBtn.Content = _subsBtnText;
+            _subsBtn.Background = BrushFromHex("#272B31");
+            _subsBtn.BorderBrush = BrushFromHex("#353A42");
+            _subsBtn.BorderThickness = new Thickness(1);
+            _subsBtn.Padding = new Thickness(10, 4.5, 10, 4.5);
+            _subsBtn.VerticalAlignment = VerticalAlignment.Center;
+            _subsBtn.ToolTip = "Добавить подписки и удалить лишние или российские серверы";
+            _subsBtn.Cursor = System.Windows.Input.Cursors.Hand;
+            _subsBtn.Click += SubsBtn_Click;
+            Grid.SetColumn(_subsBtn, 1);
+
+            subsRow.Children.Add(subsTextCol);
+            subsRow.Children.Add(_subsBtn);
+            settingsStack.Children.Add(subsRow);
+
             // Row 3, 4 & 5: Autostart + Minimize to Tray + Global Hotkey
             _swAutostart = CreateSettingSwitchRow(settingsStack, "Автозагрузка с Windows", "Старт в трей и VPN при входе", _switchTemplate, true);
             _swMinToTray = CreateSettingSwitchRow(settingsStack, "Сворачивать в трей", "Оставлять иконку рядом с часами", _switchTemplate, true);
@@ -6590,7 +7489,7 @@ namespace UnityMeshVPNApp
             return cb;
         }
 
-        private static string FormatPreferredProfileShort(string pref)
+        private static string FormatPreferredProfileShort(string pref, DaemonStatus st)
         {
             if (pref == "xhttp-443") return "XHTTP :443 \u25BE";
             if (pref == "hy2-udp") return "Hysteria2 UDP \u25BE";
@@ -6598,6 +7497,16 @@ namespace UnityMeshVPNApp
             if (pref == "xhttp-8443") return "XHTTP :8443 \u25BE";
             if (pref == "ws-80") return "WS :80 \u25BE";
             if (pref == "mobile-2083") return "Mobile :2083 \u25BE";
+            if (!string.IsNullOrEmpty(pref) && pref.StartsWith("sub_auto_"))
+            {
+                return "Подписка \u25BE";
+            }
+            if (!string.IsNullOrEmpty(pref) && pref.StartsWith("sub_"))
+            {
+                string lbl = (st != null && !string.IsNullOrEmpty(st.ActiveProfileLabel)) ? st.ActiveProfileLabel.Trim() : "Сервер";
+                if (lbl.Length > 15) lbl = lbl.Substring(0, 14) + "\u2026";
+                return lbl + " \u25BE";
+            }
             return "Авто \u25BE";
         }
 
@@ -6873,7 +7782,93 @@ namespace UnityMeshVPNApp
             probeRow.IsEnabled = !_probingProfiles;
             _popoverItemsHost.Children.Add(probeRow);
 
+            if (_cachedSubs != null && _cachedSubs.Count > 0)
+            {
+                Border sepSubs = new Border();
+                sepSubs.Height = 1;
+                sepSubs.Background = BrushFromHex("#282D34");
+                sepSubs.Margin = new Thickness(6, 4, 6, 4);
+                _popoverItemsHost.Children.Add(sepSubs);
+
+                foreach (SubscriptionItem sItem in _cachedSubs)
+                {
+                    if (sItem == null || sItem.Nodes.Count == 0) continue;
+                    string autoSubId = "sub_auto_" + sItem.Id;
+                    bool isSubSel = (curPref == autoSubId);
+                    string subTitle = sItem.Name;
+                    if (subTitle.Length > 20) subTitle = subTitle.Substring(0, 19) + "\u2026";
+                    string capAutoId = autoSubId;
+                    string capName = sItem.Name;
+                    _popoverItemsHost.Children.Add(CreatePopoverMenuRow(
+                        isSubSel ? "\u2713" : "\u2601",
+                        "Подписка: " + subTitle,
+                        sItem.Nodes.Count + " серв.",
+                        isSubSel ? "#A8C4B2" : "#DEDAD2",
+                        isSubSel,
+                        delegate
+                        {
+                            string payload = "{\"profile\":\"" + EscapeJson(capAutoId) + "\"}";
+                            RunActionPost("/config/profile", payload, "Подписка...", "Автоподбор сервера из «" + capName + "»...");
+                        }));
+                }
+            }
+
+            Border sepSubsManage = new Border();
+            sepSubsManage.Height = 1;
+            sepSubsManage.Background = BrushFromHex("#282D34");
+            sepSubsManage.Margin = new Thickness(6, 4, 6, 4);
+            _popoverItemsHost.Children.Add(sepSubsManage);
+
+            _popoverItemsHost.Children.Add(CreatePopoverMenuRow(
+                "\u2699",
+                "Подписки и серверы...",
+                (_lastStatus.SubscriptionsCount > 0) ? (_lastStatus.SubscriptionsCount + " подп.") : "+",
+                "#DEDAD2",
+                false,
+                delegate
+                {
+                    SubsBtn_Click(this, new RoutedEventArgs());
+                }));
+
             ShowInWindowPopover(anchor, opensUpward);
+        }
+
+        private void RefreshCachedSubscriptionsAsync()
+        {
+            Task.Factory.StartNew(delegate()
+            {
+                return CallDaemonRawJson("GET", "/subscriptions", null, 5000);
+            }).ContinueWith(delegate(Task<string> t)
+            {
+                string raw = (t.Exception == null) ? t.Result : "";
+                if (string.IsNullOrEmpty(raw)) return;
+                List<SubscriptionItem> items = SubscriptionsDialog.ParseSubscriptionsListJson(raw);
+                this.Dispatcher.BeginInvoke(new Action(delegate()
+                {
+                    if (_allowClose) return;
+                    _cachedSubs = items;
+                }));
+            });
+        }
+
+        private void SubsBtn_Click(object sender, RoutedEventArgs e)
+        {
+            if (_actionInFlight || _lastStatus == null || !_lastStatus.Online) return;
+            string actId = _lastStatus.ActiveProfile ?? "";
+            string prefId = _lastStatus.PreferredProfile ?? "auto";
+            SubscriptionsDialog dlg = new SubscriptionsDialog(
+                this,
+                _flatBtnTemplate,
+                actId,
+                prefId,
+                delegate(string m, string p, string b, int t) { return CallDaemonRawJson(m, p, b, t); },
+                delegate { PollStatusAsync(); RefreshCachedSubscriptionsAsync(); });
+            dlg.ShowDialog();
+            if (dlg.Subscriptions != null)
+            {
+                _cachedSubs = dlg.Subscriptions;
+            }
+            PollStatusAsync();
         }
 
         private void RunProfilesProbeAsync(bool reopenMenu, UIElement reopenAnchor)
@@ -8575,7 +9570,7 @@ namespace UnityMeshVPNApp
             return _cachedToken;
         }
 
-        private static string EscapeJson(string s)
+        public static string EscapeJson(string s)
         {
             if (s == null) return "";
             StringBuilder sb = new StringBuilder();
@@ -8749,10 +9744,22 @@ namespace UnityMeshVPNApp
 
         private static DaemonStatus CallDaemonApi(string method, string path, string jsonBody, int timeoutMs)
         {
-            DaemonStatus status = new DaemonStatus();
             try
             {
                 string json = CallDaemonRawJson(method, path, jsonBody, timeoutMs);
+                return ParseStatusJsonPublic(json);
+            }
+            catch
+            {
+                return new DaemonStatus();
+            }
+        }
+
+        public static DaemonStatus ParseStatusJsonPublic(string json)
+        {
+            DaemonStatus status = new DaemonStatus();
+            try
+            {
                 if (string.IsNullOrEmpty(json)) return status;
 
                 JavaScriptSerializer ser = new JavaScriptSerializer();
@@ -8781,6 +9788,7 @@ namespace UnityMeshVPNApp
                     status.PreferredProfile = !string.IsNullOrEmpty(prefProf) ? prefProf : "auto";
                     status.LatencyMs = d.ContainsKey("latency_ms") ? GetInt(d, "latency_ms") : -1;
                     status.ServerHost = GetStr(d, "server_host");
+                    status.SubscriptionsCount = d.ContainsKey("subscriptions_count") ? GetInt(d, "subscriptions_count") : 0;
 
                     object custDirectObj;
                     if (d.TryGetValue("custom_direct_domains", out custDirectObj) && custDirectObj is IEnumerable)
@@ -8840,14 +9848,14 @@ namespace UnityMeshVPNApp
             return CallDaemonApi("GET", "/status", null, 6000);
         }
 
-        private static bool GetBool(Dictionary<string, object> d, string key)
+        public static bool GetBool(Dictionary<string, object> d, string key)
         {
             object val;
             if (d.TryGetValue(key, out val) && val is bool) return (bool)val;
             return false;
         }
 
-        private static int GetInt(Dictionary<string, object> d, string key)
+        public static int GetInt(Dictionary<string, object> d, string key)
         {
             object val;
             if (d.TryGetValue(key, out val) && val != null)
@@ -8858,7 +9866,7 @@ namespace UnityMeshVPNApp
             return 0;
         }
 
-        private static string GetStr(Dictionary<string, object> d, string key)
+        public static string GetStr(Dictionary<string, object> d, string key)
         {
             object val;
             if (d.TryGetValue(key, out val) && val != null) return val.ToString();
@@ -8894,8 +9902,10 @@ namespace UnityMeshVPNApp
                     _profileBtnText.Text = "\u2014";
                     if (_homeChannelBtn != null) _homeChannelBtn.IsEnabled = false;
                     if (_homeChannelBtnText != null) _homeChannelBtnText.Text = "\u2014";
-                    _domainsBtn.IsEnabled = false;
-                    _domainsBtnText.Text = "Настроить";
+                    if (_domainsBtn != null) _domainsBtn.IsEnabled = false;
+                    if (_domainsBtnText != null) _domainsBtnText.Text = "Настроить";
+                    if (_subsBtn != null) _subsBtn.IsEnabled = false;
+                    if (_subsBtnText != null) _subsBtnText.Text = "Настроить";
                     if (_leakCheckBtn != null) _leakCheckBtn.IsEnabled = false;
                     if (_geodataBtn != null) _geodataBtn.IsEnabled = false;
                     _reconnectBtn.IsEnabled = false;
@@ -8949,12 +9959,20 @@ namespace UnityMeshVPNApp
             {
                 RefreshOriginGeoAsync(false);
             }
+            if (st.SubscriptionsCount > 0 && (_cachedSubs == null || _cachedSubs.Count != st.SubscriptionsCount))
+            {
+                RefreshCachedSubscriptionsAsync();
+            }
+            else if (st.SubscriptionsCount == 0 && _cachedSubs != null && _cachedSubs.Count > 0)
+            {
+                _cachedSubs.Clear();
+            }
 
             if (_daemonBanner.Visibility != Visibility.Collapsed) _daemonBanner.Visibility = Visibility.Collapsed;
             bool controlsReady = !st.Starting;
             if (_powerButton.IsEnabled != controlsReady) _powerButton.IsEnabled = controlsReady;
             if (_profileBtn.IsEnabled != controlsReady) _profileBtn.IsEnabled = controlsReady;
-            string shortProf = FormatPreferredProfileShort(st.PreferredProfile);
+            string shortProf = FormatPreferredProfileShort(st.PreferredProfile, st);
             _profileBtnText.Text = shortProf;
             if (_homeChannelBtn != null && _homeChannelBtn.IsEnabled != controlsReady) _homeChannelBtn.IsEnabled = controlsReady;
             if (_homeChannelBtnText != null && _homeChannelBtnText.Text != shortProf) _homeChannelBtnText.Text = shortProf;
@@ -8962,6 +9980,8 @@ namespace UnityMeshVPNApp
             int domRulesCnt = ((st.CustomDirectDomains != null) ? st.CustomDirectDomains.Count : 0) +
                               ((st.CustomProxyDomains != null) ? st.CustomProxyDomains.Count : 0);
             _domainsBtnText.Text = (domRulesCnt > 0) ? ("Настроить (" + domRulesCnt + ")") : "Настроить";
+            if (_subsBtn != null && _subsBtn.IsEnabled != controlsReady) _subsBtn.IsEnabled = controlsReady;
+            if (_subsBtnText != null) _subsBtnText.Text = (st.SubscriptionsCount > 0) ? ("Открыть (" + st.SubscriptionsCount + ")") : "Настроить";
             if (_leakCheckBtn != null && _leakCheckBtn.IsEnabled != controlsReady) _leakCheckBtn.IsEnabled = controlsReady;
             if (_geodataBtn != null && _geodataBtn.IsEnabled != controlsReady) _geodataBtn.IsEnabled = controlsReady;
             if (_reconnectBtn.IsEnabled != controlsReady) _reconnectBtn.IsEnabled = controlsReady;
@@ -9007,9 +10027,16 @@ namespace UnityMeshVPNApp
                 string pinTag = "";
                 if (!string.IsNullOrEmpty(st.PreferredProfile) && st.PreferredProfile != "auto")
                 {
-                    pinTag = (st.PreferredProfile == st.ActiveProfile)
-                        ? " \u2022 закреплён"
-                        : " \u2022 резерв (аварийно)";
+                    if (st.PreferredProfile.StartsWith("sub_auto_"))
+                    {
+                        pinTag = " \u2022 автоподбор";
+                    }
+                    else
+                    {
+                        pinTag = (st.PreferredProfile == st.ActiveProfile)
+                            ? " \u2022 закреплён"
+                            : " \u2022 резерв (аварийно)";
+                    }
                 }
                 string heroSub = _destCity + " \u2022 " + profLabel + pinTag;
                 if (_lastHeroVisualState != "on")
@@ -9076,7 +10103,7 @@ namespace UnityMeshVPNApp
                     {
                         _trayChannelMenu.Enabled = true;
                         string curChTray = string.IsNullOrEmpty(st.PreferredProfile) ? "auto" : st.PreferredProfile;
-                        string chShort = FormatPreferredProfileShort(curChTray).Replace(" \u25BE", "");
+                        string chShort = FormatPreferredProfileShort(curChTray, st).Replace(" \u25BE", "");
                         string wantChTitle = "Канал: " + chShort;
                         if (_trayChannelMenu.Text != wantChTitle) _trayChannelMenu.Text = wantChTitle;
                         foreach (KeyValuePair<string, WinForms.ToolStripMenuItem> kv in _trayChannelItems)
@@ -9173,7 +10200,7 @@ namespace UnityMeshVPNApp
                     {
                         _trayChannelMenu.Enabled = true;
                         string curChTrayOff = string.IsNullOrEmpty(st.PreferredProfile) ? "auto" : st.PreferredProfile;
-                        string chShortOff = FormatPreferredProfileShort(curChTrayOff).Replace(" \u25BE", "");
+                        string chShortOff = FormatPreferredProfileShort(curChTrayOff, st).Replace(" \u25BE", "");
                         string wantChTitleOff = "Канал: " + chShortOff;
                         if (_trayChannelMenu.Text != wantChTitleOff) _trayChannelMenu.Text = wantChTitleOff;
                         foreach (KeyValuePair<string, WinForms.ToolStripMenuItem> kv in _trayChannelItems)
@@ -9289,7 +10316,8 @@ namespace UnityMeshVPNApp
             _powerButton.IsEnabled = false;
             _profileBtn.IsEnabled = false;
             if (_homeChannelBtn != null) _homeChannelBtn.IsEnabled = false;
-            _domainsBtn.IsEnabled = false;
+            if (_domainsBtn != null) _domainsBtn.IsEnabled = false;
+            if (_subsBtn != null) _subsBtn.IsEnabled = false;
             _reconnectBtn.IsEnabled = false;
             if (_repairBtn != null) _repairBtn.IsEnabled = false;
             _rescanBrowsersBtn.IsEnabled = false;
