@@ -3426,8 +3426,6 @@ namespace UnityMeshVPNApp
         private StackPanel _appsListStack;
         private TextBlock _diagText;
 
-        private WpfButton _profileBtn;
-        private TextBlock _profileBtnText;
         private WpfButton _domainsBtn;
         private TextBlock _domainsBtnText;
         private WpfButton _subsBtn;
@@ -7577,58 +7575,7 @@ namespace UnityMeshVPNApp
 
             StackPanel settingsStack = new StackPanel();
 
-            // Row 1: Connection Profile
-            Grid profRow = new Grid();
-            profRow.Margin = new Thickness(0, 6, 0, 6);
-            profRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-            profRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-
-            StackPanel profTextCol = new StackPanel();
-            profTextCol.VerticalAlignment = VerticalAlignment.Center;
-            profTextCol.Margin = new Thickness(0, 0, 8, 0);
-            TextBlock profTitle = new TextBlock();
-            profTitle.Text = "Канал подключения";
-            profTitle.Foreground = BrushFromHex("#DEDAD2");
-            profTitle.FontSize = 11.8;
-            profTitle.FontWeight = FontWeights.Medium;
-            TextBlock profSub = new TextBlock();
-            profSub.Text = "Авто или закреплённый режим";
-            profSub.Foreground = BrushFromHex("#8E9299");
-            profSub.FontSize = 10.1;
-            profSub.Margin = new Thickness(0, 1, 0, 0);
-            profTextCol.Children.Add(profTitle);
-            profTextCol.Children.Add(profSub);
-            Grid.SetColumn(profTextCol, 0);
-
-            _profileBtnText = new TextBlock();
-            _profileBtnText.Text = "Авто \u25BE";
-            _profileBtnText.Foreground = BrushFromHex("#DEDAD2");
-            _profileBtnText.FontSize = 11;
-            _profileBtnText.FontWeight = FontWeights.SemiBold;
-
-            _profileBtn = new WpfButton();
-            _profileBtn.Template = _flatBtnTemplate;
-            _profileBtn.FocusVisualStyle = null;
-            _profileBtn.Content = _profileBtnText;
-            _profileBtn.Background = BrushFromHex("#272B31");
-            _profileBtn.BorderBrush = BrushFromHex("#353A42");
-            _profileBtn.BorderThickness = new Thickness(1);
-            _profileBtn.Padding = new Thickness(10, 4.5, 10, 4.5);
-            _profileBtn.VerticalAlignment = VerticalAlignment.Center;
-            _profileBtn.Cursor = System.Windows.Input.Cursors.Hand;
-            _profileBtn.Click += ProfileBtn_Click;
-            Grid.SetColumn(_profileBtn, 1);
-
-            profRow.Children.Add(profTextCol);
-            profRow.Children.Add(_profileBtn);
-            settingsStack.Children.Add(profRow);
-
-            Border divDom = new Border();
-            divDom.Height = 1;
-            divDom.Background = BrushFromHex("#282B30");
-            settingsStack.Children.Add(divDom);
-
-            // Row 2: Domain Exceptions
+            // Row 1: Domain Exceptions
             Grid domRow = new Grid();
             domRow.Margin = new Thickness(0, 6, 0, 6);
             domRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
@@ -8600,7 +8547,7 @@ namespace UnityMeshVPNApp
         private void ProfileBtn_Click(object sender, RoutedEventArgs e)
         {
             if (_actionInFlight || _lastStatus == null || !_lastStatus.Online) return;
-            UIElement anchor = (sender as UIElement) ?? _profileBtn;
+            UIElement anchor = (sender as UIElement) ?? _homeChannelBtn;
             OpenChannelPopover(anchor);
         }
 
@@ -8883,7 +8830,7 @@ namespace UnityMeshVPNApp
                             _diagText.Text = "Ни один канал не ответил — проверьте сеть";
                             _diagText.Foreground = BrushFromHex("#D4A19C");
                         }
-                        UIElement targetAnchor = (reopenAnchor != null && reopenAnchor.IsVisible) ? reopenAnchor : _profileBtn;
+                        UIElement targetAnchor = (reopenAnchor != null && reopenAnchor.IsVisible) ? reopenAnchor : _homeChannelBtn;
                         if (reopenMenu && IsWindowActivelyShown() && targetAnchor != null && targetAnchor.IsEnabled)
                         {
                             ProfileBtn_Click(targetAnchor, null);
@@ -10830,8 +10777,6 @@ namespace UnityMeshVPNApp
                     _lastHeroVisualState = "offline";
                     _daemonBanner.Visibility = Visibility.Visible;
                     _powerButton.IsEnabled = false;
-                    _profileBtn.IsEnabled = false;
-                    _profileBtnText.Text = "\u2014";
                     if (_homeChannelBtn != null) _homeChannelBtn.IsEnabled = false;
                     if (_homeChannelBtnText != null) _homeChannelBtnText.Text = "\u2014";
                     if (_domainsBtn != null) _domainsBtn.IsEnabled = false;
@@ -10914,9 +10859,7 @@ namespace UnityMeshVPNApp
             if (_daemonBanner.Visibility != Visibility.Collapsed) _daemonBanner.Visibility = Visibility.Collapsed;
             bool controlsReady = !st.Starting;
             if (_powerButton.IsEnabled != controlsReady) _powerButton.IsEnabled = controlsReady;
-            if (_profileBtn.IsEnabled != controlsReady) _profileBtn.IsEnabled = controlsReady;
             string shortProf = FormatPreferredProfileShort(st.PreferredProfile, st);
-            _profileBtnText.Text = shortProf;
             if (_homeChannelBtn != null && _homeChannelBtn.IsEnabled != controlsReady) _homeChannelBtn.IsEnabled = controlsReady;
             if (_homeChannelBtnText != null && _homeChannelBtnText.Text != shortProf) _homeChannelBtnText.Text = shortProf;
             if (_domainsBtn.IsEnabled != controlsReady) _domainsBtn.IsEnabled = controlsReady;
@@ -11257,7 +11200,6 @@ namespace UnityMeshVPNApp
             _actionInFlight = true;
             _lastHeroVisualState = "transition";
             _powerButton.IsEnabled = false;
-            _profileBtn.IsEnabled = false;
             if (_homeChannelBtn != null) _homeChannelBtn.IsEnabled = false;
             if (_domainsBtn != null) _domainsBtn.IsEnabled = false;
             if (_subsBtn != null) _subsBtn.IsEnabled = false;
