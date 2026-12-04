@@ -2264,7 +2264,8 @@ namespace UnityMeshVPNApp
             StackPanel metaBtns = new StackPanel { Orientation = WpfOrientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
             _refreshBtn = MakeCompactActionBtn("\u21BB Обновить", "#252930", "#353B45", "#DEDAD2", delegate { RefreshActiveSub(); });
             _probeBtn = MakeCompactActionBtn("\u26A1 Пинг", "#252930", "#353B45", "#DEDAD2", delegate { ProbeActiveSub(); });
-            _autoBtn = MakeCompactActionBtn("Автоподбор", "#202B25", "#3B5244", "#A8C4B2", delegate { ActivateSubAuto(); });
+            _autoBtn = MakeCompactActionBtn("\u2605 Автоподбор", "#202B25", "#3B5244", "#A8C4B2", delegate { ActivateSubAuto(); });
+            _autoBtn.ToolTip = "Приоритетный умный автоподбор лучшего сервера из подписки";
             _delSubBtn = MakeCompactActionBtn("\u2715", "#2B2021", "#4A3234", "#D4A19C", delegate { DeleteActiveSub(); });
             _delSubBtn.ToolTip = "Удалить всю подписку";
             _refreshBtn.Margin = new Thickness(0, 0, 5, 0);
@@ -2770,7 +2771,7 @@ namespace UnityMeshVPNApp
                 ((!string.IsNullOrEmpty(shortTs)) ? (" \u2022 " + shortTs) : "");
             bool isAutoThisSub = (_preferredProfileId == ("sub_auto_" + cur.Id));
             TextBlock autoTb = _autoBtn.Content as TextBlock;
-            if (autoTb != null) autoTb.Text = isAutoThisSub ? "\u2713 Автоподбор" : "Автоподбор";
+            if (autoTb != null) autoTb.Text = isAutoThisSub ? "\u2713 Автоподбор" : "\u2605 Автоподбор";
 
             List<SubNodeItem> vis = GetVisibleNodes(cur);
             if (vis.Count == 0)
@@ -2853,12 +2854,18 @@ namespace UnityMeshVPNApp
                     });
                 }
 
+                bool isManualPin = (_preferredProfileId == n.Id);
+                bool isAutoCurrent = (!isManualPin && _activeProfileId == n.Id);
+                string useLabel = isManualPin ? "Вручную \u2713" : (isAutoCurrent ? "Авто \u2713" : "Выбрать");
                 SubNodeItem capNode = n;
-                WpfButton useBtn = MakeCompactActionBtn(isActive ? "Активен" : "Выбрать",
+                WpfButton useBtn = MakeCompactActionBtn(useLabel,
                     isActive ? "#202B25" : "#252930",
                     isActive ? "#3B5244" : "#353B45",
                     isActive ? "#A8C4B2" : "#DEDAD2",
                     delegate { ActivateProfileId(capNode.Id, "Подключаем сервер «" + capNode.Name + "»...", "Выбран сервер: " + capNode.Name); });
+                useBtn.ToolTip = isManualPin
+                    ? "Этот сервер закреплён вручную (для автовыбора нажмите «Автоподбор»)"
+                    : "Закрепить этот сервер вручную";
                 useBtn.Margin = new Thickness(0, 0, 4, 0);
 
                 WpfButton delOneBtn = MakeCompactActionBtn("\u2715", "#292022", "#463134", "#D4A19C", delegate
@@ -3204,7 +3211,18 @@ namespace UnityMeshVPNApp
         private string _destCity = "Хельсинки";
         private double _destLat = 60.1699;
         private double _destLon = 24.9384;
-        private string _resolvedDestHost = "";
+        private sealed class DestGeoEntry
+        {
+            public string City;
+            public double Lat;
+            public double Lon;
+            public long SavedTicks;
+        }
+
+        private string _resolvedDestKey = "";
+        private string _pendingDestKey = "";
+        private volatile bool _destGeoInFlight;
+        private readonly Dictionary<string, DestGeoEntry> _destGeoCache = new Dictionary<string, DestGeoEntry>(StringComparer.Ordinal);
         private volatile bool _geoInFlight;
         private long _lastGeoSuccessTicks;
         private string _mapVisualMode = "off";
@@ -3878,7 +3896,44 @@ namespace UnityMeshVPNApp
             { "Berlin", "Берлин" },
             { "Minsk", "Минск" },
             { "Almaty", "Алматы" },
-            { "Astana", "Астана" }
+            { "Astana", "Астана" },
+            { "Paris", "Париж" },
+            { "London", "Лондон" },
+            { "Vienna", "Вена" },
+            { "Prague", "Прага" },
+            { "Zurich", "Цюрих" },
+            { "Tallinn", "Таллин" },
+            { "Riga", "Рига" },
+            { "Vilnius", "Вильнюс" },
+            { "Istanbul", "Стамбул" },
+            { "Singapore", "Сингапур" },
+            { "Tokyo", "Токио" },
+            { "New York", "Нью-Йорк" },
+            { "Los Angeles", "Лос-Анджелес" },
+            { "Milan", "Милан" },
+            { "Madrid", "Мадрид" },
+            { "Sofia", "София" },
+            { "Bucharest", "Бухарест" },
+            { "Oslo", "Осло" },
+            { "Copenhagen", "Копенгаген" },
+            { "Dublin", "Дублин" },
+            { "Brussels", "Брюссель" },
+            { "Lisbon", "Лиссабон" },
+            { "Nuremberg", "Нюрнберг" },
+            { "Falkenstein", "Фалькенштейн" },
+            { "Munich", "Мюнхен" },
+            { "Düsseldorf", "Дюссельдорф" },
+            { "Dusseldorf", "Дюссельдорф" },
+            { "Rotterdam", "Роттердам" },
+            { "The Hague", "Гаага" },
+            { "Malmö", "Мальмё" },
+            { "Malmo", "Мальмё" },
+            { "Gothenburg", "Гётеборг" },
+            { "Espoo", "Эспоо" },
+            { "Tampere", "Тампере" },
+            { "Kista", "Стокгольм" },
+            { "Solna", "Стокгольм" },
+            { "Bromma", "Стокгольм" }
         };
 
         private static string CleanRussianCityName(string rawCity, string rawRegion)
@@ -3927,15 +3982,25 @@ namespace UnityMeshVPNApp
 
         private static string FetchDirectJson(string url, int timeoutMs)
         {
+            return FetchHttpJsonInternal(url, null, timeoutMs);
+        }
+
+        private static string FetchProxiedJson(string url, string proxyUrl, int timeoutMs)
+        {
+            return FetchHttpJsonInternal(url, proxyUrl, timeoutMs);
+        }
+
+        private static string FetchHttpJsonInternal(string url, string proxyUrl, int timeoutMs)
+        {
             try
             {
                 HttpWebRequest req = (HttpWebRequest)WebRequest.Create(url);
                 req.Method = "GET";
-                req.Proxy = null;
+                req.Proxy = string.IsNullOrEmpty(proxyUrl) ? null : new WebProxy(proxyUrl);
                 req.Timeout = timeoutMs;
                 req.ReadWriteTimeout = timeoutMs;
                 req.KeepAlive = false;
-                req.UserAgent = "UnityMeshVPN/3.0";
+                req.UserAgent = "UnityMeshVPN/3.8";
                 using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
                 using (StreamReader sr = new StreamReader(resp.GetResponseStream(), Encoding.UTF8))
                 {
@@ -3948,12 +4013,122 @@ namespace UnityMeshVPNApp
             }
         }
 
+        public static bool TryGuessCityFromLabel(string label, out string city, out double lat, out double lon)
+        {
+            city = "";
+            lat = 0.0;
+            lon = 0.0;
+            if (string.IsNullOrWhiteSpace(label)) return false;
+            string l = label.ToLowerInvariant();
+            if (l.Contains("швец") || l.Contains("sweden") || l.Contains("stockholm") || l.Contains("стокгольм") || l.Contains("🇸🇪")) { city = "Стокгольм"; lat = 59.3293; lon = 18.0686; return true; }
+            if (l.Contains("нидерланд") || l.Contains("голланд") || l.Contains("netherlands") || l.Contains("holland") || l.Contains("amsterdam") || l.Contains("амстердам") || l.Contains("🇳🇱")) { city = "Амстердам"; lat = 52.3676; lon = 4.9041; return true; }
+            if (l.Contains("герман") || l.Contains("germany") || l.Contains("frankfurt") || l.Contains("франкфурт") || l.Contains("berlin") || l.Contains("берлин") || l.Contains("munich") || l.Contains("мюнхен") || l.Contains("nuremberg") || l.Contains("🇩🇪")) { city = "Франкфурт"; lat = 50.1109; lon = 8.6821; return true; }
+            if (l.Contains("финлянд") || l.Contains("finland") || l.Contains("helsinki") || l.Contains("хельсинки") || l.Contains("🇫🇮")) { city = "Хельсинки"; lat = 60.1699; lon = 24.9384; return true; }
+            if (l.Contains("польш") || l.Contains("poland") || l.Contains("warsaw") || l.Contains("варшава") || l.Contains("🇵🇱")) { city = "Варшава"; lat = 52.2297; lon = 21.0122; return true; }
+            if (l.Contains("франц") || l.Contains("france") || l.Contains("paris") || l.Contains("париж") || l.Contains("🇫🇷")) { city = "Париж"; lat = 48.8566; lon = 2.3522; return true; }
+            if (l.Contains("великобрит") || l.Contains("англ") || l.Contains("britain") || l.Contains("london") || l.Contains("лондон") || l.Contains("🇬🇧")) { city = "Лондон"; lat = 51.5072; lon = -0.1276; return true; }
+            if (l.Contains("сша") || l.Contains("америк") || l.Contains("usa") || l.Contains("united states") || l.Contains("new york") || l.Contains("нью-йорк") || l.Contains("🇺🇸")) { city = "Нью-Йорк"; lat = 40.7128; lon = -74.0060; return true; }
+            if (l.Contains("турц") || l.Contains("turkey") || l.Contains("istanbul") || l.Contains("стамбул") || l.Contains("🇹🇷")) { city = "Стамбул"; lat = 41.0082; lon = 28.9784; return true; }
+            if (l.Contains("япон") || l.Contains("japan") || l.Contains("tokyo") || l.Contains("токио") || l.Contains("🇯🇵")) { city = "Токио"; lat = 35.6762; lon = 139.6503; return true; }
+            if (l.Contains("сингапур") || l.Contains("singapore") || l.Contains("🇸🇬")) { city = "Сингапур"; lat = 1.3521; lon = 103.8198; return true; }
+            if (l.Contains("швейцар") || l.Contains("switzerland") || l.Contains("zurich") || l.Contains("цюрих") || l.Contains("🇨🇭")) { city = "Цюрих"; lat = 47.3769; lon = 8.5417; return true; }
+            if (l.Contains("эстон") || l.Contains("estonia") || l.Contains("tallinn") || l.Contains("таллин") || l.Contains("🇪🇪")) { city = "Таллин"; lat = 59.4370; lon = 24.7536; return true; }
+            if (l.Contains("латв") || l.Contains("latvia") || l.Contains("riga") || l.Contains("рига") || l.Contains("🇱🇻")) { city = "Рига"; lat = 56.9496; lon = 24.1052; return true; }
+            if (l.Contains("литв") || l.Contains("lithuania") || l.Contains("vilnius") || l.Contains("вильнюс") || l.Contains("🇱🇹")) { city = "Вильнюс"; lat = 54.6872; lon = 25.2797; return true; }
+            if (l.Contains("чех") || l.Contains("czech") || l.Contains("prague") || l.Contains("прага") || l.Contains("🇨🇿")) { city = "Прага"; lat = 50.0755; lon = 14.4378; return true; }
+            if (l.Contains("австр") || l.Contains("austria") || l.Contains("vienna") || l.Contains("вена") || l.Contains("🇦🇹")) { city = "Вена"; lat = 48.2082; lon = 16.3738; return true; }
+            if (l.Contains("итал") || l.Contains("italy") || l.Contains("milan") || l.Contains("милан") || l.Contains("🇮🇹")) { city = "Милан"; lat = 45.4642; lon = 9.1900; return true; }
+            if (l.Contains("испан") || l.Contains("spain") || l.Contains("madrid") || l.Contains("мадрид") || l.Contains("🇪🇸")) { city = "Мадрид"; lat = 40.4168; lon = -3.7038; return true; }
+            if (l.Contains("казах") || l.Contains("kazakhstan") || l.Contains("almaty") || l.Contains("алматы") || l.Contains("🇰🇿")) { city = "Алматы"; lat = 43.2220; lon = 76.8512; return true; }
+            if (l.Contains("норвег") || l.Contains("norway") || l.Contains("oslo") || l.Contains("осло") || l.Contains("🇳🇴")) { city = "Осло"; lat = 59.9139; lon = 10.7522; return true; }
+            if (l.Contains("дани") || l.Contains("denmark") || l.Contains("copenhagen") || l.Contains("копенгаген") || l.Contains("🇩🇰")) { city = "Копенгаген"; lat = 55.6761; lon = 12.5683; return true; }
+            if (l.Contains("ирланд") || l.Contains("ireland") || l.Contains("dublin") || l.Contains("дублин") || l.Contains("🇮🇪")) { city = "Дублин"; lat = 53.3498; lon = -6.2603; return true; }
+            return false;
+        }
+
+        private static bool TryParseGeoResponseJson(string raw, out string outIp, out string outCity, out double outLat, out double outLon, bool allowRegionFallback)
+        {
+            outIp = "";
+            outCity = "";
+            outLat = 0.0;
+            outLon = 0.0;
+            if (string.IsNullOrEmpty(raw)) return false;
+            try
+            {
+                JavaScriptSerializer ser = new JavaScriptSerializer();
+                Dictionary<string, object> d = ser.Deserialize<Dictionary<string, object>>(raw);
+                if (d == null) return false;
+                if (d.ContainsKey("success") && !Convert.ToBoolean(d["success"])) return false;
+                if (d.ContainsKey("status") && !string.Equals(GetStr(d, "status"), "success", StringComparison.OrdinalIgnoreCase)) return false;
+
+                double lat = 0.0, lon = 0.0;
+                bool hasCoords = (TryParseGeoDouble(d, "latitude", out lat) && TryParseGeoDouble(d, "longitude", out lon)) ||
+                                 (TryParseGeoDouble(d, "lat", out lat) && TryParseGeoDouble(d, "lon", out lon));
+                if (!hasCoords) return false;
+
+                string fallback = allowRegionFallback ? GetStr(d, "region") : "";
+                if (string.IsNullOrEmpty(fallback)) fallback = GetStr(d, "country");
+                string city = CleanRussianCityName(GetStr(d, "city"), fallback);
+                if (string.IsNullOrEmpty(city)) return false;
+
+                outIp = GetStr(d, "ip");
+                if (string.IsNullOrEmpty(outIp)) outIp = GetStr(d, "query");
+                outCity = city;
+                outLat = lat;
+                outLon = lon;
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
         private static bool TryParseGeoDouble(Dictionary<string, object> d, string key, out double val)
         {
             val = 0.0;
             object obj;
             if (d == null || !d.TryGetValue(key, out obj) || obj == null) return false;
             return double.TryParse(Convert.ToString(obj, CultureInfo.InvariantCulture), NumberStyles.Float, CultureInfo.InvariantCulture, out val);
+        }
+
+        private void ApplyResolvedDestGeo(string city, double lat, double lon, string destKey)
+        {
+            _destCity = city;
+            _destLat = lat;
+            _destLon = lon;
+            _resolvedDestKey = destKey ?? "";
+            _destGeoCache[_resolvedDestKey] = new DestGeoEntry
+            {
+                City = city,
+                Lat = lat,
+                Lon = lon,
+                SavedTicks = DateTime.UtcNow.Ticks
+            };
+            _mapWorldGeomDirty = true;
+            RenderRouteMap();
+            if (_lastStatus != null && _lastStatus.VpnEnabled && _statusSub != null)
+            {
+                string profLabel = !string.IsNullOrEmpty(_lastStatus.ActiveProfileLabel) ? _lastStatus.ActiveProfileLabel : "XHTTP :443 (TLS)";
+                string pinTag = "";
+                if (!string.IsNullOrEmpty(_lastStatus.PreferredProfile) && _lastStatus.PreferredProfile != "auto")
+                {
+                    if (_lastStatus.PreferredProfile.StartsWith("sub_auto_"))
+                    {
+                        pinTag = " \u2022 автоподбор";
+                    }
+                    else
+                    {
+                        pinTag = (_lastStatus.PreferredProfile == _lastStatus.ActiveProfile)
+                            ? " \u2022 закреплён"
+                            : " \u2022 резерв (аварийно)";
+                    }
+                }
+                string heroSub = _destCity + " \u2022 " + profLabel + pinTag;
+                _lastHeroSub = heroSub;
+                _statusSub.Text = heroSub;
+                _statusSub.ToolTip = heroSub;
+            }
         }
 
         private void RefreshOriginGeoAsync(bool force)
@@ -3965,7 +4140,6 @@ namespace UnityMeshVPNApp
                 if (elapsed < TimeSpan.FromSeconds(120).Ticks) return;
             }
             _geoInFlight = true;
-            string destHost = _vpnServerHost;
 
             Task.Factory.StartNew(delegate()
             {
@@ -3973,102 +4147,10 @@ namespace UnityMeshVPNApp
                 string foundCity = "";
                 double foundLat = 0.0;
                 double foundLon = 0.0;
-                bool ok = false;
-
-                try
+                bool ok = TryParseGeoResponseJson(FetchDirectJson("https://ipwho.is/?lang=ru", 4500), out foundIp, out foundCity, out foundLat, out foundLon, true);
+                if (!ok)
                 {
-                    JavaScriptSerializer ser = new JavaScriptSerializer();
-                    string raw1 = FetchDirectJson("https://ipwho.is/?lang=ru", 4500);
-                    if (!string.IsNullOrEmpty(raw1))
-                    {
-                        Dictionary<string, object> d1 = ser.Deserialize<Dictionary<string, object>>(raw1);
-                        if (d1 != null && (!d1.ContainsKey("success") || Convert.ToBoolean(d1["success"])))
-                        {
-                            double lat1, lon1;
-                            if (TryParseGeoDouble(d1, "latitude", out lat1) && TryParseGeoDouble(d1, "longitude", out lon1))
-                            {
-                                foundIp = GetStr(d1, "ip");
-                                foundCity = CleanRussianCityName(GetStr(d1, "city"), GetStr(d1, "region"));
-                                foundLat = lat1;
-                                foundLon = lon1;
-                                ok = !string.IsNullOrEmpty(foundCity);
-                            }
-                        }
-                    }
-
-                    if (!ok)
-                    {
-                        string raw2 = FetchDirectJson("https://get.geojs.io/v1/ip/geo.json", 4500);
-                        if (!string.IsNullOrEmpty(raw2))
-                        {
-                            Dictionary<string, object> d2 = ser.Deserialize<Dictionary<string, object>>(raw2);
-                            double lat2, lon2;
-                            if (d2 != null && TryParseGeoDouble(d2, "latitude", out lat2) && TryParseGeoDouble(d2, "longitude", out lon2))
-                            {
-                                foundIp = GetStr(d2, "ip");
-                                foundCity = CleanRussianCityName(GetStr(d2, "city"), GetStr(d2, "region"));
-                                foundLat = lat2;
-                                foundLon = lon2;
-                                ok = !string.IsNullOrEmpty(foundCity);
-                            }
-                        }
-                    }
-                }
-                catch { }
-
-                string outDestCity = "Хельсинки";
-                double outDestLat = 60.1699;
-                double outDestLon = 24.9384;
-                bool hasDest = false;
-                if (string.IsNullOrEmpty(destHost) ||
-                    destHost == "77.232.143.169" ||
-                    destHost.EndsWith("unitymesh.bond", StringComparison.OrdinalIgnoreCase))
-                {
-                    hasDest = true;
-                }
-                else if (destHost != _resolvedDestHost)
-                {
-                    try
-                    {
-                        string queryHost = destHost;
-                        System.Net.IPAddress parsedIp;
-                        if (!System.Net.IPAddress.TryParse(destHost, out parsedIp))
-                        {
-                            try
-                            {
-                                System.Net.IPAddress[] addrs = Dns.GetHostAddresses(destHost);
-                                foreach (System.Net.IPAddress ipAddr in addrs)
-                                {
-                                    if (ipAddr.AddressFamily == AddressFamily.InterNetwork)
-                                    {
-                                        queryHost = ipAddr.ToString();
-                                        break;
-                                    }
-                                }
-                            }
-                            catch { }
-                        }
-                        string rawDest = FetchDirectJson("https://ipwho.is/" + Uri.EscapeDataString(queryHost) + "?lang=ru", 4000);
-                        if (!string.IsNullOrEmpty(rawDest))
-                        {
-                            JavaScriptSerializer serD = new JavaScriptSerializer();
-                            Dictionary<string, object> dd = serD.Deserialize<Dictionary<string, object>>(rawDest);
-                            double dLat, dLon;
-                            if (dd != null && (!dd.ContainsKey("success") || Convert.ToBoolean(dd["success"])) &&
-                                TryParseGeoDouble(dd, "latitude", out dLat) && TryParseGeoDouble(dd, "longitude", out dLon))
-                            {
-                                string dCity = CleanRussianCityName(GetStr(dd, "city"), GetStr(dd, "country"));
-                                if (!string.IsNullOrEmpty(dCity))
-                                {
-                                    outDestCity = dCity;
-                                    outDestLat = dLat;
-                                    outDestLon = dLon;
-                                    hasDest = true;
-                                }
-                            }
-                        }
-                    }
-                    catch { }
+                    ok = TryParseGeoResponseJson(FetchDirectJson("https://get.geojs.io/v1/ip/geo.json", 4500), out foundIp, out foundCity, out foundLat, out foundLon, true);
                 }
 
                 this.Dispatcher.BeginInvoke(new Action(delegate()
@@ -4090,15 +4172,134 @@ namespace UnityMeshVPNApp
                         _originLat = 55.7558;
                         _originLon = 37.6173;
                     }
-                    if (hasDest)
-                    {
-                        _destCity = outDestCity;
-                        _destLat = outDestLat;
-                        _destLon = outDestLon;
-                        _resolvedDestHost = string.IsNullOrEmpty(destHost) ? "77.232.143.169" : destHost;
-                    }
                     _mapWorldGeomDirty = true;
                     RenderRouteMap();
+                }));
+            });
+        }
+
+        private void RefreshDestGeoAsync(bool force, string activeProfileId, string activeProfileLabel, string serverHost, bool vpnEnabled)
+        {
+            if (_allowClose) return;
+            string destKey = (vpnEnabled ? "on|" : "off|") + (activeProfileId ?? "") + "|" + (serverHost ?? "");
+            if (!force && destKey == _resolvedDestKey) return;
+
+            DestGeoEntry cached;
+            if (!force && _destGeoCache.TryGetValue(destKey, out cached))
+            {
+                if ((DateTime.UtcNow.Ticks - cached.SavedTicks) < TimeSpan.FromMinutes(10).Ticks)
+                {
+                    ApplyResolvedDestGeo(cached.City, cached.Lat, cached.Lon, destKey);
+                    return;
+                }
+            }
+
+            if (_destGeoInFlight)
+            {
+                _pendingDestKey = destKey;
+                return;
+            }
+            _destGeoInFlight = true;
+            _pendingDestKey = destKey;
+
+            // Show immediate label city if available so user doesn't see stale Helsinki while exit GeoIP resolves
+            if (vpnEnabled)
+            {
+                string quickCity;
+                double quickLat, quickLon;
+                if (TryGuessCityFromLabel(activeProfileLabel, out quickCity, out quickLat, out quickLon) && quickCity != _destCity)
+                {
+                    _destCity = quickCity;
+                    _destLat = quickLat;
+                    _destLon = quickLon;
+                    _mapWorldGeomDirty = true;
+                    RenderRouteMap();
+                }
+            }
+
+            Task.Factory.StartNew(delegate()
+            {
+                string outDestCity = "";
+                double outDestLat = 0.0;
+                double outDestLon = 0.0;
+                bool hasDest = false;
+
+                if (vpnEnabled)
+                {
+                    string dummyIp;
+                    string proxyUrl = "http://127.0.0.1:10813";
+                    hasDest = TryParseGeoResponseJson(FetchProxiedJson("https://ipwho.is/?lang=ru", proxyUrl, 4500), out dummyIp, out outDestCity, out outDestLat, out outDestLon, false);
+                    if (!hasDest)
+                    {
+                        hasDest = TryParseGeoResponseJson(FetchProxiedJson("https://get.geojs.io/v1/ip/geo.json", proxyUrl, 4500), out dummyIp, out outDestCity, out outDestLat, out outDestLon, false);
+                    }
+                    if (!hasDest)
+                    {
+                        hasDest = TryParseGeoResponseJson(FetchProxiedJson("http://ip-api.com/json/?lang=ru&fields=status,city,country,lat,lon,query", proxyUrl, 4500), out dummyIp, out outDestCity, out outDestLat, out outDestLon, false);
+                    }
+                }
+
+                if (!hasDest)
+                {
+                    if (string.IsNullOrEmpty(serverHost) ||
+                        serverHost == "77.232.143.169" ||
+                        serverHost.EndsWith("unitymesh.bond", StringComparison.OrdinalIgnoreCase))
+                    {
+                        outDestCity = "Хельсинки";
+                        outDestLat = 60.1699;
+                        outDestLon = 24.9384;
+                        hasDest = true;
+                    }
+                    else
+                    {
+                        try
+                        {
+                            string queryHost = serverHost;
+                            System.Net.IPAddress parsedIp;
+                            if (!System.Net.IPAddress.TryParse(serverHost, out parsedIp))
+                            {
+                                System.Net.IPAddress[] addrs = Dns.GetHostAddresses(serverHost);
+                                foreach (System.Net.IPAddress ipAddr in addrs)
+                                {
+                                    if (ipAddr.AddressFamily == AddressFamily.InterNetwork)
+                                    {
+                                        queryHost = ipAddr.ToString();
+                                        break;
+                                    }
+                                }
+                            }
+                            string dummyIp;
+                            hasDest = TryParseGeoResponseJson(FetchDirectJson("https://ipwho.is/" + Uri.EscapeDataString(queryHost) + "?lang=ru", 4000), out dummyIp, out outDestCity, out outDestLat, out outDestLon, false);
+                        }
+                        catch { }
+
+                        if (!hasDest)
+                        {
+                            string gCity;
+                            double gLat, gLon;
+                            if (TryGuessCityFromLabel(activeProfileLabel, out gCity, out gLat, out gLon))
+                            {
+                                outDestCity = gCity;
+                                outDestLat = gLat;
+                                outDestLon = gLon;
+                                hasDest = true;
+                            }
+                        }
+                    }
+                }
+
+                this.Dispatcher.BeginInvoke(new Action(delegate()
+                {
+                    _destGeoInFlight = false;
+                    if (_allowClose) return;
+                    if (hasDest)
+                    {
+                        ApplyResolvedDestGeo(outDestCity, outDestLat, outDestLon, destKey);
+                    }
+                    if (!string.IsNullOrEmpty(_pendingDestKey) && _pendingDestKey != destKey && _lastStatus != null)
+                    {
+                        RefreshDestGeoAsync(false, _lastStatus.ActiveProfile, _lastStatus.ActiveProfileLabel, _lastStatus.ServerHost, _lastStatus.VpnEnabled);
+                    }
                 }));
             });
         }
@@ -6135,7 +6336,14 @@ namespace UnityMeshVPNApp
             routeOverlay.VerticalAlignment = VerticalAlignment.Top;
             routeOverlay.Margin = new Thickness(16, 9, 16, 0);
             routeOverlay.Cursor = System.Windows.Input.Cursors.Hand;
-            routeOverlay.MouseLeftButtonDown += delegate { RefreshOriginGeoAsync(true); };
+            routeOverlay.MouseLeftButtonDown += delegate
+            {
+                RefreshOriginGeoAsync(true);
+                if (_lastStatus != null)
+                {
+                    RefreshDestGeoAsync(true, _lastStatus.ActiveProfile, _lastStatus.ActiveProfileLabel, _lastStatus.ServerHost, _lastStatus.VpnEnabled);
+                }
+            };
 
             _mapRouteHeader = new TextBlock();
             _mapRouteHeader.Text = "Определяем \u2192 Хельсинки";
@@ -6364,6 +6572,7 @@ namespace UnityMeshVPNApp
 
             _homeChannelBtn = new WpfButton();
             _homeChannelBtn.Template = _flatBtnTemplate;
+            _homeChannelBtn.FocusVisualStyle = null;
             _homeChannelBtn.Content = _homeChannelBtnText;
             _homeChannelBtn.Background = BrushFromHex("#202327");
             _homeChannelBtn.BorderBrush = BrushFromHex("#2E333B");
@@ -6705,6 +6914,7 @@ namespace UnityMeshVPNApp
 
             _profileBtn = new WpfButton();
             _profileBtn.Template = _flatBtnTemplate;
+            _profileBtn.FocusVisualStyle = null;
             _profileBtn.Content = _profileBtnText;
             _profileBtn.Background = BrushFromHex("#272B31");
             _profileBtn.BorderBrush = BrushFromHex("#353A42");
@@ -7796,20 +8006,36 @@ namespace UnityMeshVPNApp
                     string autoSubId = "sub_auto_" + sItem.Id;
                     bool isSubSel = (curPref == autoSubId);
                     string subTitle = sItem.Name;
-                    if (subTitle.Length > 20) subTitle = subTitle.Substring(0, 19) + "\u2026";
+                    if (subTitle.Length > 18) subTitle = subTitle.Substring(0, 17) + "\u2026";
                     string capAutoId = autoSubId;
                     string capName = sItem.Name;
                     _popoverItemsHost.Children.Add(CreatePopoverMenuRow(
-                        isSubSel ? "\u2713" : "\u2601",
+                        isSubSel ? "\u2713" : "\u2605",
                         "Подписка: " + subTitle,
-                        sItem.Nodes.Count + " серв.",
+                        "Авто \u2022 " + sItem.Nodes.Count,
                         isSubSel ? "#A8C4B2" : "#DEDAD2",
                         isSubSel,
                         delegate
                         {
                             string payload = "{\"profile\":\"" + EscapeJson(capAutoId) + "\"}";
-                            RunActionPost("/config/profile", payload, "Подписка...", "Автоподбор сервера из «" + capName + "»...");
+                            RunActionPost("/config/profile", payload, "Подписка...", "Умный автоподбор лучшего сервера из «" + capName + "»...");
                         }));
+
+                    if (curPref.StartsWith("sub_" + sItem.Id + "_", StringComparison.Ordinal))
+                    {
+                        string manualName = !string.IsNullOrEmpty(_lastStatus.ActiveProfileLabel) ? _lastStatus.ActiveProfileLabel : "Выбранный сервер";
+                        if (manualName.Length > 22) manualName = manualName.Substring(0, 21) + "\u2026";
+                        _popoverItemsHost.Children.Add(CreatePopoverMenuRow(
+                            "\u2713",
+                            "  " + manualName,
+                            "Вручную",
+                            "#A8C4B2",
+                            true,
+                            delegate
+                            {
+                                SubsBtn_Click(this, new RoutedEventArgs());
+                            }));
+                    }
                 }
             }
 
@@ -9953,12 +10179,12 @@ namespace UnityMeshVPNApp
             if (!string.IsNullOrEmpty(st.ServerHost) && st.ServerHost != _vpnServerHost)
             {
                 _vpnServerHost = st.ServerHost;
-                RefreshOriginGeoAsync(false);
             }
-            else if (wasOffline)
+            if (wasOffline)
             {
                 RefreshOriginGeoAsync(false);
             }
+            RefreshDestGeoAsync(false, st.ActiveProfile, st.ActiveProfileLabel, st.ServerHost, st.VpnEnabled);
             if (st.SubscriptionsCount > 0 && (_cachedSubs == null || _cachedSubs.Count != st.SubscriptionsCount))
             {
                 RefreshCachedSubscriptionsAsync();

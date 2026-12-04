@@ -2241,12 +2241,13 @@ $script:lastProbeRttMs       = -1
 $script:lastLiveProbeRttMs   = -1
 $script:highRttStreak        = 0
 $script:lastDegradeSwitchAt  = [DateTime]::MinValue
-$script:degradeRttThresholdMs = 1100
+$script:degradeRttThresholdMs = 420
 $script:degradeStreakRequired = 2
-$script:degradeCooldownSec   = 120
+$script:degradeCooldownSec   = 90
 $script:socksDeadStreak      = 0
 $script:profileFailStreak    = @{}
 $script:profilePenaltyUntil  = @{}
+$script:profileQuality       = @{}
 $script:profileStableSince   = [DateTime]::MinValue
 
 function Mark-ProfileFailed([string]$profileId) {
@@ -2259,6 +2260,7 @@ function Mark-ProfileFailed([string]$profileId) {
     $penSec = if ($cnt -eq 1) { 90 } elseif ($cnt -eq 2) { 180 } else { 360 }
     $script:profilePenaltyUntil[$profileId] = (Get-Date).AddSeconds($penSec)
     $script:profileStableSince = [DateTime]::MinValue
+    Record-ProfileProbeResult $profileId $false -1
     Write-DaemonLog "Profile penalty ($profileId): fail#$cnt -> ${penSec}s cooldown"
 }
 
@@ -2282,6 +2284,69 @@ function Clear-AllProfilePenalties {
     $script:profileFailStreak.Clear()
     $script:profilePenaltyUntil.Clear()
     $script:profileStableSince = [DateTime]::MinValue
+}
+
+function Record-ProfileProbeResult([string]$profileId, [bool]$ok, [int]$rttMs) {
+    if ([string]::IsNullOrWhiteSpace($profileId)) { return }
+    if ($null -eq $script:profileQuality) { $script:profileQuality = @{} }
+    if (-not $script:profileQuality.ContainsKey($profileId)) {
+        $script:profileQuality[$profileId] = @{ ema_rtt = 0.0; ok_streak = 0; fail_count = 0; last_ok_at = [DateTime]::MinValue }
+    }
+    $q = $script:profileQuality[$profileId]
+    if ($ok) {
+        $q.ok_streak = [int]$q.ok_streak + 1
+        $q.last_ok_at = Get-Date
+        if ($rttMs -gt 0) {
+            if ([double]$q.ema_rtt -le 0.0) {
+                $q.ema_rtt = [double]$rttMs
+            } else {
+                $q.ema_rtt = (0.35 * [double]$rttMs) + (0.65 * [double]$q.ema_rtt)
+            }
+        }
+    } else {
+        $q.ok_streak = 0
+        $q.fail_count = [int]$q.fail_count + 1
+    }
+}
+
+function Test-IsBridgeNode($prof) {
+    if ($null -eq $prof) { return $false }
+    $txt = ([string]$prof.label) + " " + ([string]$prof.name)
+    return ($txt -match '(?i)(мост|bridge|relay|транзит|transit)')
+}
+
+function Get-SmartProfileScore($prof, [int]$rttMs) {
+    if ($null -eq $prof) { return 999999 }
+    $base = [double][Math]::Max(1, $rttMs)
+    $q = $null
+    if ($null -ne $script:profileQuality -and $script:profileQuality.ContainsKey($prof.id)) {
+        $q = $script:profileQuality[$prof.id]
+        if ([double]$q.ema_rtt -gt 0.0) {
+            $base = (0.75 * [double]$rttMs) + (0.25 * [double]$q.ema_rtt)
+        }
+    }
+    $score = $base
+    if ($prof.is_sub -eq $true) {
+        $uriStr = [string]$prof.uri
+        if ($prof.network -eq "hy2_udp" -or ($prof.scheme -eq "vless" -and $uriStr -match '(?i)(security=reality|type=xhttp|xtls-rprx-vision)')) {
+            $score -= 25.0
+        }
+        if (Test-IsBridgeNode $prof) {
+            $score += 45.0
+        }
+    } else {
+        $tier = Get-ProfileTier $prof
+        if ($tier -eq 2) { $score += 45.0 }
+        elseif ($tier -eq 3) { $score += 140.0 }
+        elseif ($tier -ge 4) { $score += 240.0 }
+    }
+    if ($null -ne $script:profileFailStreak -and $script:profileFailStreak.ContainsKey($prof.id)) {
+        $score += (120.0 * [int]$script:profileFailStreak[$prof.id])
+    }
+    if ($null -ne $q -and [int]$q.ok_streak -ge 3) {
+        $score -= 20.0
+    }
+    return [int][Math]::Max(1, [Math]::Round($score))
 }
 
 $script:geodataLastCheckPath  = "$base\geodata-lastcheck.txt"
@@ -3260,9 +3325,11 @@ function Test-ProfileLive($prof) {
 
 function Get-ProfileTier($prof) {
     if ($null -eq $prof) { return 3 }
+    if ($prof.is_sub -eq $true) { return 1 }
     if ($prof.id -eq "xhttp-443" -or $prof.id -eq "hy2-udp") { return 1 }
     if ($prof.id -eq "vision-443") { return 2 }
-    return 3
+    if ($prof.id -eq "xhttp-8443" -or $prof.id -eq "mobile-2083") { return 3 }
+    return 4
 }
 
 function Select-FastestProfileParallel([array]$candidates, [int]$timeoutMs = 5500) {
@@ -3282,7 +3349,7 @@ function Select-FastestProfileParallel([array]$candidates, [int]$timeoutMs = 550
     try {
         foreach ($cand in $validCands) {
             $probePort = 0
-            for ($pPort = 10898; $pPort -le 10910; $pPort++) {
+            for ($pPort = 10898; $pPort -le 10912; $pPort++) {
                 if (-not $usedPorts.ContainsKey($pPort) -and (-not (Test-PortListening $pPort))) {
                     $usedPorts[$pPort] = $true
                     $probePort = $pPort
@@ -3336,21 +3403,11 @@ function Select-FastestProfileParallel([array]$candidates, [int]$timeoutMs = 550
         if ($slots.Count -eq 0) { return $null }
 
         $deadline = (Get-Date).AddMilliseconds($timeoutMs)
-        $bestPendingWin = $null
-        $graceUntil = $deadline
-        while ((Get-Date) -lt $deadline -and $null -eq $winner) {
-            if ($null -ne $bestPendingWin) {
-                $higherAlive = $false
-                foreach ($xs in $slots) {
-                    if ((-not $xs.failed) -and (-not $xs.done) -and ((Get-ProfileTier $xs.prof) -lt $bestPendingWin.tier)) {
-                        $higherAlive = $true
-                        break
-                    }
-                }
-                if ((-not $higherAlive) -or ((Get-Date) -ge $graceUntil)) {
-                    $winner = $bestPendingWin
-                    break
-                }
+        $compareUntil = $deadline
+        $completed = New-Object System.Collections.ArrayList
+        while ((Get-Date) -lt $deadline) {
+            if ($completed.Count -gt 0 -and (Get-Date) -ge $compareUntil) {
+                break
             }
 
             $activeCount = 0
@@ -3400,33 +3457,14 @@ function Select-FastestProfileParallel([array]$candidates, [int]$timeoutMs = 550
                             try { $s.resp.Close() } catch {}
                             $rttMs = [int][Math]::Max(1, [Math]::Round(((Get-Date) - $s.reqAt).TotalMilliseconds))
                             $s.done = $true
+                            Record-ProfileProbeResult $s.prof.id $true $rttMs
+                            if ($s.prof.is_sub -eq $true) { $s.prof.rtt_ms = $rttMs }
                             $tier = Get-ProfileTier $s.prof
-                            $resObj = @{ prof = $s.prof; rtt = $rttMs; tier = $tier }
-
-                            $higherPending = $false
-                            foreach ($xs in $slots) {
-                                if ((-not $xs.failed) -and (-not $xs.done) -and ((Get-ProfileTier $xs.prof) -lt $tier)) {
-                                    $higherPending = $true
-                                    break
-                                }
-                            }
-
-                            if (-not $higherPending -and ($null -eq $bestPendingWin -or $tier -lt $bestPendingWin.tier -or $rttMs -le 1500)) {
-                                $winner = $resObj
-                                break
-                            }
-
-                            if ($rttMs -le 1500) {
-                                if ($null -eq $bestPendingWin -or $tier -lt $bestPendingWin.tier -or ($tier -eq $bestPendingWin.tier -and $rttMs -lt $bestPendingWin.rtt)) {
-                                    $bestPendingWin = $resObj
-                                }
-                                $graceMs = if ($tier -eq 2) { 250 } else { 350 }
-                                $wantGrace = (Get-Date).AddMilliseconds($graceMs)
-                                if ($wantGrace -lt $graceUntil) {
-                                    $graceUntil = $wantGrace
-                                }
-                            } elseif ($null -eq $bestPendingWin -or $tier -lt $bestPendingWin.tier) {
-                                $bestPendingWin = $resObj
+                            $score = Get-SmartProfileScore $s.prof $rttMs
+                            [void]$completed.Add(@{ prof = $s.prof; rtt = $rttMs; tier = $tier; score = $score })
+                            if ($completed.Count -eq 1) {
+                                $wantWin = (Get-Date).AddMilliseconds(650)
+                                if ($wantWin -lt $compareUntil) { $compareUntil = $wantWin }
                             }
                         } elseif ($n -le 0) {
                             $s.failed = $true
@@ -3438,11 +3476,13 @@ function Select-FastestProfileParallel([array]$candidates, [int]$timeoutMs = 550
                     }
                 }
             }
-            if ($null -ne $winner -or $activeCount -eq 0) { break }
+            if ($activeCount -eq 0) { break }
             Start-Sleep -Milliseconds 50
         }
-        if ($null -eq $winner -and $null -ne $bestPendingWin) {
-            $winner = $bestPendingWin
+        if ($completed.Count -gt 0) {
+            $sortedWins = @($completed | Sort-Object @{ Expression = { [int]$_.score } }, @{ Expression = { [int]$_.rtt } })
+            $winner = $sortedWins[0]
+            Write-DaemonLog "Parallel race compared $($completed.Count) contenders; winner=$($winner.prof.id) rtt=$($winner.rtt)ms score=$($winner.score)"
         }
     } catch {
     } finally {
@@ -3644,8 +3684,8 @@ function Test-NodesTcpFast([array]$nodes, [int]$timeoutMs = 1400) {
     $slots = New-Object System.Collections.ArrayList
     foreach ($n in $nodes) {
         if ($n.network -eq "hy2_udp") {
-            $n.rtt_ms = 50
-            $res[$n.id] = 50
+            if ([int]$n.rtt_ms -le 0) { $n.rtt_ms = 65 }
+            $res[$n.id] = [int]$n.rtt_ms
             continue
         }
         try {
@@ -3694,6 +3734,91 @@ function Test-NodesTcpFast([array]$nodes, [int]$timeoutMs = 1400) {
     return $res
 }
 
+function Select-DiverseSubCandidates([array]$activePool, [int]$maxCount = 10) {
+    $cands = New-Object System.Collections.ArrayList
+    $seenIds = @{}
+    if (-not $activePool -or $activePool.Count -eq 0) { return $cands }
+
+    # 1. Proven fast performers from prior 36KB probes (up to 2)
+    $proven = @($activePool | Where-Object {
+        $null -ne $script:profileQuality -and
+        $script:profileQuality.ContainsKey($_.id) -and
+        [double]$script:profileQuality[$_.id].ema_rtt -gt 0.0
+    } | Sort-Object { [double]$script:profileQuality[$_.id].ema_rtt })
+    $provenAdded = 0
+    foreach ($pn in $proven) {
+        if ($provenAdded -ge 2 -or $cands.Count -ge $maxCount) { break }
+        if (-not $seenIds.ContainsKey($pn.id)) {
+            [void]$cands.Add($pn)
+            $seenIds[$pn.id] = $true
+            $provenAdded++
+        }
+    }
+
+    # 2. Direct non-bridge nodes with country diversity (max 2 per country on first pass, up to 4 total)
+    $direct = @($activePool | Where-Object {
+        [int]$_.rtt_ms -gt 0 -and $_.network -ne "hy2_udp" -and (-not (Test-IsBridgeNode $_))
+    } | Sort-Object { [int]$_.rtt_ms })
+    $countryCnt = @{}
+    $directAdded = 0
+    foreach ($dn in $direct) {
+        if ($directAdded -ge 4 -or $cands.Count -ge $maxCount) { break }
+        if ($seenIds.ContainsKey($dn.id)) { continue }
+        $cKey = if ([string]::IsNullOrWhiteSpace([string]$dn.country)) { "XX" } else { [string]$dn.country }
+        $cc = if ($countryCnt.ContainsKey($cKey)) { [int]$countryCnt[$cKey] } else { 0 }
+        if ($cc -lt 2) {
+            [void]$cands.Add($dn)
+            $seenIds[$dn.id] = $true
+            $countryCnt[$cKey] = $cc + 1
+            $directAdded++
+        }
+    }
+
+    # 3. Hysteria2 UDP nodes (up to 2)
+    $hy2 = @($activePool | Where-Object { $_.network -eq "hy2_udp" } | Sort-Object { if ([int]$_.rtt_ms -gt 0) { [int]$_.rtt_ms } else { 65 } })
+    $hy2Added = 0
+    foreach ($hn in $hy2) {
+        if ($hy2Added -ge 2 -or $cands.Count -ge $maxCount) { break }
+        if (-not $seenIds.ContainsKey($hn.id)) {
+            [void]$cands.Add($hn)
+            $seenIds[$hn.id] = $true
+            $hy2Added++
+        }
+    }
+
+    # 4. Bridge/Relay nodes as anti-DPI fallback (up to 2)
+    $bridges = @($activePool | Where-Object { [int]$_.rtt_ms -gt 0 -and (Test-IsBridgeNode $_) } | Sort-Object { [int]$_.rtt_ms })
+    $brAdded = 0
+    foreach ($bn in $bridges) {
+        if ($brAdded -ge 2 -or $cands.Count -ge $maxCount) { break }
+        if (-not $seenIds.ContainsKey($bn.id)) {
+            [void]$cands.Add($bn)
+            $seenIds[$bn.id] = $true
+            $brAdded++
+        }
+    }
+
+    # 5. Backfill remaining slots with fastest reachable direct/bridge nodes, then full fallback
+    $allReach = @($activePool | Where-Object { [int]$_.rtt_ms -gt 0 } | Sort-Object { [int]$_.rtt_ms })
+    foreach ($rn in $allReach) {
+        if ($cands.Count -ge $maxCount) { break }
+        if (-not $seenIds.ContainsKey($rn.id)) {
+            [void]$cands.Add($rn)
+            $seenIds[$rn.id] = $true
+        }
+    }
+    if ($cands.Count -lt 4) {
+        foreach ($fn in $activePool) {
+            if ($cands.Count -ge $maxCount) { break }
+            if (-not $seenIds.ContainsKey($fn.id)) {
+                [void]$cands.Add($fn)
+                $seenIds[$fn.id] = $true
+            }
+        }
+    }
+    return $cands
+}
+
 function Select-WorkingSubAutoProfile([string]$subId, [string]$reason, [string]$excludeNodeId = "") {
     $sub = Get-SubscriptionById $subId
     if ($null -eq $sub -or $null -eq $sub.nodes -or $sub.nodes.Count -eq 0) { return $false }
@@ -3703,28 +3828,17 @@ function Select-WorkingSubAutoProfile([string]$subId, [string]$reason, [string]$
     }
     if ($activePool.Count -eq 0) { return $false }
 
-    $null = Test-NodesTcpFast $activePool 1400
-    $reachableTcp = @($activePool | Where-Object { $_.rtt_ms -gt 0 } | Sort-Object { [int]$_.rtt_ms })
-    $cands = New-Object System.Collections.ArrayList
-    foreach ($rn in $reachableTcp) {
-        if ($cands.Count -ge 7) { break }
-        [void]$cands.Add($rn)
-    }
-    if ($cands.Count -lt 3) {
-        foreach ($fn in $activePool) {
-            if ($cands.Count -ge 6) { break }
-            if ($cands -notcontains $fn) { [void]$cands.Add($fn) }
-        }
-    }
+    $null = Test-NodesTcpFast $activePool 1200
+    $cands = Select-DiverseSubCandidates $activePool 10
     if ($cands.Count -eq 0) { return $false }
-    $win = Select-FastestProfileParallel $cands.ToArray() 5500
+    $win = Select-FastestProfileParallel $cands.ToArray() 6000
     if ($null -ne $win -and $null -ne $win.prof) {
         $script:lastProbeRttMs = [int]$win.rtt
         Clear-ProfilePenalty $win.prof.id
         $script:profileStableSince = Get-Date
         $script:state.active_profile = $win.prof.id
         Save-State
-        Write-DaemonLog "Selected fastest subscription node ($($win.prof.id), $($win.rtt)ms): $reason"
+        Write-DaemonLog "Selected smartest subscription node ($($win.prof.id), $($win.rtt)ms, score=$($win.score)): $reason"
         return $true
     }
     return $false
@@ -3850,21 +3964,26 @@ function Select-WorkingProfile([string]$reason, [bool]$preferDifferent, [bool]$a
 
     if (-not $ignoreRemembered -and -not $preferDifferent -and $null -ne $memProf -and (-not (Test-ProfilePenalized $memProf.id)) -and ([int]$memProf.port -eq 443 -or $memProf.id -eq "hy2-udp")) {
         if (Test-ProfileLive $memProf) {
-            $script:lastProbeRttMs = $script:lastLiveProbeRttMs
-            Clear-ProfilePenalty $memProf.id
-            $script:profileStableSince = Get-Date
-            if ($memProf.id -ne $cur.id) {
-                $script:state.active_profile = $memProf.id
-                Save-State
-                Write-DaemonLog "Selected remembered VPN profile ($($cur.id) -> $($memProf.id)): $reason"
-            } else {
-                Write-DaemonLog "Verified remembered VPN profile ($($memProf.id)): $reason"
+            Record-ProfileProbeResult $memProf.id $true ([int]$script:lastLiveProbeRttMs)
+            if ([int]$script:lastLiveProbeRttMs -le 360) {
+                $script:lastProbeRttMs = $script:lastLiveProbeRttMs
+                Clear-ProfilePenalty $memProf.id
+                $script:profileStableSince = Get-Date
+                if ($memProf.id -ne $cur.id) {
+                    $script:state.active_profile = $memProf.id
+                    Save-State
+                    Write-DaemonLog "Selected remembered VPN profile ($($cur.id) -> $($memProf.id), $($script:lastLiveProbeRttMs)ms): $reason"
+                } else {
+                    Write-DaemonLog "Verified remembered VPN profile ($($memProf.id), $($script:lastLiveProbeRttMs)ms): $reason"
+                }
+                Remember-NetworkProfile $memProf.id
+                return $true
             }
-            Remember-NetworkProfile $memProf.id
-            return $true
+            Write-DaemonLog "Remembered profile $($memProf.id) is slow ($($script:lastLiveProbeRttMs)ms); racing all channels for faster route"
+        } else {
+            Mark-ProfileFailed $memProf.id
+            $candidates = @($candidates | Where-Object { $_.id -ne $memProf.id })
         }
-        Mark-ProfileFailed $memProf.id
-        $candidates = @($candidates | Where-Object { $_.id -ne $memProf.id })
     }
 
     $healthyCands = @($candidates | Where-Object { -not (Test-ProfilePenalized $_.id) })
@@ -3905,23 +4024,39 @@ function Select-WorkingProfile([string]$reason, [bool]$preferDifferent, [bool]$a
 function Try-SwitchToFasterProfile([int]$currentRtt) {
     if (-not $script:vpnEnabled) { return $false }
     $pref = [string]$script:state.preferred_profile
-    if ($pref -and $pref -ne "auto") { return $false }
+    $isSubAuto = ($pref -and $pref.StartsWith("sub_auto_"))
+    if ($pref -and $pref -ne "auto" -and (-not $isSubAuto)) { return $false }
 
     $cur = Get-ActiveProfile
-    $alts = @($script:vpnProfiles | Where-Object { $_.id -ne $cur.id -and (-not (Test-ProfilePenalized $_.id)) })
-    if ($alts.Count -eq 0) { return $false }
-    $raceRes = Select-FastestProfileParallel $alts 5500
+    $raceRes = $null
+    if ($isSubAuto) {
+        $subId = $pref.Substring(9)
+        $sub = Get-SubscriptionById $subId
+        if ($null -eq $sub -or $null -eq $sub.nodes) { return $false }
+        $pool = @($sub.nodes | Where-Object { $_.id -ne $cur.id -and (-not (Test-ProfilePenalized $_.id)) })
+        if ($pool.Count -eq 0) { return $false }
+        $null = Test-NodesTcpFast $pool 1200
+        $cands = Select-DiverseSubCandidates $pool 10
+        if ($cands.Count -eq 0) { return $false }
+        $raceRes = Select-FastestProfileParallel $cands.ToArray() 6000
+    } else {
+        $alts = @($script:vpnProfiles | Where-Object { $_.id -ne $cur.id -and (-not (Test-ProfilePenalized $_.id)) })
+        if ($alts.Count -eq 0) { return $false }
+        $raceRes = Select-FastestProfileParallel $alts 5500
+    }
 
-    $maxAllowed = [int][Math]::Round($currentRtt * 0.65)
+    $maxAllowed = [int][Math]::Round($currentRtt * 0.72)
     if ($null -ne $raceRes -and $null -ne $raceRes.prof) {
         $bestProf = $raceRes.prof
         $bestRtt = [int]$raceRes.rtt
-        if ($bestRtt -gt 0 -and $bestRtt -le $maxAllowed -and (($currentRtt - $bestRtt) -ge 200)) {
+        if ($bestRtt -gt 0 -and $bestRtt -le $maxAllowed -and (($currentRtt - $bestRtt) -ge 110)) {
             Clear-ProfilePenalty $bestProf.id
             $script:profileStableSince = Get-Date
             $script:state.active_profile = $bestProf.id
             Save-State
-            Remember-NetworkProfile $bestProf.id
+            if (-not ($bestProf.is_sub -eq $true)) {
+                Remember-NetworkProfile $bestProf.id
+            }
             Write-DaemonLog "Smart failover (degraded): $($cur.id) (${currentRtt}ms) -> $($bestProf.id) (${bestRtt}ms)"
             Start-Xray $true | Out-Null
             Flush-SystemDnsCache
@@ -4272,6 +4407,11 @@ function Test-VpnServerReachable {
     foreach ($p in @(80, 443, 8443, 2083)) {
         if ($script:vpnServerPort -ne $p -and (Test-TcpPortFast $script:vpnServerHost $p)) { return $true }
     }
+    $actProf = Get-ActiveProfile
+    if ($null -ne $actProf -and $actProf.is_sub -eq $true) {
+        if (Test-TcpPortFast $script:nativeServerHost 443) { return $true }
+        if (Test-TcpPortFast "1.1.1.1" 443) { return $true }
+    }
     return $false
 }
 
@@ -4393,11 +4533,12 @@ function Step-HealthProbe {
             $script:profileStableSince = Get-Date
         }
         $curProfObj = Get-ActiveProfile
+        Record-ProfileProbeResult $curProfObj.id $true $probeMs
         if (((Get-Date) - $script:profileStableSince).TotalSeconds -ge 90 -and $probeMs -lt 900) {
             Clear-ProfilePenalty $curProfObj.id
         }
         $prefMode = [string]$script:state.preferred_profile
-        if ((-not $wasPayload) -and ($prefMode -eq "" -or $prefMode -eq "auto") -and $probeMs -ge $script:degradeRttThresholdMs) {
+        if ((-not $wasPayload) -and ($prefMode -eq "" -or $prefMode -eq "auto" -or $prefMode.StartsWith("sub_auto_")) -and $probeMs -ge $script:degradeRttThresholdMs) {
             $script:highRttStreak++
             if ($script:highRttStreak -ge $script:degradeStreakRequired -and (((Get-Date) - $script:lastDegradeSwitchAt).TotalSeconds -ge $script:degradeCooldownSec)) {
                 $script:highRttStreak = 0
