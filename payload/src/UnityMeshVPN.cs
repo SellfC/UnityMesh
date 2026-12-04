@@ -2241,6 +2241,12 @@ namespace UnityMeshVPNApp
         [DllImport("user32.dll", SetLastError = true)]
         private static extern IntPtr SetClipboardData(uint uFormat, IntPtr hMem);
 
+        [DllImport("user32.dll", CharSet = CharSet.Auto)]
+        private static extern IntPtr SendMessage(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam);
+
+        [DllImport("shell32.dll")]
+        private static extern void SHChangeNotify(int wEventId, uint uFlags, IntPtr dwItem1, IntPtr dwItem2);
+
         [DllImport("kernel32.dll", SetLastError = true)]
         private static extern IntPtr GlobalAlloc(uint uFlags, UIntPtr dwBytes);
 
@@ -2263,6 +2269,11 @@ namespace UnityMeshVPNApp
         private const uint MOD_NOREPEAT = 0x4000;
         private const uint VK_V = 0x56;
         private const int WM_HOTKEY = 0x0312;
+        private const uint WM_SETICON = 0x0080;
+        private const int ICON_SMALL = 0;
+        private const int ICON_BIG = 1;
+        private const int SHCNE_ASSOCCHANGED = 0x08000000;
+        private const uint SHCNF_IDLIST = 0x0000;
         private const int PollVisibleMs = 3000;
         private const int PollHiddenMs = 20000;
 
@@ -2424,6 +2435,8 @@ namespace UnityMeshVPNApp
         private System.Drawing.Icon _icoOn;
         private System.Drawing.Icon _icoOff;
         private System.Drawing.Icon _icoWarn;
+        private System.Drawing.Icon _winIconBig;
+        private System.Drawing.Icon _winIconSmall;
         private IntPtr _hIcoOn = IntPtr.Zero;
         private IntPtr _hIcoOff = IntPtr.Zero;
         private IntPtr _hIcoWarn = IntPtr.Zero;
@@ -2492,6 +2505,7 @@ namespace UnityMeshVPNApp
             StartPolling(startMinimized);
             StartBackgroundUpdateChecks();
             RefreshOriginGeoAsync(false);
+            SyncShortcutIconsAsync();
         }
 
         public static WpfBrush BrushFromHex(string hex)
@@ -6468,6 +6482,167 @@ namespace UnityMeshVPNApp
             };
         }
 
+        private void EnsureWin32WindowIconsLoaded()
+        {
+            if (_winIconBig != null && _winIconSmall != null) return;
+            try
+            {
+                if (File.Exists(AppIcoPath))
+                {
+                    byte[] icoBytes = File.ReadAllBytes(AppIcoPath);
+                    using (MemoryStream msBig = new MemoryStream(icoBytes))
+                    using (MemoryStream msSmall = new MemoryStream(icoBytes))
+                    {
+                        if (_winIconBig == null) _winIconBig = new System.Drawing.Icon(msBig, 48, 48);
+                        if (_winIconSmall == null) _winIconSmall = new System.Drawing.Icon(msSmall, 16, 16);
+                    }
+                    return;
+                }
+            }
+            catch { }
+
+            try
+            {
+                using (System.Drawing.Icon exeIco = System.Drawing.Icon.ExtractAssociatedIcon(System.Reflection.Assembly.GetExecutingAssembly().Location))
+                {
+                    if (exeIco != null)
+                    {
+                        if (_winIconBig == null) _winIconBig = new System.Drawing.Icon(exeIco, 48, 48);
+                        if (_winIconSmall == null) _winIconSmall = new System.Drawing.Icon(exeIco, 16, 16);
+                    }
+                }
+            }
+            catch { }
+        }
+
+        private void ApplyWin32WindowIcons(IntPtr hwnd)
+        {
+            if (hwnd == IntPtr.Zero) return;
+            try
+            {
+                EnsureWin32WindowIconsLoaded();
+                if (_winIconBig != null) SendMessage(hwnd, WM_SETICON, new IntPtr(ICON_BIG), _winIconBig.Handle);
+                if (_winIconSmall != null) SendMessage(hwnd, WM_SETICON, new IntPtr(ICON_SMALL), _winIconSmall.Handle);
+            }
+            catch { }
+        }
+
+        private void SyncShortcutIconsAsync()
+        {
+            Thread t = new Thread(delegate()
+            {
+                object shell = null;
+                try
+                {
+                    if (!File.Exists(AppIcoPath)) return;
+                    byte[] icoBytes = File.ReadAllBytes(AppIcoPath);
+                    string sha8;
+                    using (System.Security.Cryptography.SHA256 sha = System.Security.Cryptography.SHA256.Create())
+                    {
+                        byte[] hash = sha.ComputeHash(icoBytes);
+                        StringBuilder sb = new StringBuilder(8);
+                        for (int i = 0; i < 4; i++) sb.Append(hash[i].ToString("x2"));
+                        sha8 = sb.ToString();
+                    }
+
+                    string localApp = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+                    if (string.IsNullOrEmpty(localApp)) return;
+                    string iconsDir = System.IO.Path.Combine(System.IO.Path.Combine(localApp, "UnityMeshVPN-Updater"), "icons");
+                    Directory.CreateDirectory(iconsDir);
+
+                    string verIcoPath = System.IO.Path.Combine(iconsDir, "app-" + sha8 + ".ico");
+                    bool wroteNewIcon = false;
+                    if (!File.Exists(verIcoPath) || new FileInfo(verIcoPath).Length != icoBytes.Length)
+                    {
+                        File.WriteAllBytes(verIcoPath, icoBytes);
+                        wroteNewIcon = true;
+                    }
+
+                    foreach (string oldIco in Directory.GetFiles(iconsDir, "app-*.ico"))
+                    {
+                        if (!string.Equals(oldIco, verIcoPath, StringComparison.OrdinalIgnoreCase))
+                        {
+                            try { File.Delete(oldIco); } catch { }
+                        }
+                    }
+
+                    string desiredLoc = verIcoPath + ",0";
+                    Type shellType = Type.GetTypeFromProgID("WScript.Shell");
+                    if (shellType == null) return;
+                    shell = Activator.CreateInstance(shellType);
+
+                    List<string> candidates = new List<string>();
+                    string desktop = Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
+                    string programs = Environment.GetFolderPath(Environment.SpecialFolder.Programs);
+                    string appData = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
+
+                    if (!string.IsNullOrEmpty(desktop)) candidates.Add(System.IO.Path.Combine(desktop, "UnityMesh VPN.lnk"));
+                    if (!string.IsNullOrEmpty(programs))
+                    {
+                        candidates.Add(System.IO.Path.Combine(programs, "UnityMesh VPN.lnk"));
+                        candidates.Add(System.IO.Path.Combine(programs, "Обновить UnityMesh VPN.lnk"));
+                        candidates.Add(System.IO.Path.Combine(programs, "Удалить UnityMesh VPN.lnk"));
+                    }
+                    if (!string.IsNullOrEmpty(appData))
+                    {
+                        string pinnedDir = System.IO.Path.Combine(appData, @"Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar");
+                        if (Directory.Exists(pinnedDir))
+                        {
+                            foreach (string pLnk in Directory.GetFiles(pinnedDir, "*.lnk"))
+                            {
+                                candidates.Add(pLnk);
+                            }
+                        }
+                    }
+
+                    bool anyChanged = wroteNewIcon;
+                    foreach (string lnkPath in candidates)
+                    {
+                        if (string.IsNullOrEmpty(lnkPath) || !File.Exists(lnkPath)) continue;
+                        object sc = null;
+                        try
+                        {
+                            sc = shellType.InvokeMember("CreateShortcut", System.Reflection.BindingFlags.InvokeMethod, null, shell, new object[] { lnkPath });
+                            if (sc == null) continue;
+                            Type scType = sc.GetType();
+                            string target = Convert.ToString(scType.InvokeMember("TargetPath", System.Reflection.BindingFlags.GetProperty, null, sc, null)) ?? "";
+                            string args = Convert.ToString(scType.InvokeMember("Arguments", System.Reflection.BindingFlags.GetProperty, null, sc, null)) ?? "";
+                            bool isOurs = target.EndsWith("\\UnityMeshVPN.exe", StringComparison.OrdinalIgnoreCase) ||
+                                          target.IndexOf("UnityMeshVPN", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                                          args.IndexOf("update-from-github.ps1", StringComparison.OrdinalIgnoreCase) >= 0;
+                            if (!isOurs) continue;
+
+                            string curIcon = Convert.ToString(scType.InvokeMember("IconLocation", System.Reflection.BindingFlags.GetProperty, null, sc, null)) ?? "";
+                            if (!string.Equals(curIcon, desiredLoc, StringComparison.OrdinalIgnoreCase))
+                            {
+                                scType.InvokeMember("IconLocation", System.Reflection.BindingFlags.SetProperty, null, sc, new object[] { desiredLoc });
+                                scType.InvokeMember("Save", System.Reflection.BindingFlags.InvokeMethod, null, sc, null);
+                                anyChanged = true;
+                            }
+                        }
+                        catch { }
+                        finally
+                        {
+                            if (sc != null) { try { Marshal.ReleaseComObject(sc); } catch { } }
+                        }
+                    }
+
+                    if (anyChanged)
+                    {
+                        SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, IntPtr.Zero, IntPtr.Zero);
+                    }
+                }
+                catch { }
+                finally
+                {
+                    if (shell != null) { try { Marshal.ReleaseComObject(shell); } catch { } }
+                }
+            });
+            t.IsBackground = true;
+            t.SetApartmentState(ApartmentState.STA);
+            t.Start();
+        }
+
         private void InitializeGlobalHotkey()
         {
             try
@@ -6483,6 +6658,7 @@ namespace UnityMeshVPNApp
                     }
                 }
                 SyncGlobalHotkey();
+                ApplyWin32WindowIcons(hwnd);
             }
             catch { }
         }
@@ -6559,6 +6735,7 @@ namespace UnityMeshVPNApp
                     {
                         ShowWindow(hwnd, SW_RESTORE);
                     }
+                    ApplyWin32WindowIcons(hwnd);
                     SetForegroundWindow(hwnd);
                 }
             }
@@ -6684,6 +6861,8 @@ namespace UnityMeshVPNApp
             if (_icoOn != null) { _icoOn.Dispose(); _icoOn = null; }
             if (_icoOff != null) { _icoOff.Dispose(); _icoOff = null; }
             if (_icoWarn != null) { _icoWarn.Dispose(); _icoWarn = null; }
+            if (_winIconBig != null) { _winIconBig.Dispose(); _winIconBig = null; }
+            if (_winIconSmall != null) { _winIconSmall.Dispose(); _winIconSmall = null; }
             if (_hIcoOn != IntPtr.Zero) { DestroyIcon(_hIcoOn); _hIcoOn = IntPtr.Zero; }
             if (_hIcoOff != IntPtr.Zero) { DestroyIcon(_hIcoOff); _hIcoOff = IntPtr.Zero; }
             if (_hIcoWarn != IntPtr.Zero) { DestroyIcon(_hIcoWarn); _hIcoWarn = IntPtr.Zero; }

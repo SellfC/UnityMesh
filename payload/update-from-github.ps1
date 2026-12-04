@@ -417,6 +417,72 @@ function Invoke-IncrementalUpdate([string]$token) {
         return "FALLBACK"
     }
 
+function Sync-VersionedAppIconShortcuts([string]$basePath) {
+    try {
+        $srcIco = Join-Path $basePath "app.ico"
+        if (-not (Test-Path -LiteralPath $srcIco)) { return }
+        $bytes = [System.IO.File]::ReadAllBytes($srcIco)
+        $sha = [System.Security.Cryptography.SHA256]::Create()
+        try {
+            $hashBytes = $sha.ComputeHash($bytes)
+        } finally {
+            $sha.Dispose()
+        }
+        $sha8 = ([BitConverter]::ToString($hashBytes, 0, 4)).Replace("-", "").ToLowerInvariant()
+        $iconsDir = Join-Path (Join-Path $env:LOCALAPPDATA "UnityMeshVPN-Updater") "icons"
+        New-Item -ItemType Directory -Force -Path $iconsDir | Out-Null
+        $verIco = Join-Path $iconsDir ("app-" + $sha8 + ".ico")
+        if ((-not (Test-Path -LiteralPath $verIco)) -or ((Get-Item -LiteralPath $verIco).Length -ne $bytes.Length)) {
+            [System.IO.File]::WriteAllBytes($verIco, $bytes)
+        }
+        Get-ChildItem -LiteralPath $iconsDir -Filter "app-*.ico" -ErrorAction SilentlyContinue | ForEach-Object {
+            if ($_.FullName -ne $verIco) {
+                Remove-Item -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue
+            }
+        }
+        $desiredLoc = "$verIco,0"
+        $ws = New-Object -ComObject WScript.Shell
+        $targets = New-Object System.Collections.Generic.List[string]
+        $desktopDir = [Environment]::GetFolderPath("Desktop")
+        $progDir = [Environment]::GetFolderPath("Programs")
+        if ($desktopDir) { $targets.Add((Join-Path $desktopDir "UnityMesh VPN.lnk")) }
+        if ($progDir) {
+            $targets.Add((Join-Path $progDir "UnityMesh VPN.lnk"))
+            $targets.Add((Join-Path $progDir "Обновить UnityMesh VPN.lnk"))
+            $targets.Add((Join-Path $progDir "Удалить UnityMesh VPN.lnk"))
+        }
+        $pinnedDir = Join-Path $env:APPDATA "Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar"
+        if (Test-Path -LiteralPath $pinnedDir) {
+            Get-ChildItem -LiteralPath $pinnedDir -Filter "*.lnk" -ErrorAction SilentlyContinue | ForEach-Object {
+                $targets.Add($_.FullName)
+            }
+        }
+        $changedLnk = $false
+        foreach ($lnk in $targets) {
+            if ([string]::IsNullOrWhiteSpace($lnk) -or (-not (Test-Path -LiteralPath $lnk))) { continue }
+            try {
+                $sc = $ws.CreateShortcut($lnk)
+                $tp = [string]$sc.TargetPath
+                $ar = [string]$sc.Arguments
+                $ours = ($tp -like "*UnityMeshVPN*") -or ($ar -like "*update-from-github.ps1*")
+                if ($ours -and ($sc.IconLocation -ne $desiredLoc)) {
+                    $sc.IconLocation = $desiredLoc
+                    $sc.Save()
+                    $changedLnk = $true
+                }
+            } catch {}
+        }
+        if ($changedLnk) {
+            if (-not ("UnityMeshShellNotify" -as [type])) {
+                Add-Type -TypeDefinition 'using System; using System.Runtime.InteropServices; public static class UnityMeshShellNotify { [DllImport("shell32.dll")] public static extern void SHChangeNotify(int wEventId, uint uFlags, IntPtr dwItem1, IntPtr dwItem2); }' -ErrorAction SilentlyContinue
+            }
+            if ("UnityMeshShellNotify" -as [type]) {
+                [UnityMeshShellNotify]::SHChangeNotify(0x08000000, 0, [IntPtr]::Zero, [IntPtr]::Zero)
+            }
+        }
+    } catch {}
+}
+
     $hotFiles = @("payload/UnityMeshVPN.exe", "payload/update-from-github.ps1", "payload/version.txt", "payload/app.ico")
     $needsAdmin = $false
     foreach ($c in $changed) {
@@ -495,6 +561,7 @@ function Invoke-IncrementalUpdate([string]$token) {
                 Unblock-File -LiteralPath $dst -ErrorAction SilentlyContinue
             }
             Remove-Item -LiteralPath $workDir -Recurse -Force -ErrorAction SilentlyContinue
+            Sync-VersionedAppIconShortcuts $baseDir
             $exePath = Join-Path $baseDir "UnityMeshVPN.exe"
             if (Test-Path -LiteralPath $exePath) {
                 try {

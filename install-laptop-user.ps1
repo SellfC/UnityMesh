@@ -13,6 +13,32 @@ try {
     $desktopDir = [Environment]::GetFolderPath("Desktop")
     $startMenuDir = Join-Path ([Environment]::GetFolderPath("Programs")) ""
 
+    $iconLocPath = $icoPath
+    if (Test-Path -LiteralPath $icoPath) {
+        try {
+            $icoBytes = [System.IO.File]::ReadAllBytes($icoPath)
+            $sha = [System.Security.Cryptography.SHA256]::Create()
+            try {
+                $hashBytes = $sha.ComputeHash($icoBytes)
+            } finally {
+                $sha.Dispose()
+            }
+            $sha8 = ([BitConverter]::ToString($hashBytes, 0, 4)).Replace("-", "").ToLowerInvariant()
+            $iconsDir = Join-Path (Join-Path $env:LOCALAPPDATA "UnityMeshVPN-Updater") "icons"
+            New-Item -ItemType Directory -Force -Path $iconsDir | Out-Null
+            $verIco = Join-Path $iconsDir ("app-" + $sha8 + ".ico")
+            if ((-not (Test-Path -LiteralPath $verIco)) -or ((Get-Item -LiteralPath $verIco).Length -ne $icoBytes.Length)) {
+                [System.IO.File]::WriteAllBytes($verIco, $icoBytes)
+            }
+            Get-ChildItem -LiteralPath $iconsDir -Filter "app-*.ico" -ErrorAction SilentlyContinue | ForEach-Object {
+                if ($_.FullName -ne $verIco) {
+                    Remove-Item -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue
+                }
+            }
+            $iconLocPath = $verIco
+        } catch {}
+    }
+
     foreach ($lnkPath in @(
         (Join-Path $desktopDir "UnityMesh VPN.lnk"),
         (Join-Path $startMenuDir "UnityMesh VPN.lnk")
@@ -20,8 +46,8 @@ try {
         $sc = $wsh.CreateShortcut($lnkPath)
         $sc.TargetPath = $exePath
         $sc.WorkingDirectory = $targetDir
-        if (Test-Path $icoPath) {
-            $sc.IconLocation = "$icoPath,0"
+        if (Test-Path $iconLocPath) {
+            $sc.IconLocation = "$iconLocPath,0"
         }
         $sc.Description = "UnityMesh VPN (FI-Laptop)"
         $sc.Save()
@@ -35,8 +61,8 @@ try {
         $usc.TargetPath = "powershell.exe"
         $usc.Arguments = "-NoProfile -ExecutionPolicy Bypass -File `"$updaterPs1`""
         $usc.WorkingDirectory = $targetDir
-        if (Test-Path $icoPath) {
-            $usc.IconLocation = "$icoPath,0"
+        if (Test-Path $iconLocPath) {
+            $usc.IconLocation = "$iconLocPath,0"
         }
         $usc.Description = "Проверить и установить обновление UnityMesh VPN с GitHub"
         $usc.Save()
@@ -53,12 +79,30 @@ try {
             $rsc.TargetPath = $uninstCmd
         }
         $rsc.WorkingDirectory = $env:USERPROFILE
-        if (Test-Path $icoPath) {
-            $rsc.IconLocation = "$icoPath,0"
+        if (Test-Path $iconLocPath) {
+            $rsc.IconLocation = "$iconLocPath,0"
         }
         $rsc.Description = "Полностью удалить UnityMesh VPN и восстановить настройки сети"
         $rsc.Save()
         Write-Output "Created uninstall shortcut: $remLnk"
+    }
+    $pinnedDir = Join-Path $env:APPDATA "Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar"
+    if ((Test-Path -LiteralPath $pinnedDir) -and (Test-Path -LiteralPath $iconLocPath)) {
+        Get-ChildItem -LiteralPath $pinnedDir -Filter "*.lnk" -ErrorAction SilentlyContinue | ForEach-Object {
+            try {
+                $psc = $wsh.CreateShortcut($_.FullName)
+                if ([string]$psc.TargetPath -like "*UnityMeshVPN*") {
+                    $psc.IconLocation = "$iconLocPath,0"
+                    $psc.Save()
+                }
+            } catch {}
+        }
+    }
+    if (-not ("UnityMeshShellNotify" -as [type])) {
+        Add-Type -TypeDefinition 'using System; using System.Runtime.InteropServices; public static class UnityMeshShellNotify { [DllImport("shell32.dll")] public static extern void SHChangeNotify(int wEventId, uint uFlags, IntPtr dwItem1, IntPtr dwItem2); }' -ErrorAction SilentlyContinue
+    }
+    if ("UnityMeshShellNotify" -as [type]) {
+        [UnityMeshShellNotify]::SHChangeNotify(0x08000000, 0, [IntPtr]::Zero, [IntPtr]::Zero)
     }
 } catch {
     Write-Warning "Failed to create shortcuts: $_"
