@@ -3253,7 +3253,6 @@ namespace UnityMeshVPNApp
         private volatile bool _geoInFlight;
         private long _lastGeoSuccessTicks;
         private string _mapVisualMode = "off";
-        private bool _mapWorldGeomDirty = true;
         private bool _mapCanonicalBuilt;
         private string _dispDestCity = "Хельсинки";
         private double _dispDestLat = 60.1699;
@@ -3269,8 +3268,16 @@ namespace UnityMeshVPNApp
         private double _camToCy;
         private double _camToLogScale;
         private bool _mapSwitchActive;
+        private bool _mapRetractHoldAtOrigin;
+        private bool _mapSwitchLaunchOnly;
         private bool _mapSwitchSwapped;
         private bool _mapSwitchLockRippleFired;
+        private bool _switchRequestedByAction;
+        private bool _modalDialogOpen;
+        private bool _queuedSwitchPending;
+        private double _queuedDestLat;
+        private double _queuedDestLon;
+        private string _queuedDestCity = "";
         private long _mapSwitchStartStamp;
         private double _mapSwitchDurationMs = 1340.0;
         private double _mapSwitchFromArc = 1.0;
@@ -3732,9 +3739,73 @@ namespace UnityMeshVPNApp
             return card;
         }
 
+        private static Style _matteScrollStyleCache;
+
+        public static Style CreateMatteScrollBarStyle()
+        {
+            if (_matteScrollStyleCache != null) return _matteScrollStyleCache;
+            try
+            {
+                string xaml =
+                    "<Style xmlns=\"http://schemas.microsoft.com/winfx/2006/xaml/presentation\" xmlns:x=\"http://schemas.microsoft.com/winfx/2006/xaml\" TargetType=\"ScrollBar\">" +
+                    "<Setter Property=\"Stylus.IsFlicksEnabled\" Value=\"False\"/>" +
+                    "<Setter Property=\"Background\" Value=\"Transparent\"/>" +
+                    "<Setter Property=\"Width\" Value=\"6\"/>" +
+                    "<Setter Property=\"MinWidth\" Value=\"6\"/>" +
+                    "<Setter Property=\"Template\">" +
+                    "<Setter.Value>" +
+                    "<ControlTemplate TargetType=\"ScrollBar\">" +
+                    "<Grid Background=\"Transparent\" SnapsToDevicePixels=\"True\">" +
+                    "<Track x:Name=\"PART_Track\" IsDirectionReversed=\"True\">" +
+                    "<Track.DecreaseRepeatButton><RepeatButton Command=\"ScrollBar.LineUpCommand\" Opacity=\"0\" Focusable=\"False\"/></Track.DecreaseRepeatButton>" +
+                    "<Track.IncreaseRepeatButton><RepeatButton Command=\"ScrollBar.LineDownCommand\" Opacity=\"0\" Focusable=\"False\"/></Track.IncreaseRepeatButton>" +
+                    "<Track.Thumb><Thumb><Thumb.Template><ControlTemplate TargetType=\"Thumb\">" +
+                    "<Border x:Name=\"tb\" CornerRadius=\"3\" Background=\"#353B45\" Margin=\"0,2,0,2\"/>" +
+                    "<ControlTemplate.Triggers>" +
+                    "<Trigger Property=\"IsMouseOver\" Value=\"True\"><Setter TargetName=\"tb\" Property=\"Background\" Value=\"#4C5564\"/></Trigger>" +
+                    "<Trigger Property=\"IsDragging\" Value=\"True\"><Setter TargetName=\"tb\" Property=\"Background\" Value=\"#7C9E89\"/></Trigger>" +
+                    "</ControlTemplate.Triggers></ControlTemplate></Thumb.Template></Thumb></Track.Thumb>" +
+                    "</Track></Grid></ControlTemplate></Setter.Value></Setter>" +
+                    "<Style.Triggers><Trigger Property=\"Orientation\" Value=\"Horizontal\">" +
+                    "<Setter Property=\"Width\" Value=\"Auto\"/><Setter Property=\"MinWidth\" Value=\"0\"/>" +
+                    "<Setter Property=\"Height\" Value=\"6\"/><Setter Property=\"MinHeight\" Value=\"6\"/>" +
+                    "<Setter Property=\"Template\"><Setter.Value><ControlTemplate TargetType=\"ScrollBar\">" +
+                    "<Grid Background=\"Transparent\" SnapsToDevicePixels=\"True\">" +
+                    "<Track x:Name=\"PART_Track\" IsDirectionReversed=\"False\">" +
+                    "<Track.DecreaseRepeatButton><RepeatButton Command=\"ScrollBar.LineLeftCommand\" Opacity=\"0\" Focusable=\"False\"/></Track.DecreaseRepeatButton>" +
+                    "<Track.IncreaseRepeatButton><RepeatButton Command=\"ScrollBar.LineRightCommand\" Opacity=\"0\" Focusable=\"False\"/></Track.IncreaseRepeatButton>" +
+                    "<Track.Thumb><Thumb><Thumb.Template><ControlTemplate TargetType=\"Thumb\">" +
+                    "<Border x:Name=\"tb\" CornerRadius=\"3\" Background=\"#353B45\" Margin=\"2,0,2,0\"/>" +
+                    "<ControlTemplate.Triggers>" +
+                    "<Trigger Property=\"IsMouseOver\" Value=\"True\"><Setter TargetName=\"tb\" Property=\"Background\" Value=\"#4C5564\"/></Trigger>" +
+                    "<Trigger Property=\"IsDragging\" Value=\"True\"><Setter TargetName=\"tb\" Property=\"Background\" Value=\"#7C9E89\"/></Trigger>" +
+                    "</ControlTemplate.Triggers></ControlTemplate></Thumb.Template></Thumb></Track.Thumb>" +
+                    "</Track></Grid></ControlTemplate></Setter.Value></Setter>" +
+                    "</Trigger></Style.Triggers></Style>";
+                _matteScrollStyleCache = (Style)XamlReader.Parse(xaml);
+            }
+            catch { }
+            return _matteScrollStyleCache;
+        }
+
+        public static void ApplyMatteScrollBarStyle(FrameworkElement target)
+        {
+            if (target == null) return;
+            try
+            {
+                if (!target.Resources.Contains(typeof(ScrollBar)))
+                {
+                    Style st = CreateMatteScrollBarStyle();
+                    if (st != null) target.Resources.Add(typeof(ScrollBar), st);
+                }
+            }
+            catch { }
+        }
+
         public static Border CreateNordicDialogCard(out StackPanel contentHost)
         {
             Border card = new Border();
+            ApplyMatteScrollBarStyle(card);
             card.Background = BrushFromHex("#181A1D");
             card.BorderBrush = BrushFromHex("#2C3036");
             card.BorderThickness = new Thickness(1);
@@ -4286,33 +4357,55 @@ namespace UnityMeshVPNApp
                 SavedTicks = DateTime.UtcNow.Ticks
             };
 
+            _switchRequestedByAction = false;
             double distDeg = Math.Abs(lat - _dispDestLat) + Math.Abs(lon - _dispDestLon);
             bool cityChanged = !string.Equals(city, _dispDestCity, StringComparison.Ordinal);
-            bool canAnimateSwitch = _mapInitialSynced && IsWindowActivelyShown() &&
-                                    (_mapVisualMode == "on" || _mapTargetShowRoute) &&
-                                    (_mapArcProgress > 0.15 || _mapSwitchActive) &&
-                                    (distDeg > 0.35 || cityChanged);
 
-            if (canAnimateSwitch)
-            {
-                StartDestSwitchTransition(lat, lon, city);
-            }
-            else
+            if (_modalDialogOpen)
             {
                 _destCity = city;
                 _destLat = lat;
                 _destLon = lon;
-                _dispDestCity = city;
-                _dispDestLat = lat;
-                _dispDestLon = lon;
-                double w = (_mapCanvas != null && _mapCanvas.ActualWidth > 60.0) ? _mapCanvas.ActualWidth : 394.0;
-                double h = (_mapCanvas != null && _mapCanvas.ActualHeight > 60.0) ? _mapCanvas.ActualHeight : 170.0;
-                if (!_mapAnimActive && !_mapSwitchActive)
+                if (distDeg > 0.35 || cityChanged)
                 {
-                    ComputeRouteCameraTarget(_originLat, _originLon, _dispDestLat, _dispDestLon, w, h, !_mapTargetShowRoute, out _camCx, out _camCy, out _camLogScale);
-                    _camInitialized = true;
+                    _queuedDestCity = city;
+                    _queuedDestLat = lat;
+                    _queuedDestLon = lon;
+                    _queuedSwitchPending = true;
                 }
-                RenderRouteMap();
+            }
+            else if (_mapRetractHoldAtOrigin && _mapInitialSynced && IsWindowActivelyShown())
+            {
+                StartLaunchFromOriginToDest(lat, lon, city);
+            }
+            else
+            {
+                bool canAnimateSwitch = _mapInitialSynced && IsWindowActivelyShown() &&
+                                        (_mapVisualMode == "on" || _mapTargetShowRoute) &&
+                                        (_mapArcProgress > 0.15 || _mapSwitchActive) &&
+                                        (distDeg > 0.35 || cityChanged);
+
+                if (canAnimateSwitch)
+                {
+                    StartDestSwitchTransition(lat, lon, city);
+                }
+                else
+                {
+                    _destCity = city;
+                    _destLat = lat;
+                    _destLon = lon;
+                    _dispDestCity = city;
+                    _dispDestLat = lat;
+                    _dispDestLon = lon;
+                    double w = (_mapCanvas != null && _mapCanvas.ActualWidth > 60.0) ? _mapCanvas.ActualWidth : 394.0;
+                    double h = (_mapCanvas != null && _mapCanvas.ActualHeight > 60.0) ? _mapCanvas.ActualHeight : 170.0;
+                    if (!_mapAnimActive && !_mapSwitchActive)
+                    {
+                        ComputeRouteCameraTarget(_originLat, _originLon, _dispDestLat, _dispDestLon, w, h, !_mapTargetShowRoute, out _camCx, out _camCy, out _camLogScale);
+                        _camInitialized = true;
+                    }
+                    RenderRouteMap();
+                }
             }
 
             if (_lastStatus != null && _lastStatus.VpnEnabled && _statusSub != null)
@@ -4612,7 +4705,7 @@ namespace UnityMeshVPNApp
 
         private bool AnyVisualAnimRunning()
         {
-            return _mapAnimActive || _mapSwitchActive || _mapRippleActive || _mapColorBlendActive ||
+            return _mapAnimActive || _mapSwitchActive || _mapRetractHoldAtOrigin || _mapRippleActive || _mapColorBlendActive ||
                    _mapConnectingPulseActive || _powerOrbitActive || (_powerOrbitOpacity > 0.005) ||
                    _powerPulseActive || _powerDetentActive ||
                    _tabSlideActive || _tabPillSpringActive || _tabTextBlendActive ||
@@ -4659,7 +4752,10 @@ namespace UnityMeshVPNApp
         {
             _mapAnimActive = false;
             _mapSwitchActive = false;
+            _mapRetractHoldAtOrigin = false;
+            _mapSwitchLaunchOnly = false;
             _mapSwitchSwapped = false;
+            _switchRequestedByAction = false;
             _mapRippleActive = false;
             _mapColorBlendActive = false;
             _mapConnectingPulseActive = false;
@@ -4787,6 +4883,73 @@ namespace UnityMeshVPNApp
             HookMapRendering(true);
         }
 
+        private void StartRetractToOriginForSwitch()
+        {
+            if (!_mapInitialSynced || !IsWindowActivelyShown()) return;
+            double w = (_mapCanvas != null && _mapCanvas.ActualWidth > 60.0) ? _mapCanvas.ActualWidth : 394.0;
+            double h = (_mapCanvas != null && _mapCanvas.ActualHeight > 60.0) ? _mapCanvas.ActualHeight : 170.0;
+            if (!_camInitialized)
+            {
+                ComputeRouteCameraTarget(_originLat, _originLon, _dispDestLat, _dispDestLon, w, h, !_mapTargetShowRoute, out _camCx, out _camCy, out _camLogScale);
+                _camInitialized = true;
+            }
+            _mapAnimActive = false;
+            _mapTargetShowRoute = true;
+            _swFromCx = _camCx;
+            _swFromCy = _camCy;
+            _swFromLogScale = _camLogScale;
+            ComputeMidOriginCameraTarget(_originLat, _originLon, _swFromLogScale, _swFromLogScale, w, h, out _swMidCx, out _swMidCy, out _swMidLogScale);
+
+            _mapSwitchFromArc = Math.Max(0.20, _mapArcProgress);
+            _mapRetractHoldAtOrigin = true;
+            _mapSwitchLaunchOnly = false;
+            _mapSwitchSwapped = false;
+            _mapSwitchLockRippleFired = false;
+            _mapSwitchDurationMs = 560.0;
+            _mapSwitchStartStamp = Stopwatch.GetTimestamp();
+            _mapSwitchActive = true;
+            _mapRippleActive = false;
+            _mapRippleProgress = 1.0;
+            HookMapRendering(true);
+            RenderRouteMap();
+        }
+
+        private void StartLaunchFromOriginToDest(double newLat, double newLon, string newCity)
+        {
+            _destLat = newLat;
+            _destLon = newLon;
+            _destCity = newCity;
+            _dispDestLat = newLat;
+            _dispDestLon = newLon;
+            _dispDestCity = newCity;
+
+            double w = (_mapCanvas != null && _mapCanvas.ActualWidth > 60.0) ? _mapCanvas.ActualWidth : 394.0;
+            double h = (_mapCanvas != null && _mapCanvas.ActualHeight > 60.0) ? _mapCanvas.ActualHeight : 170.0;
+            if (!_camInitialized)
+            {
+                ComputeRouteCameraTarget(_originLat, _originLon, newLat, newLon, w, h, true, out _camCx, out _camCy, out _camLogScale);
+                _camInitialized = true;
+            }
+            _swMidCx = _camCx;
+            _swMidCy = _camCy;
+            _swMidLogScale = _camLogScale;
+            ComputeRouteCameraTarget(_originLat, _originLon, newLat, newLon, w, h, false, out _swToCx, out _swToCy, out _swToLogScale);
+
+            _mapAnimActive = false;
+            _mapTargetShowRoute = true;
+            _mapRetractHoldAtOrigin = false;
+            _mapSwitchLaunchOnly = true;
+            _mapSwitchSwapped = true;
+            _mapSwitchLockRippleFired = false;
+            _mapSwitchDurationMs = 820.0;
+            _mapSwitchStartStamp = Stopwatch.GetTimestamp();
+            _mapSwitchActive = true;
+            _mapArcProgress = 0.0;
+            TriggerMapRipple(false);
+            HookMapRendering(true);
+            RenderRouteMap();
+        }
+
         private void StartDestSwitchTransition(double newLat, double newLon, string newCity)
         {
             _destLat = newLat;
@@ -4803,13 +4966,15 @@ namespace UnityMeshVPNApp
 
             ComputeRouteCameraTarget(_originLat, _originLon, newLat, newLon, w, h, false, out _swToCx, out _swToCy, out _swToLogScale);
 
-            if (_mapSwitchActive && !_mapSwitchSwapped)
+            if (_mapSwitchActive && !_mapSwitchSwapped && !_mapRetractHoldAtOrigin && !_mapSwitchLaunchOnly)
             {
                 ComputeMidOriginCameraTarget(_originLat, _originLon, _swFromLogScale, _swToLogScale, w, h, out _swMidCx, out _swMidCy, out _swMidLogScale);
                 return;
             }
 
             _mapAnimActive = false;
+            _mapRetractHoldAtOrigin = false;
+            _mapSwitchLaunchOnly = false;
             _mapTargetShowRoute = true;
             _swFromCx = _camCx;
             _swFromCy = _camCy;
@@ -4830,8 +4995,18 @@ namespace UnityMeshVPNApp
 
         private void StartMapCameraTransition(bool showRoute, bool animate, bool triggerLockRipple)
         {
+            if (showRoute && (_mapSwitchActive || _mapRetractHoldAtOrigin))
+            {
+                _mapTargetShowRoute = true;
+                if (!AnyVisualAnimRunning()) HookMapRendering(false);
+                RenderRouteMap();
+                return;
+            }
+
             _mapTargetShowRoute = showRoute;
             _mapSwitchActive = false;
+            _mapRetractHoldAtOrigin = false;
+            _mapSwitchLaunchOnly = false;
             _mapSwitchSwapped = false;
             _dispDestLat = _destLat;
             _dispDestLon = _destLon;
@@ -4923,33 +5098,27 @@ namespace UnityMeshVPNApp
 
             if (_mapSwitchActive)
             {
-                const double retractFrac = 0.42;
                 double elapsedMs = ((nowStamp - _mapSwitchStartStamp) * 1000.0) / freq;
-                double t = Clamp01(elapsedMs / Math.Max(1.0, _mapSwitchDurationMs));
-
-                if (t < retractFrac)
+                if (_mapRetractHoldAtOrigin)
                 {
-                    double p = Clamp01(t / retractFrac);
+                    double p = Clamp01(elapsedMs / Math.Max(1.0, _mapSwitchDurationMs));
                     _mapArcProgress = Lerp(_mapSwitchFromArc, 0.0, EaseInOutCubic(p));
                     double epCam = EaseInOutQuint(p);
                     _camCx = Lerp(_swFromCx, _swMidCx, epCam);
                     _camCy = Lerp(_swFromCy, _swMidCy, epCam);
                     _camLogScale = Lerp(_swFromLogScale, _swMidLogScale, epCam);
                     _mapCameraZoom = Lerp(1.0, 0.55, epCam);
-                }
-                else
-                {
-                    if (!_mapSwitchSwapped)
+                    if (p >= 1.0 && !_mapSwitchSwapped)
                     {
                         _mapSwitchSwapped = true;
-                        _dispDestLat = _destLat;
-                        _dispDestLon = _destLon;
-                        _dispDestCity = _destCity;
                         TriggerMapRipple(false);
                     }
-                    double q = Clamp01((t - retractFrac) / (1.0 - retractFrac));
+                }
+                else if (_mapSwitchLaunchOnly)
+                {
+                    double q = Clamp01(elapsedMs / Math.Max(1.0, _mapSwitchDurationMs));
                     double eqCam = EaseInOutQuint(Clamp01(q / 0.88));
-                    double eqArc = EaseInOutCubic(Clamp01((q - 0.05) / 0.86));
+                    double eqArc = EaseInOutCubic(Clamp01((q - 0.04) / 0.88));
                     _camCx = Lerp(_swMidCx, _swToCx, eqCam);
                     _camCy = Lerp(_swMidCy, _swToCy, eqCam);
                     _camLogScale = Lerp(_swMidLogScale, _swToLogScale, eqCam);
@@ -4960,16 +5129,66 @@ namespace UnityMeshVPNApp
                         _mapSwitchLockRippleFired = true;
                         TriggerMapRipple(true);
                     }
+                    if (q >= 1.0)
+                    {
+                        _mapSwitchActive = false;
+                        _mapSwitchLaunchOnly = false;
+                        _mapArcProgress = 1.0;
+                        _mapCameraZoom = 1.0;
+                        _camCx = _swToCx;
+                        _camCy = _swToCy;
+                        _camLogScale = _swToLogScale;
+                    }
                 }
-
-                if (t >= 1.0)
+                else
                 {
-                    _mapSwitchActive = false;
-                    _mapArcProgress = 1.0;
-                    _mapCameraZoom = 1.0;
-                    _camCx = _swToCx;
-                    _camCy = _swToCy;
-                    _camLogScale = _swToLogScale;
+                    const double retractFrac = 0.42;
+                    double t = Clamp01(elapsedMs / Math.Max(1.0, _mapSwitchDurationMs));
+
+                    if (t < retractFrac)
+                    {
+                        double p = Clamp01(t / retractFrac);
+                        _mapArcProgress = Lerp(_mapSwitchFromArc, 0.0, EaseInOutCubic(p));
+                        double epCam = EaseInOutQuint(p);
+                        _camCx = Lerp(_swFromCx, _swMidCx, epCam);
+                        _camCy = Lerp(_swFromCy, _swMidCy, epCam);
+                        _camLogScale = Lerp(_swFromLogScale, _swMidLogScale, epCam);
+                        _mapCameraZoom = Lerp(1.0, 0.55, epCam);
+                    }
+                    else
+                    {
+                        if (!_mapSwitchSwapped)
+                        {
+                            _mapSwitchSwapped = true;
+                            _dispDestLat = _destLat;
+                            _dispDestLon = _destLon;
+                            _dispDestCity = _destCity;
+                            TriggerMapRipple(false);
+                        }
+                        double q = Clamp01((t - retractFrac) / (1.0 - retractFrac));
+                        double eqCam = EaseInOutQuint(Clamp01(q / 0.88));
+                        double eqArc = EaseInOutCubic(Clamp01((q - 0.05) / 0.86));
+                        _camCx = Lerp(_swMidCx, _swToCx, eqCam);
+                        _camCy = Lerp(_swMidCy, _swToCy, eqCam);
+                        _camLogScale = Lerp(_swMidLogScale, _swToLogScale, eqCam);
+                        _mapArcProgress = eqArc;
+                        _mapCameraZoom = Lerp(0.55, 1.0, eqCam);
+                        if (eqArc >= 0.96 && !_mapSwitchLockRippleFired && _mapVisualMode == "on")
+                        {
+                            _mapSwitchLockRippleFired = true;
+                            TriggerMapRipple(true);
+                        }
+                    }
+
+                    if (t >= 1.0)
+                    {
+                        _mapSwitchActive = false;
+                        _mapArcProgress = 1.0;
+                        _mapCameraZoom = 1.0;
+                        _camCx = _swToCx;
+                        _camCy = _swToCy;
+                        _camLogScale = _swToLogScale;
+                    }
                 }
             }
             else if (_mapAnimActive)
@@ -5595,7 +5814,6 @@ namespace UnityMeshVPNApp
             }
 
             _mapCanonicalBuilt = true;
-            _mapWorldGeomDirty = false;
         }
 
         private void RenderRouteMap()
@@ -6050,6 +6268,7 @@ namespace UnityMeshVPNApp
 
         private void BuildWindow()
         {
+            ApplyMatteScrollBarStyle(this);
             this.Title = "UnityMesh VPN";
             this.Width = 396;
             this.Height = 602;
@@ -6592,7 +6811,15 @@ namespace UnityMeshVPNApp
             _mapCanvas.HorizontalAlignment = WpfHorizontalAlignment.Stretch;
             _mapCanvas.VerticalAlignment = VerticalAlignment.Stretch;
             _mapCanvas.ClipToBounds = true;
-            _mapCanvas.SizeChanged += delegate { _mapWorldGeomDirty = true; RenderRouteMap(); };
+            _mapCanvas.SizeChanged += delegate
+            {
+                if (!_mapAnimActive && !_mapSwitchActive && _mapCanvas.ActualWidth > 60.0 && _mapCanvas.ActualHeight > 60.0)
+                {
+                    ComputeRouteCameraTarget(_originLat, _originLon, _dispDestLat, _dispDestLon, _mapCanvas.ActualWidth, _mapCanvas.ActualHeight, !_mapTargetShowRoute, out _camCx, out _camCy, out _camLogScale);
+                    _camInitialized = true;
+                }
+                RenderRouteMap();
+            };
 
             _mapWorldScale = new ScaleTransform(1.0, 1.0);
             _mapWorldTranslate = new TranslateTransform(0.0, 0.0);
@@ -7315,46 +7542,10 @@ namespace UnityMeshVPNApp
 
             Border appsListCard = CreateGlassCardBorder(12, new Thickness(10, 6, 6, 6));
 
-            string slimScrollXaml =
-                "<Style xmlns=\"http://schemas.microsoft.com/winfx/2006/xaml/presentation\" xmlns:x=\"http://schemas.microsoft.com/winfx/2006/xaml\" TargetType=\"ScrollBar\">" +
-                "<Setter Property=\"Width\" Value=\"5\"/>" +
-                "<Setter Property=\"MinWidth\" Value=\"5\"/>" +
-                "<Setter Property=\"Background\" Value=\"Transparent\"/>" +
-                "<Setter Property=\"Template\">" +
-                "<Setter.Value>" +
-                "<ControlTemplate TargetType=\"ScrollBar\">" +
-                "<Grid Background=\"Transparent\" SnapsToDevicePixels=\"True\">" +
-                "<Track x:Name=\"PART_Track\" IsDirectionReversed=\"True\">" +
-                "<Track.DecreaseRepeatButton><RepeatButton Command=\"ScrollBar.LineUpCommand\" Opacity=\"0\" Focusable=\"False\"/></Track.DecreaseRepeatButton>" +
-                "<Track.IncreaseRepeatButton><RepeatButton Command=\"ScrollBar.LineDownCommand\" Opacity=\"0\" Focusable=\"False\"/></Track.IncreaseRepeatButton>" +
-                "<Track.Thumb>" +
-                "<Thumb>" +
-                "<Thumb.Template>" +
-                "<ControlTemplate TargetType=\"Thumb\">" +
-                "<Border x:Name=\"tb\" CornerRadius=\"2.5\" Background=\"#333840\" Margin=\"0,2,0,2\"/>" +
-                "<ControlTemplate.Triggers>" +
-                "<Trigger Property=\"IsMouseOver\" Value=\"True\"><Setter TargetName=\"tb\" Property=\"Background\" Value=\"#474D58\"/></Trigger>" +
-                "<Trigger Property=\"IsDragging\" Value=\"True\"><Setter TargetName=\"tb\" Property=\"Background\" Value=\"#5C6370\"/></Trigger>" +
-                "</ControlTemplate.Triggers></ControlTemplate>" +
-                "</Thumb.Template>" +
-                "</Thumb>" +
-                "</Track.Thumb>" +
-                "</Track>" +
-                "</Grid>" +
-                "</ControlTemplate>" +
-                "</Setter.Value>" +
-                "</Setter>" +
-                "</Style>";
-
             ScrollViewer appsScroll = new ScrollViewer();
             appsScroll.VerticalScrollBarVisibility = ScrollBarVisibility.Auto;
             appsScroll.HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled;
-            try
-            {
-                Style slimScrollStyle = (Style)XamlReader.Parse(slimScrollXaml);
-                appsScroll.Resources.Add(typeof(ScrollBar), slimScrollStyle);
-            }
-            catch { }
+            ApplyMatteScrollBarStyle(appsScroll);
 
             _appsListStack = new StackPanel();
             _appsListStack.Margin = new Thickness(0, 0, 4, 0);
@@ -8592,10 +8783,22 @@ namespace UnityMeshVPNApp
                 prefId,
                 delegate(string m, string p, string b, int t) { return CallDaemonRawJson(m, p, b, t); },
                 delegate { PollStatusAsync(); RefreshCachedSubscriptionsAsync(); });
+            _modalDialogOpen = true;
+            _queuedSwitchPending = false;
             dlg.ShowDialog();
+            _modalDialogOpen = false;
             if (dlg.Subscriptions != null)
             {
                 _cachedSubs = dlg.Subscriptions;
+            }
+            if (_queuedSwitchPending && _lastStatus != null && _lastStatus.VpnEnabled)
+            {
+                _queuedSwitchPending = false;
+                StartDestSwitchTransition(_queuedDestLat, _queuedDestLon, _queuedDestCity);
+            }
+            else if (dlg.ProfileChanged && !_destGeoInFlight && _lastStatus != null && _lastStatus.VpnEnabled)
+            {
+                StartDestSwitchTransition(_destLat, _destLon, _destCity);
             }
             PollStatusAsync();
         }
@@ -10688,6 +10891,17 @@ namespace UnityMeshVPNApp
                 RefreshOriginGeoAsync(false);
             }
             RefreshDestGeoAsync(false, st.ActiveProfile, st.ActiveProfileLabel, st.ServerHost, st.VpnEnabled);
+            if (_switchRequestedByAction && !_destGeoInFlight && st.VpnEnabled)
+            {
+                _switchRequestedByAction = false;
+                if (_mapRetractHoldAtOrigin) StartLaunchFromOriginToDest(_destLat, _destLon, _destCity);
+                else if (!_modalDialogOpen) StartDestSwitchTransition(_destLat, _destLon, _destCity);
+            }
+            else if (!st.VpnEnabled)
+            {
+                _switchRequestedByAction = false;
+                _mapRetractHoldAtOrigin = false;
+            }
             if (st.SubscriptionsCount > 0 && (_cachedSubs == null || _cachedSubs.Count != st.SubscriptionsCount))
             {
                 RefreshCachedSubscriptionsAsync();
@@ -11088,6 +11302,12 @@ namespace UnityMeshVPNApp
             bool showRoute = (path == "/vpn/on" || path == "/vpn/reconnect")
                 ? true
                 : ((path == "/vpn/off") ? false : (_lastStatus != null && _lastStatus.VpnEnabled));
+            bool isServerSwitchAction = ((path == "/config/profile" || path == "/vpn/reconnect") && _lastStatus != null && _lastStatus.VpnEnabled && IsWindowActivelyShown());
+            if (isServerSwitchAction)
+            {
+                _switchRequestedByAction = true;
+                StartRetractToOriginForSwitch();
+            }
             SetTransitioningState(title, sub, showRoute);
             Task.Factory.StartNew(delegate()
             {
@@ -11100,6 +11320,11 @@ namespace UnityMeshVPNApp
                     SetHeroDotPulse(false);
                     if (_allowClose) return;
                     DaemonStatus st = (t.Exception == null) ? t.Result : new DaemonStatus();
+                    if (!st.Online || !st.VpnEnabled)
+                    {
+                        _switchRequestedByAction = false;
+                        _mapRetractHoldAtOrigin = false;
+                    }
                     ApplyStatus(st);
                     if (!st.Online && !_allowClose)
                     {
@@ -12571,6 +12796,12 @@ namespace UnityMeshVPNApp
 
             WpfApplication app = new WpfApplication();
             app.ShutdownMode = ShutdownMode.OnExplicitShutdown;
+            try
+            {
+                Style st = MainWindow.CreateMatteScrollBarStyle();
+                if (st != null) app.Resources.Add(typeof(ScrollBar), st);
+            }
+            catch { }
             MainWindow win = new MainWindow(startMinimized, showEvent);
             app.SessionEnding += delegate { win.PrepareForSessionEnd(); };
             app.MainWindow = win;
