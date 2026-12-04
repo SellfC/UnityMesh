@@ -1332,6 +1332,343 @@ namespace UnityMeshVPNApp
         }
     }
 
+    public class LeakCheckDialog : Window
+    {
+        private Func<string, string, string, int, string> _callDaemonRaw;
+        private TextBlock _valVpnIp;
+        private TextBlock _valDirectIp;
+        private TextBlock _valDoh;
+        private TextBlock _valIpv6;
+        private TextBlock _valGeo;
+        private TextBlock _statusNote;
+        private WpfButton _geoUpdateBtn;
+        private WpfButton _retryBtn;
+        private DispatcherTimer _geoPollTimer;
+        private int _geoPollTicks;
+        private volatile bool _busy;
+        private volatile bool _closed;
+
+        public LeakCheckDialog(Window owner, ControlTemplate flatBtnTemplate, Func<string, string, string, int, string> callDaemonRaw)
+        {
+            _callDaemonRaw = callDaemonRaw;
+            this.Owner = owner;
+            this.Title = "Проверка IP, утечек и баз РФ";
+            this.Width = 448;
+            this.SizeToContent = SizeToContent.Height;
+            this.ResizeMode = ResizeMode.NoResize;
+            this.WindowStyle = WindowStyle.None;
+            this.AllowsTransparency = true;
+            this.Background = WpfBrushes.Transparent;
+            this.WindowStartupLocation = WindowStartupLocation.CenterOwner;
+            this.FontFamily = new System.Windows.Media.FontFamily("Segoe UI");
+
+            Border outer = new Border();
+            outer.Padding = new Thickness(4);
+            outer.Background = WpfBrushes.Transparent;
+
+            StackPanel dialogHost;
+            Border card = MainWindow.CreateNordicDialogCard(out dialogHost);
+            StackPanel stack = new StackPanel();
+            stack.Margin = new Thickness(18, 14, 18, 16);
+            dialogHost.Children.Add(stack);
+
+            Grid hdr = new Grid();
+            hdr.Background = WpfBrushes.Transparent;
+            hdr.MouseLeftButtonDown += delegate(object sender, MouseButtonEventArgs e)
+            {
+                if (e.ChangedButton == MouseButton.Left) this.DragMove();
+            };
+            hdr.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            hdr.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            TextBlock title = new TextBlock();
+            title.Text = "Проверка IP, утечек и баз РФ";
+            title.Foreground = MainWindow.BrushFromHex("#F8FAFC");
+            title.FontSize = 15;
+            title.FontWeight = FontWeights.SemiBold;
+            title.VerticalAlignment = VerticalAlignment.Center;
+            Grid.SetColumn(title, 0);
+
+            WpfButton xBtn = MainWindow.CreateDialogCloseButton();
+            xBtn.Click += delegate { this.Close(); };
+            Grid.SetColumn(xBtn, 1);
+            hdr.Children.Add(title);
+            hdr.Children.Add(xBtn);
+            stack.Children.Add(hdr);
+
+            Border box = new Border();
+            box.Background = MainWindow.BrushFromHex("#0D1422");
+            box.BorderBrush = MainWindow.BrushFromHex("#243352");
+            box.BorderThickness = new Thickness(1);
+            box.CornerRadius = new CornerRadius(10);
+            box.Padding = new Thickness(12, 8, 12, 8);
+            box.Margin = new Thickness(0, 12, 0, 10);
+
+            StackPanel rows = new StackPanel();
+            _valVpnIp = AddCheckRow(rows, "Внешний IP (через VPN)", "Проверяем...", true);
+            _valDirectIp = AddCheckRow(rows, "Прямой IP (обход РФ)", "Проверяем...", true);
+            _valDoh = AddCheckRow(rows, "Защита DNS (DoH)", "Проверяем...", true);
+            _valIpv6 = AddCheckRow(rows, "Утечка IPv6", "Проверяем...", true);
+            _valGeo = AddCheckRow(rows, "Базы РФ (geosite / geoip)", "Проверяем...", false);
+            box.Child = rows;
+            stack.Children.Add(box);
+
+            _statusNote = new TextBlock();
+            _statusNote.Text = "Выполняется живая проверка сплит-туннеля и утечек...";
+            _statusNote.Foreground = MainWindow.BrushFromHex("#94A3B8");
+            _statusNote.FontSize = 11.0;
+            _statusNote.TextWrapping = TextWrapping.Wrap;
+            _statusNote.Margin = new Thickness(0, 0, 0, 12);
+            stack.Children.Add(_statusNote);
+
+            Grid btnGrid = new Grid();
+            btnGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.2, GridUnitType.Star) });
+            btnGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(7) });
+            btnGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(0.9, GridUnitType.Star) });
+            btnGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(7) });
+            btnGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(0.9, GridUnitType.Star) });
+
+            _geoUpdateBtn = CreateActionBtn("Обновить базы РФ", "#162238", "#3B82F6", "#93C5FD", flatBtnTemplate);
+            _geoUpdateBtn.Click += delegate { TriggerGeodataUpdate(); };
+            Grid.SetColumn(_geoUpdateBtn, 0);
+
+            _retryBtn = CreateActionBtn("Повторить", "#172033", "#2C3B59", "#CBD5E1", flatBtnTemplate);
+            _retryBtn.Click += delegate { RunLeakCheckAsync(); };
+            Grid.SetColumn(_retryBtn, 2);
+
+            WpfButton closeBtn = CreateActionBtn("Закрыть", "#172033", "#2C3B59", "#CBD5E1", flatBtnTemplate);
+            closeBtn.Click += delegate { this.Close(); };
+            Grid.SetColumn(closeBtn, 4);
+
+            btnGrid.Children.Add(_geoUpdateBtn);
+            btnGrid.Children.Add(_retryBtn);
+            btnGrid.Children.Add(closeBtn);
+            stack.Children.Add(btnGrid);
+
+            outer.Child = card;
+            this.Content = outer;
+
+            this.Closed += delegate
+            {
+                _closed = true;
+                if (_geoPollTimer != null) _geoPollTimer.Stop();
+            };
+            this.Loaded += delegate { RunLeakCheckAsync(); };
+        }
+
+        private static TextBlock AddCheckRow(StackPanel parent, string label, string initVal, bool divider)
+        {
+            Grid g = new Grid();
+            g.Margin = new Thickness(0, 5, 0, 5);
+            g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(165) });
+            g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+
+            TextBlock k = new TextBlock();
+            k.Text = label;
+            k.Foreground = MainWindow.BrushFromHex("#94A3B8");
+            k.FontSize = 11.2;
+            k.VerticalAlignment = VerticalAlignment.Center;
+            Grid.SetColumn(k, 0);
+
+            TextBlock v = new TextBlock();
+            v.Text = initVal;
+            v.Foreground = MainWindow.BrushFromHex("#E2E8F0");
+            v.FontSize = 11.2;
+            v.FontWeight = FontWeights.SemiBold;
+            v.HorizontalAlignment = WpfHorizontalAlignment.Right;
+            v.TextAlignment = TextAlignment.Right;
+            v.TextWrapping = TextWrapping.Wrap;
+            v.VerticalAlignment = VerticalAlignment.Center;
+            Grid.SetColumn(v, 1);
+
+            g.Children.Add(k);
+            g.Children.Add(v);
+            parent.Children.Add(g);
+
+            if (divider)
+            {
+                Border d = new Border();
+                d.Height = 1;
+                d.Background = MainWindow.BrushFromHex("#14FFFFFF");
+                parent.Children.Add(d);
+            }
+            return v;
+        }
+
+        private static WpfButton CreateActionBtn(string text, string bgHex, string bdHex, string fgHex, ControlTemplate flatBtnTemplate)
+        {
+            WpfButton btn = new WpfButton();
+            btn.Template = flatBtnTemplate;
+            btn.Content = new TextBlock { Text = text, Foreground = MainWindow.BrushFromHex(fgHex), FontSize = 11.4, FontWeight = FontWeights.SemiBold };
+            btn.Background = MainWindow.BrushFromHex(bgHex);
+            btn.BorderBrush = MainWindow.BrushFromHex(bdHex);
+            btn.BorderThickness = new Thickness(1);
+            btn.Padding = new Thickness(8, 7, 8, 7);
+            btn.Cursor = System.Windows.Input.Cursors.Hand;
+            return btn;
+        }
+
+        private void RunLeakCheckAsync()
+        {
+            if (_busy || _closed || _callDaemonRaw == null) return;
+            _busy = true;
+            _retryBtn.IsEnabled = false;
+            _statusNote.Text = "Проверяем VPN IP, прямой IP, DoH, IPv6 и даты баз РФ...";
+            _statusNote.Foreground = MainWindow.BrushFromHex("#FBBF24");
+
+            Task.Factory.StartNew(delegate()
+            {
+                try { return _callDaemonRaw("POST", "/diag/leaks", "{}", 15000); }
+                catch { return ""; }
+            }).ContinueWith(delegate(Task<string> t)
+            {
+                this.Dispatcher.BeginInvoke(new Action(delegate()
+                {
+                    _busy = false;
+                    if (_closed) return;
+                    _retryBtn.IsEnabled = true;
+                    string raw = (t.Exception == null) ? t.Result : "";
+                    if (string.IsNullOrEmpty(raw))
+                    {
+                        _statusNote.Text = "Служба не ответила на запрос проверки.";
+                        _statusNote.Foreground = MainWindow.BrushFromHex("#F87171");
+                        return;
+                    }
+                    try
+                    {
+                        JavaScriptSerializer ser = new JavaScriptSerializer();
+                        Dictionary<string, object> d = ser.Deserialize<Dictionary<string, object>>(raw);
+                        if (d == null) return;
+
+                        bool vpnOn = d.ContainsKey("vpn_enabled") && Convert.ToBoolean(d["vpn_enabled"]);
+                        string vpnIp = d.ContainsKey("vpn_ip") ? (Convert.ToString(d["vpn_ip"]) ?? "") : "";
+                        string vpnLoc = d.ContainsKey("vpn_loc") ? (Convert.ToString(d["vpn_loc"]) ?? "") : "";
+                        string dirIp = d.ContainsKey("direct_ip") ? (Convert.ToString(d["direct_ip"]) ?? "") : "";
+                        bool splitOk = d.ContainsKey("split_ok") && Convert.ToBoolean(d["split_ok"]);
+                        bool dohOk = d.ContainsKey("doh_ok") && Convert.ToBoolean(d["doh_ok"]);
+                        string v6State = d.ContainsKey("ipv6_state") ? (Convert.ToString(d["ipv6_state"]) ?? "ok") : "ok";
+                        string v6Note = d.ContainsKey("ipv6_note") ? (Convert.ToString(d["ipv6_note"]) ?? "") : "";
+                        string gsDate = d.ContainsKey("geosite_date") ? (Convert.ToString(d["geosite_date"]) ?? "нет") : "нет";
+                        string giDate = d.ContainsKey("geoip_date") ? (Convert.ToString(d["geoip_date"]) ?? "нет") : "нет";
+                        bool geoUpd = d.ContainsKey("geodata_updating") && Convert.ToBoolean(d["geodata_updating"]);
+                        string geoRes = d.ContainsKey("geodata_result") ? (Convert.ToString(d["geodata_result"]) ?? "") : "";
+
+                        if (!vpnOn)
+                        {
+                            _valVpnIp.Text = "VPN выключен";
+                            _valVpnIp.Foreground = MainWindow.BrushFromHex("#94A3B8");
+                        }
+                        else if (!string.IsNullOrEmpty(vpnIp))
+                        {
+                            _valVpnIp.Text = string.IsNullOrEmpty(vpnLoc) ? vpnIp : (vpnIp + " (" + vpnLoc + ")");
+                            _valVpnIp.Foreground = MainWindow.BrushFromHex("#4ADE80");
+                        }
+                        else
+                        {
+                            _valVpnIp.Text = "Не определился";
+                            _valVpnIp.Foreground = MainWindow.BrushFromHex("#FBBF24");
+                        }
+
+                        if (!string.IsNullOrEmpty(dirIp))
+                        {
+                            _valDirectIp.Text = splitOk ? (dirIp + " (сплит ОК)") : dirIp;
+                            _valDirectIp.Foreground = MainWindow.BrushFromHex(splitOk ? "#38BDF8" : "#FBBF24");
+                        }
+                        else
+                        {
+                            _valDirectIp.Text = "Не определился";
+                            _valDirectIp.Foreground = MainWindow.BrushFromHex("#94A3B8");
+                        }
+
+                        _valDoh.Text = dohOk ? "Активна (Xray + TUN DoH)" : (vpnOn ? "Отключена" : "Только при включённом VPN");
+                        _valDoh.Foreground = MainWindow.BrushFromHex(dohOk ? "#4ADE80" : (vpnOn ? "#F87171" : "#94A3B8"));
+
+                        _valIpv6.Text = string.IsNullOrEmpty(v6Note) ? "OK" : v6Note;
+                        _valIpv6.Foreground = MainWindow.BrushFromHex(v6State == "warn" ? "#FBBF24" : "#4ADE80");
+
+                        string geoText = gsDate + " / " + giDate;
+                        if (geoUpd) geoText += " (обновляется...)";
+                        else if (geoRes == "up_to_date") geoText += " (свежие)";
+                        else if (geoRes.StartsWith("updated:")) geoText += " (обновлены)";
+                        _valGeo.Text = geoText;
+                        _valGeo.Foreground = MainWindow.BrushFromHex(geoUpd ? "#FBBF24" : "#E2E8F0");
+
+                        if (vpnOn && splitOk && dohOk && v6State != "warn")
+                        {
+                            _statusNote.Text = "Сплит-туннель работает чисто: зарубежный трафик выходит через " + vpnIp + ", сайты РФ идут напрямую без утечки DNS/IPv6.";
+                            _statusNote.Foreground = MainWindow.BrushFromHex("#4ADE80");
+                        }
+                        else if (!vpnOn)
+                        {
+                            _statusNote.Text = "Включите VPN, чтобы проверить выходной IP туннеля и DoH.";
+                            _statusNote.Foreground = MainWindow.BrushFromHex("#94A3B8");
+                        }
+                        else
+                        {
+                            _statusNote.Text = "Проверка завершена — обратите внимание на выделенные пункты выше.";
+                            _statusNote.Foreground = MainWindow.BrushFromHex("#FBBF24");
+                        }
+
+                        if (!geoUpd && _geoPollTimer != null) _geoPollTimer.Stop();
+                    }
+                    catch { }
+                }));
+            });
+        }
+
+        private void TriggerGeodataUpdate()
+        {
+            if (_closed || _callDaemonRaw == null) return;
+            _geoUpdateBtn.IsEnabled = false;
+            _statusNote.Text = "Загружаем свежие базы geosite.dat и geoip.dat через VPN...";
+            _statusNote.Foreground = MainWindow.BrushFromHex("#FBBF24");
+
+            Task.Factory.StartNew(delegate()
+            {
+                try { return _callDaemonRaw("POST", "/geodata/update", "{}", 6000); }
+                catch { return ""; }
+            }).ContinueWith(delegate(Task<string> t)
+            {
+                this.Dispatcher.BeginInvoke(new Action(delegate()
+                {
+                    if (_closed) return;
+                    _geoUpdateBtn.IsEnabled = true;
+                    string raw = (t.Exception == null) ? t.Result : "";
+                    if (!string.IsNullOrEmpty(raw))
+                    {
+                        try
+                        {
+                            JavaScriptSerializer ser = new JavaScriptSerializer();
+                            Dictionary<string, object> d = ser.Deserialize<Dictionary<string, object>>(raw);
+                            if (d != null && d.ContainsKey("message"))
+                            {
+                                _statusNote.Text = Convert.ToString(d["message"]) ?? "Запрос отправлен";
+                            }
+                            bool running = d != null && d.ContainsKey("running") && Convert.ToBoolean(d["running"]);
+                            if (running)
+                            {
+                                _geoPollTicks = 0;
+                                if (_geoPollTimer == null)
+                                {
+                                    _geoPollTimer = new DispatcherTimer();
+                                    _geoPollTimer.Interval = TimeSpan.FromMilliseconds(3500);
+                                    _geoPollTimer.Tick += delegate
+                                    {
+                                        _geoPollTicks++;
+                                        RunLeakCheckAsync();
+                                        if (_geoPollTicks >= 6 && _geoPollTimer != null) _geoPollTimer.Stop();
+                                    };
+                                }
+                                _geoPollTimer.Start();
+                            }
+                        }
+                        catch { }
+                    }
+                }));
+            });
+        }
+    }
+
     public class AppDiagResult
     {
         public bool Ok;
@@ -1868,6 +2205,8 @@ namespace UnityMeshVPNApp
 
         private WpfButton _diagBtn;
         private WpfButton _reconnectBtn;
+        private WpfButton _leakCheckBtn;
+        private WpfButton _geodataBtn;
         private WpfButton _copyProxyBtn;
         private WpfButton _copyReportBtn;
         private WpfButton _logsBtn;
@@ -3027,8 +3366,12 @@ namespace UnityMeshVPNApp
 
             // --- TAB 2: SETTINGS ---
             _tabSettingsTranslate = new TranslateTransform(0, 0);
+            ScrollViewer settingsScroll = new ScrollViewer();
+            settingsScroll.VerticalScrollBarVisibility = ScrollBarVisibility.Auto;
+            settingsScroll.HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled;
+            settingsScroll.RenderTransform = _tabSettingsTranslate;
             StackPanel settingsPanel = new StackPanel();
-            settingsPanel.RenderTransform = _tabSettingsTranslate;
+            settingsScroll.Content = settingsPanel;
 
             Border settingsCard = CreateGlassCardBorder(14, new Thickness(12, 2, 12, 2));
 
@@ -3138,7 +3481,7 @@ namespace UnityMeshVPNApp
             settingsCard.Child = settingsStack;
             settingsPanel.Children.Add(settingsCard);
 
-            // Tools Card (2x3)
+            // Tools Card (2x4)
             Border toolsCard = CreateGlassCardBorder(14, new Thickness(12, 8, 12, 8));
             toolsCard.Margin = new Thickness(0, 7, 0, 0);
 
@@ -3160,34 +3503,48 @@ namespace UnityMeshVPNApp
             utilGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
             utilGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(6) });
             utilGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            utilGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(6) });
+            utilGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+
+            _leakCheckBtn = CreateCompactBottomButton("IP и утечки", _flatBtnTemplate);
+            _leakCheckBtn.ToolTip = "Проверить внешний IP, прямой IP (обход РФ), DoH, IPv6 и свежесть баз РФ";
+            _leakCheckBtn.Click += LeakCheckBtn_Click;
+            Grid.SetRow(_leakCheckBtn, 0);
+            Grid.SetColumn(_leakCheckBtn, 0);
+
+            _geodataBtn = CreateCompactBottomButton("Базы РФ", _flatBtnTemplate);
+            _geodataBtn.ToolTip = "Скачать и применить свежие списки geosite.dat и geoip.dat через VPN";
+            _geodataBtn.Click += GeodataBtn_Click;
+            Grid.SetRow(_geodataBtn, 0);
+            Grid.SetColumn(_geodataBtn, 2);
 
             _copyProxyBtn = CreateCompactBottomButton("Прокси \u25BE", _flatBtnTemplate);
             _copyProxyBtn.ToolTip = "Скопировать локальный HTTP (:10813) или SOCKS5 (:10808) прокси";
             _copyProxyBtn.Click += CopyProxyBtn_Click;
-            Grid.SetRow(_copyProxyBtn, 0);
+            Grid.SetRow(_copyProxyBtn, 2);
             Grid.SetColumn(_copyProxyBtn, 0);
 
             _copyReportBtn = CreateCompactBottomButton("Скопировать отчёт", _flatBtnTemplate);
             _copyReportBtn.ToolTip = "Скопировать безопасный диагностический отчёт в буфер";
             _copyReportBtn.Click += CopyReportBtn_Click;
-            Grid.SetRow(_copyReportBtn, 0);
+            Grid.SetRow(_copyReportBtn, 2);
             Grid.SetColumn(_copyReportBtn, 2);
 
             _logsBtn = CreateCompactBottomButton("Открыть логи", _flatBtnTemplate);
             _logsBtn.Click += LogsBtn_Click;
-            Grid.SetRow(_logsBtn, 2);
+            Grid.SetRow(_logsBtn, 4);
             Grid.SetColumn(_logsBtn, 0);
 
             _updateBtn = CreateCompactBottomButton("Обновить", _flatBtnTemplate);
             _updateBtn.ToolTip = "Скачать и установить обновление с GitHub";
             _updateBtn.Click += UpdateBtn_Click;
-            Grid.SetRow(_updateBtn, 2);
+            Grid.SetRow(_updateBtn, 4);
             Grid.SetColumn(_updateBtn, 2);
 
             _repairBtn = CreateCompactBottomButton("Починить службу", _flatBtnTemplate);
             _repairBtn.ToolTip = "Сбросить зависшие правила NRPT/DNS, политики браузеров и перезапустить VPN-службу";
             _repairBtn.Click += RepairBtn_Click;
-            Grid.SetRow(_repairBtn, 4);
+            Grid.SetRow(_repairBtn, 6);
             Grid.SetColumn(_repairBtn, 0);
 
             _uninstallBtn = CreateCompactBottomButton("Удалить VPN", _flatBtnTemplate);
@@ -3197,9 +3554,11 @@ namespace UnityMeshVPNApp
             if (uninstTb != null) uninstTb.Foreground = BrushFromHex("#FCA5A5");
             _uninstallBtn.ToolTip = "Полностью удалить UnityMesh VPN, службу, Wintun, NRPT и все настройки прокси";
             _uninstallBtn.Click += UninstallBtn_Click;
-            Grid.SetRow(_uninstallBtn, 4);
+            Grid.SetRow(_uninstallBtn, 6);
             Grid.SetColumn(_uninstallBtn, 2);
 
+            utilGrid.Children.Add(_leakCheckBtn);
+            utilGrid.Children.Add(_geodataBtn);
             utilGrid.Children.Add(_copyProxyBtn);
             utilGrid.Children.Add(_copyReportBtn);
             utilGrid.Children.Add(_logsBtn);
@@ -3219,7 +3578,7 @@ namespace UnityMeshVPNApp
             settingsNote.Margin = new Thickness(0, 8, 0, 0);
             settingsPanel.Children.Add(settingsNote);
 
-            _tabSettingsPanel = settingsPanel;
+            _tabSettingsPanel = settingsScroll;
             _tabSettingsPanel.Visibility = Visibility.Collapsed;
             tabHost.Children.Add(_tabSettingsPanel);
 
@@ -3619,28 +3978,41 @@ namespace UnityMeshVPNApp
                 { "ws-80",       "Только WS :80 (HTTP Резерв)" },
                 { "mobile-2083", "Только Mobile :2083 (Обход БС)" }
             };
+            string bestPingId = "";
+            int bestPingVal = int.MaxValue;
+            foreach (KeyValuePair<string, int> kv in _profilePings)
+            {
+                if (kv.Value > 0 && kv.Value < bestPingVal)
+                {
+                    bestPingVal = kv.Value;
+                    bestPingId = kv.Key;
+                }
+            }
             for (int i = 0; i < opts.GetLength(0); i++)
             {
                 string profId = opts[i, 0];
                 string profTitle = opts[i, 1];
                 bool isSel = (curPref == profId);
+                bool isFastest = (!string.IsNullOrEmpty(bestPingId) && profId == bestPingId);
                 string pingSuffix = "";
                 int pingMs;
                 if (profId != "auto" && _profilePings.TryGetValue(profId, out pingMs))
                 {
-                    pingSuffix = (pingMs > 0) ? ("  \u2022 " + pingMs + " мс") : "  \u2022 таймаут";
+                    pingSuffix = (pingMs > 0) ? ("  \u2022 " + pingMs + " мс" + (isFastest ? " \u2605" : "")) : "  \u2022 таймаут";
                 }
                 System.Windows.Controls.MenuItem mi = new System.Windows.Controls.MenuItem();
                 if (miTemplate != null) mi.Template = miTemplate;
                 mi.Header = (isSel ? "\u2713 " : "   ") + profTitle + pingSuffix;
-                mi.Foreground = isSel ? BrushFromHex("#34D399") : BrushFromHex("#E2E8F0");
-                mi.FontWeight = isSel ? FontWeights.SemiBold : FontWeights.Normal;
+                mi.Foreground = isSel ? BrushFromHex("#34D399") : (isFastest ? BrushFromHex("#FDE68A") : BrushFromHex("#E2E8F0"));
+                mi.FontWeight = (isSel || isFastest) ? FontWeights.SemiBold : FontWeights.Normal;
                 mi.FontSize = 11.8;
                 mi.Cursor = System.Windows.Input.Cursors.Hand;
                 mi.Click += delegate
                 {
                     string payload = "{\"profile\":\"" + EscapeJson(profId) + "\"}";
-                    RunActionPost("/config/profile", payload, "Смена канала...", "Применяем выбранный канал подключения...");
+                    string actTitle = (profId == "auto") ? "Перегонка каналов..." : "Смена канала...";
+                    string actMsg = (profId == "auto") ? "Подбираем самый быстрый канал (36 КБ гонка)..." : "Применяем выбранный канал подключения...";
+                    RunActionPost("/config/profile", payload, actTitle, actMsg);
                 };
                 cm.Items.Add(mi);
             }
@@ -3719,12 +4091,24 @@ namespace UnityMeshVPNApp
                             { "ws-80",       "WS :80" },
                             { "mobile-2083", "Mobile :2083" }
                         };
+                        string fastId = "";
+                        int fastMs = int.MaxValue;
+                        for (int i = 0; i < labels.GetLength(0); i++)
+                        {
+                            int msCheck;
+                            if (resMap.TryGetValue(labels[i, 0], out msCheck) && msCheck > 0 && msCheck < fastMs)
+                            {
+                                fastMs = msCheck;
+                                fastId = labels[i, 0];
+                            }
+                        }
                         for (int i = 0; i < labels.GetLength(0); i++)
                         {
                             int ms;
                             if (resMap.TryGetValue(labels[i, 0], out ms) && ms > 0)
                             {
-                                alive.Add(labels[i, 1] + " " + ms + "мс");
+                                string star = (labels[i, 0] == fastId) ? "\u2605" : "";
+                                alive.Add(labels[i, 1] + " " + ms + "мс" + star);
                             }
                         }
                         if (alive.Count > 0)
@@ -3807,6 +4191,50 @@ namespace UnityMeshVPNApp
                 }
             };
             restore.Start();
+        }
+
+        private void LeakCheckBtn_Click(object sender, RoutedEventArgs e)
+        {
+            if (_lastStatus == null || !_lastStatus.Online) return;
+            LeakCheckDialog dlg = new LeakCheckDialog(this, _flatBtnTemplate, delegate(string m, string p, string b, int t) { return CallDaemonRawJson(m, p, b, t); });
+            dlg.ShowDialog();
+        }
+
+        private void GeodataBtn_Click(object sender, RoutedEventArgs e)
+        {
+            if (_actionInFlight || _lastStatus == null || !_lastStatus.Online) return;
+            _geodataBtn.IsEnabled = false;
+            _diagText.Text = "Загружаем свежие базы РФ (geosite / geoip)...";
+            _diagText.Foreground = BrushFromHex("#FBBF24");
+
+            Task.Factory.StartNew(delegate()
+            {
+                return CallDaemonRawJson("POST", "/geodata/update", "{}", 6000);
+            }).ContinueWith(delegate(Task<string> t)
+            {
+                this.Dispatcher.BeginInvoke(new Action(delegate()
+                {
+                    if (_allowClose) return;
+                    _geodataBtn.IsEnabled = (_lastStatus != null && _lastStatus.Online && !_lastStatus.Starting);
+                    string raw = (t.Exception == null) ? t.Result : "";
+                    if (string.IsNullOrEmpty(raw))
+                    {
+                        _diagText.Text = "Не удалось запустить обновление баз РФ";
+                        _diagText.Foreground = BrushFromHex("#F87171");
+                        return;
+                    }
+                    try
+                    {
+                        JavaScriptSerializer ser = new JavaScriptSerializer();
+                        Dictionary<string, object> d = ser.Deserialize<Dictionary<string, object>>(raw);
+                        string msg = (d != null && d.ContainsKey("message")) ? (Convert.ToString(d["message"]) ?? "Проверка запущена") : "Проверка запущена";
+                        bool running = d != null && d.ContainsKey("running") && Convert.ToBoolean(d["running"]);
+                        _diagText.Text = msg;
+                        _diagText.Foreground = BrushFromHex(running ? "#38BDF8" : "#FBBF24");
+                    }
+                    catch { }
+                }));
+            });
         }
 
         private void DomainsBtn_Click(object sender, RoutedEventArgs e)
@@ -5367,6 +5795,8 @@ namespace UnityMeshVPNApp
                     _profileBtnText.Text = "\u2014";
                     _domainsBtn.IsEnabled = false;
                     _domainsBtnText.Text = "Настроить";
+                    if (_leakCheckBtn != null) _leakCheckBtn.IsEnabled = false;
+                    if (_geodataBtn != null) _geodataBtn.IsEnabled = false;
                     _reconnectBtn.IsEnabled = false;
                     if (_repairBtn != null) _repairBtn.IsEnabled = false;
                     _rescanBrowsersBtn.IsEnabled = false;
@@ -5423,6 +5853,8 @@ namespace UnityMeshVPNApp
             int domRulesCnt = ((st.CustomDirectDomains != null) ? st.CustomDirectDomains.Count : 0) +
                               ((st.CustomProxyDomains != null) ? st.CustomProxyDomains.Count : 0);
             _domainsBtnText.Text = (domRulesCnt > 0) ? ("Настроить (" + domRulesCnt + ")") : "Настроить";
+            if (_leakCheckBtn != null && _leakCheckBtn.IsEnabled != controlsReady) _leakCheckBtn.IsEnabled = controlsReady;
+            if (_geodataBtn != null && _geodataBtn.IsEnabled != controlsReady) _geodataBtn.IsEnabled = controlsReady;
             if (_reconnectBtn.IsEnabled != controlsReady) _reconnectBtn.IsEnabled = controlsReady;
             if (_repairBtn != null && !_repairBtn.IsEnabled) _repairBtn.IsEnabled = true;
             if (_rescanBrowsersBtn.IsEnabled != controlsReady) _rescanBrowsersBtn.IsEnabled = controlsReady;

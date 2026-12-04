@@ -1849,11 +1849,13 @@ function Clear-AllProfilePenalties {
     $script:profileStableSince = [DateTime]::MinValue
 }
 
-$script:geodataLastCheckPath = "$base\geodata-lastcheck.txt"
-$script:geodataReadyDir      = "$logDir\geodata-ready"
-$script:geodataWorkerScript  = "$logDir\geodata-worker.ps1"
-$script:geodataWorkerProc    = $null
-$script:geodataIntervalDays  = 7
+$script:geodataLastCheckPath  = "$base\geodata-lastcheck.txt"
+$script:geodataLastResultPath = "$logDir\geodata-last-result.txt"
+$script:geodataReadyDir       = "$logDir\geodata-ready"
+$script:geodataWorkerScript   = "$logDir\geodata-worker.ps1"
+$script:geodataWorkerProc     = $null
+$script:geodataIntervalDays   = 7
+$script:geodataManualPending  = $false
 
 $script:cacheLastAt    = [DateTime]::MinValue
 $script:cachedTunUp    = $false
@@ -2465,6 +2467,136 @@ function Get-CapturedDomainsJson {
     return ('{{"active":{0},"remaining_sec":{1},"items":[{2}]}}' -f $actStr, $remSec, ($itemParts -join ","))
 }
 
+function Fetch-DiagTextSafe([string]$url, [string]$proxyUrl = "", [int]$timeoutMs = 4000) {
+    $resp = $null
+    $sr = $null
+    try {
+        $req = [System.Net.HttpWebRequest]::Create($url)
+        $req.Method = "GET"
+        if ([string]::IsNullOrWhiteSpace($proxyUrl)) {
+            $req.Proxy = $null
+        } else {
+            $req.Proxy = New-Object System.Net.WebProxy($proxyUrl)
+        }
+        $req.UserAgent = "UnityMeshVPN/2.6"
+        $req.KeepAlive = $false
+        $req.AllowAutoRedirect = $true
+        $req.Timeout = $timeoutMs
+        $req.ReadWriteTimeout = $timeoutMs
+        $resp = $req.GetResponse()
+        $sr = New-Object System.IO.StreamReader($resp.GetResponseStream(), [System.Text.Encoding]::UTF8)
+        return ($sr.ReadToEnd()).Trim()
+    } catch {
+        return ""
+    } finally {
+        if ($null -ne $sr) { try { $sr.Dispose() } catch {} }
+        if ($null -ne $resp) { try { $resp.Close() } catch {} }
+    }
+}
+
+function Invoke-LeakAndIpCheckJson {
+    $vpnIp = ""
+    $vpnLoc = ""
+    if ($script:vpnEnabled -and (Test-PortListening 10813)) {
+        foreach ($u in @("https://api.ipify.org", "https://icanhazip.com")) {
+            $cand = (Fetch-DiagTextSafe $u "http://127.0.0.1:10813" 4000).Trim()
+            if ($cand -match '^\d{1,3}(\.\d{1,3}){3}$') { $vpnIp = $cand; break }
+        }
+        $traceVpn = Fetch-DiagTextSafe "https://1.1.1.1/cdn-cgi/trace" "http://127.0.0.1:10813" 4000
+        if ($traceVpn -match '(?m)^loc=([A-Z]{2})') {
+            $vpnLoc = $Matches[1]
+        }
+        if ([string]::IsNullOrWhiteSpace($vpnIp) -and $traceVpn -match '(?m)^ip=([^\r\n]+)') {
+            $vpnIp = $Matches[1].Trim()
+        }
+    }
+
+    $directIp = ""
+    foreach ($du in @("https://api.ipify.org", "https://icanhazip.com")) {
+        $candDir = (Fetch-DiagTextSafe $du "" 4000).Trim()
+        if ($candDir -match '^\d{1,3}(\.\d{1,3}){3}$' -and $candDir -notmatch '^(127\.|0\.)') {
+            $directIp = $candDir
+            break
+        }
+    }
+    if ([string]::IsNullOrWhiteSpace($directIp)) {
+        $traceDirect = Fetch-DiagTextSafe "https://1.1.1.1/cdn-cgi/trace" "" 4000
+        if ($traceDirect -match '(?m)^ip=([^\r\n]+)') {
+            $candDir = $Matches[1].Trim()
+            if ($candDir -match '^\d{1,3}(\.\d{1,3}){3}$' -and $candDir -notmatch '^(127\.|0\.)') {
+                $directIp = $candDir
+            }
+        }
+    }
+
+    $splitOk = ($script:vpnEnabled -and (-not [string]::IsNullOrWhiteSpace($vpnIp)) -and (-not [string]::IsNullOrWhiteSpace($directIp)) -and ($vpnIp -ne $directIp))
+
+    $xrayDohOk = $false
+    if (Test-Path -LiteralPath $xrayRuntimeCfg) {
+        try {
+            $xrRaw = [System.IO.File]::ReadAllText($xrayRuntimeCfg, $utf8NoBom)
+            $xrayDohOk = $xrRaw.Contains("1.1.1.1/dns-query")
+        } catch {}
+    }
+    $sbDohOk = $true
+    if ($null -ne $script:sbProc -and (-not $script:sbProc.HasExited) -and (Test-Path -LiteralPath $sbRuntimeCfg)) {
+        try {
+            $sbRaw = [System.IO.File]::ReadAllText($sbRuntimeCfg, $utf8NoBom)
+            $sbDohOk = $sbRaw.Contains("dns-remote")
+        } catch { $sbDohOk = $false }
+    }
+    $dohOk = ($script:vpnEnabled -and $xrayDohOk -and $sbDohOk)
+
+    $ipv6State = "ok"
+    $ipv6Note = "IPv6 неактивен — утечки нет"
+    try {
+        $hasGlobalV6 = @(Get-NetIPAddress -AddressFamily IPv6 -ErrorAction SilentlyContinue | Where-Object {
+            $_.AddressState -eq 'Preferred' -and $_.IPAddress -and ($_.IPAddress -notmatch '^(::1|fe80:|fc|fd)')
+        }).Count -gt 0
+        if ($hasGlobalV6) {
+            $v6Out = (& curl.exe -6 --noproxy '*' -sS --connect-timeout 2 --max-time 3 "https://api64.ipify.org" 2>$null)
+            $v6Str = if ($v6Out) { ([string](@($v6Out) -join '')).Trim() } else { "" }
+            if ($LASTEXITCODE -eq 0 -and $v6Str -match ':') {
+                $ipv6State = "warn"
+                $ipv6Note = "Прямой IPv6 активен ($v6Str)"
+            } else {
+                $ipv6Note = "Прямой выход по IPv6 недоступен"
+            }
+        }
+    } catch {}
+
+    $gsDate = "нет"
+    $giDate = "нет"
+    $gsPath = Join-Path $binDir "geosite.dat"
+    $giPath = Join-Path $binDir "geoip.dat"
+    if (Test-Path -LiteralPath $gsPath) {
+        try { $gsDate = (Get-Item -LiteralPath $gsPath).LastWriteTime.ToString("dd.MM.yyyy") } catch {}
+    }
+    if (Test-Path -LiteralPath $giPath) {
+        try { $giDate = (Get-Item -LiteralPath $giPath).LastWriteTime.ToString("dd.MM.yyyy") } catch {}
+    }
+    $geoUpdating = ($null -ne $script:geodataWorkerProc -and (-not $script:geodataWorkerProc.HasExited))
+    $geoRes = ""
+    if (Test-Path -LiteralPath $script:geodataLastResultPath) {
+        try { $geoRes = ([System.IO.File]::ReadAllText($script:geodataLastResultPath, $utf8NoBom)).Trim() } catch {}
+    }
+
+    $b = { param([bool]$v) if ($v) { "true" } else { "false" } }
+    return ('{{"vpn_enabled":{0},"vpn_ip":"{1}","vpn_loc":"{2}","direct_ip":"{3}","split_ok":{4},"doh_ok":{5},"ipv6_state":"{6}","ipv6_note":"{7}","geosite_date":"{8}","geoip_date":"{9}","geodata_updating":{10},"geodata_result":"{11}"}}' -f `
+        (& $b ([bool]$script:vpnEnabled)),
+        (Escape-JsonAscii $vpnIp),
+        (Escape-JsonAscii $vpnLoc),
+        (Escape-JsonAscii $directIp),
+        (& $b $splitOk),
+        (& $b $dohOk),
+        (Escape-JsonAscii $ipv6State),
+        (Escape-JsonAscii $ipv6Note),
+        (Escape-JsonAscii $gsDate),
+        (Escape-JsonAscii $giDate),
+        (& $b $geoUpdating),
+        (Escape-JsonAscii $geoRes))
+}
+
 function Test-ProfileLive($prof) {
     $probePort = 10898
     for ($candPort = 10898; $candPort -le 10910; $candPort++) {
@@ -2926,7 +3058,11 @@ function Sync-SystemClockIfSkewed {
     return $false
 }
 
-function Select-WorkingProfile([string]$reason, [bool]$preferDifferent, [bool]$allowSameFirst = $false) {
+function Select-WorkingProfile([string]$reason, [bool]$preferDifferent, [bool]$allowSameFirst = $false, [bool]$ignoreRemembered = $false) {
+    if ($ignoreRemembered) {
+        $script:profilePenaltyUntil = @{}
+        $script:profileFailStreak = @{}
+    }
     $cur = Get-ActiveProfile
     $pref = [string]$script:state.preferred_profile
     if ($pref -and $pref -ne "auto") {
@@ -3009,15 +3145,17 @@ function Select-WorkingProfile([string]$reason, [bool]$preferDifferent, [bool]$a
             }
         }
     } else {
-        $netKey = Get-CurrentNetworkKey
-        if (-not [string]::IsNullOrWhiteSpace($netKey) -and $null -ne $script:state.network_profiles -and $script:state.network_profiles.Contains($netKey)) {
-            $memId = [string]$script:state.network_profiles[$netKey]
-            foreach ($p in $script:vpnProfiles) {
-                if ($p.id -eq $memId) { $memProf = $p; break }
-            }
-            if ($null -ne $memProf) {
-                Write-DaemonLog "Prioritizing remembered profile $($memProf.id) for network $netKey"
-                $candidates += $memProf
+        if (-not $ignoreRemembered) {
+            $netKey = Get-CurrentNetworkKey
+            if (-not [string]::IsNullOrWhiteSpace($netKey) -and $null -ne $script:state.network_profiles -and $script:state.network_profiles.Contains($netKey)) {
+                $memId = [string]$script:state.network_profiles[$netKey]
+                foreach ($p in $script:vpnProfiles) {
+                    if ($p.id -eq $memId) { $memProf = $p; break }
+                }
+                if ($null -ne $memProf) {
+                    Write-DaemonLog "Prioritizing remembered profile $($memProf.id) for network $netKey"
+                    $candidates += $memProf
+                }
             }
         }
         foreach ($p in $script:vpnProfiles) {
@@ -3027,7 +3165,7 @@ function Select-WorkingProfile([string]$reason, [bool]$preferDifferent, [bool]$a
         }
     }
 
-    if (-not $preferDifferent -and $null -ne $memProf -and (-not (Test-ProfilePenalized $memProf.id)) -and ([int]$memProf.port -eq 443 -or $memProf.id -eq "hy2-udp")) {
+    if (-not $ignoreRemembered -and -not $preferDifferent -and $null -ne $memProf -and (-not (Test-ProfilePenalized $memProf.id)) -and ([int]$memProf.port -eq 443 -or $memProf.id -eq "hy2-udp")) {
         if (Test-ProfileLive $memProf) {
             $script:lastProbeRttMs = $script:lastLiveProbeRttMs
             Clear-ProfilePenalty $memProf.id
@@ -3050,15 +3188,15 @@ function Select-WorkingProfile([string]$reason, [bool]$preferDifferent, [bool]$a
     $penalizedCands = @($candidates | Where-Object { Test-ProfilePenalized $_.id })
     $raceRes = $null
     if ($healthyCands.Count -gt 0) {
-        $raceRes = Select-FastestProfileParallel $healthyCands 4500
+        $raceRes = Select-FastestProfileParallel $healthyCands 5500
     }
     if (($null -eq $raceRes -or $null -eq $raceRes.prof) -and $penalizedCands.Count -gt 0) {
-        $raceRes = Select-FastestProfileParallel $penalizedCands 4500
+        $raceRes = Select-FastestProfileParallel $penalizedCands 5500
     }
     if ($null -eq $raceRes -or $null -eq $raceRes.prof) {
         $fpRaceClock = Get-NetFingerprint
         if ($fpRaceClock.has_net -and (Sync-SystemClockIfSkewed)) {
-            $raceRes = Select-FastestProfileParallel @($script:vpnProfiles) 4500
+            $raceRes = Select-FastestProfileParallel @($script:vpnProfiles) 5500
         }
     }
     if ($null -ne $raceRes -and $null -ne $raceRes.prof) {
@@ -3089,7 +3227,7 @@ function Try-SwitchToFasterProfile([int]$currentRtt) {
     $cur = Get-ActiveProfile
     $alts = @($script:vpnProfiles | Where-Object { $_.id -ne $cur.id -and (-not (Test-ProfilePenalized $_.id)) })
     if ($alts.Count -eq 0) { return $false }
-    $raceRes = Select-FastestProfileParallel $alts 4500
+    $raceRes = Select-FastestProfileParallel $alts 5500
 
     $maxAllowed = [int][Math]::Round($currentRtt * 0.65)
     if ($null -ne $raceRes -and $null -ne $raceRes.prof) {
@@ -3913,14 +4051,17 @@ function Invoke-NetChangeRecovery([string]$reason, $fp) {
     }
 }
 
-function Start-GeodataAutoUpdateIfDue {
-    if (-not $script:vpnEnabled -or -not $script:lastHasNet -or $null -eq $script:connectedAt) { return }
-    if (((Get-Date) - $script:connectedAt).TotalSeconds -lt 300) { return }
-    if (((Get-Date) - $script:lastWakeAt).TotalSeconds -lt 300) { return }
+function Start-GeodataAutoUpdateIfDue([switch]$Force) {
+    if (-not $script:vpnEnabled) { return }
+    if (-not $Force) {
+        if (-not $script:lastHasNet -or $null -eq $script:connectedAt) { return }
+        if (((Get-Date) - $script:connectedAt).TotalSeconds -lt 300) { return }
+        if (((Get-Date) - $script:lastWakeAt).TotalSeconds -lt 300) { return }
+    }
     if ($null -ne $script:geodataWorkerProc -and (-not $script:geodataWorkerProc.HasExited)) { return }
 
     $due = $true
-    if (Test-Path -LiteralPath $script:geodataLastCheckPath) {
+    if (-not $Force -and (Test-Path -LiteralPath $script:geodataLastCheckPath)) {
         try {
             $rawTs = ([System.IO.File]::ReadAllText($script:geodataLastCheckPath, $utf8NoBom)).Trim()
             [DateTime]$lastDt = [DateTime]::MinValue
@@ -3932,6 +4073,7 @@ function Start-GeodataAutoUpdateIfDue {
         } catch {}
     }
     if (-not $due) { return }
+    if ($Force) { $script:geodataManualPending = $true }
 
     $workerBody = @'
 $ErrorActionPreference = 'Stop'
@@ -3939,6 +4081,7 @@ $base      = '__BASE__'
 $binDir    = '__BINDIR__'
 $logDir    = '__LOGDIR__'
 $lastPath  = '__LASTPATH__'
+$resPath   = '__RESPATH__'
 $readyDir  = '__READYDIR__'
 $stageDir  = Join-Path $logDir 'geodata-stage'
 $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
@@ -3970,6 +4113,7 @@ try {
     }
 
     if ($changedNames.Count -eq 0) {
+        [System.IO.File]::WriteAllText($resPath, 'up_to_date', $utf8NoBom)
         Remove-Item -LiteralPath $stageDir -Recurse -Force -ErrorAction SilentlyContinue
         exit 0
     }
@@ -4010,14 +4154,16 @@ try {
         Move-Item -LiteralPath (Join-Path $stageDir $name) -Destination (Join-Path $readyDir $name) -Force
     }
     [System.IO.File]::WriteAllText((Join-Path $readyDir 'ready.flag'), ($changedNames -join ','), $utf8NoBom)
+    [System.IO.File]::WriteAllText($resPath, ('updated:' + ($changedNames -join ',')), $utf8NoBom)
     Remove-Item -LiteralPath $stageDir -Recurse -Force -ErrorAction SilentlyContinue
     exit 0
 } catch {
+    try { [System.IO.File]::WriteAllText($resPath, 'error', $utf8NoBom) } catch {}
     if (Test-Path -LiteralPath $stageDir) { Remove-Item -LiteralPath $stageDir -Recurse -Force -ErrorAction SilentlyContinue }
     exit 1
 }
 '@
-    $workerBody = $workerBody.Replace('__BASE__', $base).Replace('__BINDIR__', $binDir).Replace('__LOGDIR__', $logDir).Replace('__LASTPATH__', $script:geodataLastCheckPath).Replace('__READYDIR__', $script:geodataReadyDir)
+    $workerBody = $workerBody.Replace('__BASE__', $base).Replace('__BINDIR__', $binDir).Replace('__LOGDIR__', $logDir).Replace('__LASTPATH__', $script:geodataLastCheckPath).Replace('__RESPATH__', $script:geodataLastResultPath).Replace('__READYDIR__', $script:geodataReadyDir)
     try {
         [System.IO.File]::WriteAllText($script:geodataWorkerScript, $workerBody, [System.Text.Encoding]::UTF8)
         $script:geodataWorkerProc = Start-Process -FilePath "powershell.exe" `
@@ -4030,11 +4176,15 @@ try {
     }
 }
 
-function Apply-PendingGeodataUpdate {
+function Apply-PendingGeodataUpdate([switch]$Force) {
     if (-not $script:vpnEnabled) { return }
     $flagPath = Join-Path $script:geodataReadyDir "ready.flag"
     if (-not (Test-Path -LiteralPath $flagPath)) { return }
-    if (((Get-Date) - $script:lastWakeAt).TotalSeconds -lt 300 -or ((Get-Date) - $script:lastXrayStartedAt).TotalSeconds -lt 120) { return }
+    $isImmediate = ($Force -or $script:geodataManualPending)
+    if (-not $isImmediate) {
+        if (((Get-Date) - $script:lastWakeAt).TotalSeconds -lt 300 -or ((Get-Date) - $script:lastXrayStartedAt).TotalSeconds -lt 120) { return }
+    }
+    $script:geodataManualPending = $false
 
     Write-DaemonLog "Applying validated geodata update..."
     $applied = @()
@@ -4635,7 +4785,7 @@ function Handle-ControlRequest($client) {
                 Send-HttpResponse $client 200 "OK" (Get-StatusJson)
             }
             "POST /profiles/probe" {
-                $resMap = Probe-AllProfilesParallel 4500
+                $resMap = Probe-AllProfilesParallel 5500
                 $parts = @()
                 foreach ($k in $resMap.Keys) {
                     $parts += ('"{0}":{1}' -f (Escape-JsonAscii ([string]$k)), ([int]$resMap[$k]))
@@ -4721,9 +4871,9 @@ function Handle-ControlRequest($client) {
                     }
                 } else {
                     Save-State
-                    Write-DaemonLog "VPN profile mode -> auto"
+                    Write-DaemonLog "VPN profile mode -> auto (fresh race)"
                     if ($script:vpnEnabled) {
-                        $null = Select-WorkingProfile "switched to auto" $false
+                        $null = Select-WorkingProfile "switched to auto (fresh race)" $false $false $true
                     }
                 }
                 if ($script:vpnEnabled) {
@@ -4814,6 +4964,22 @@ function Handle-ControlRequest($client) {
             "POST /domains/capture/stop" {
                 $script:domCaptureActive = $false
                 Send-HttpResponse $client 200 "OK" '{"ok":true}'
+            }
+            "POST /diag/leaks" {
+                Send-HttpResponse $client 200 "OK" (Invoke-LeakAndIpCheckJson)
+            }
+            "POST /geodata/update" {
+                if ($null -ne $script:geodataWorkerProc -and (-not $script:geodataWorkerProc.HasExited)) {
+                    Send-HttpResponse $client 200 "OK" '{"started":false,"running":true,"message":"Обновление баз РФ уже выполняется..."}'
+                } elseif (-not $script:vpnEnabled) {
+                    Send-HttpResponse $client 200 "OK" '{"started":false,"running":false,"message":"Включите VPN, чтобы загрузить базы РФ"}'
+                } else {
+                    if (Test-Path -LiteralPath $script:geodataLastResultPath) {
+                        Remove-Item -LiteralPath $script:geodataLastResultPath -Force -ErrorAction SilentlyContinue
+                    }
+                    Start-GeodataAutoUpdateIfDue -Force
+                    Send-HttpResponse $client 200 "OK" '{"started":true,"running":true,"message":"Проверяем и загружаем geosite.dat / geoip.dat..."}'
+                }
             }
             "POST /config/discord_tun/on" {
                 $disc = Get-AppById "discord"
