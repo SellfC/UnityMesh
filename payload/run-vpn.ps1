@@ -1766,6 +1766,8 @@ function Get-ActiveTunPlan {
 $script:xrayProc       = $null
 $script:sbProc         = $null
 $script:vpnEnabled     = $false
+$script:vpnStarting    = $false
+$script:controlListener = $null
 $script:xrayMode       = "stopped"
 $script:connectedAt    = $null
 $script:vpnServerHost  = ""
@@ -2273,9 +2275,8 @@ function Build-Hy2SingBoxConfigJson($prof, [int]$socksPort, [int]$httpPort) {
         $inbs += ('{{"type":"http","tag":"http-in","listen":"127.0.0.1","listen_port":{0}}}' -f $httpPort)
     }
     $inbsJson = "[" + ($inbs -join ",") + "]"
-    $hy2ObJson = '[{{"type":"hysteria2","tag":"hy2","server":"{0}","server_port":{1},"up_mbps":100,"down_mbps":200,"obfs":{{"type":"salamander","password":"{2}"}},"password":"{3}","tls":{{"enabled":true,"server_name":"{4}","alpn":["h3"]}}}}]' -f `
+    $hy2ObJson = '[{{"type":"hysteria2","tag":"hy2","server":"{0}","server_ports":["20400:20499"],"hop_interval":"30s","up_mbps":100,"down_mbps":200,"obfs":{{"type":"salamander","password":"{1}"}},"password":"{2}","tls":{{"enabled":true,"server_name":"{3}","alpn":["h3"]}}}}]' -f `
         (Escape-JsonAscii ([string]$vn.address)),
-        ([int]$prof.port),
         (Escape-JsonAscii $obfsPass),
         (Escape-JsonAscii $hy2Auth),
         (Escape-JsonAscii ([string]$prof.sni))
@@ -2583,6 +2584,115 @@ function Select-FastestProfileParallel([array]$candidates, [int]$timeoutMs = 450
         }
     }
     return $winner
+}
+
+function Probe-AllProfilesParallel([int]$timeoutMs = 4500) {
+    $results = [ordered]@{}
+    foreach ($p in $script:vpnProfiles) {
+        $results[$p.id] = -1
+    }
+    $slots = New-Object System.Collections.Generic.List[object]
+    $usedPorts = @{}
+    try {
+        foreach ($cand in $script:vpnProfiles) {
+            $probePort = 0
+            for ($pPort = 10898; $pPort -le 10912; $pPort++) {
+                if (-not $usedPorts.ContainsKey($pPort) -and (-not (Test-PortListening $pPort))) {
+                    $usedPorts[$pPort] = $true
+                    $probePort = $pPort
+                    break
+                }
+            }
+            if ($probePort -le 0) { continue }
+            $cfgPath = "$logDir\probe_all_$($cand.id).json"
+            if ($cand.network -eq "hy2_udp") {
+                $cfgJson = Build-Hy2SingBoxConfigJson $cand 0 $probePort
+                [System.IO.File]::WriteAllText($cfgPath, $cfgJson, $utf8NoBom)
+                $proc = Start-Process -FilePath $sbExe `
+                    -ArgumentList @("run", "-c", $cfgPath) `
+                    -WorkingDirectory $binDir `
+                    -WindowStyle Hidden `
+                    -PassThru
+            } else {
+                $built = Build-XrayOutboundsForProfile $cand
+                if ([string]$built.prof.id -ne [string]$cand.id) { continue }
+                $cfgJson = '{{"log":{{"loglevel":"none"}},"inbounds":[{{"tag":"probe-http","listen":"127.0.0.1","port":{0},"protocol":"http"}}],"outbounds":{1},"routing":{{"domainStrategy":"AsIs","rules":[{{"type":"field","inboundTag":["probe-http"],"outboundTag":"proxy"}}]}} }}' -f `
+                    $probePort, $built.outboundsJson
+                [System.IO.File]::WriteAllText($cfgPath, $cfgJson, $utf8NoBom)
+                $proc = Start-Process -FilePath $xrayExe `
+                    -ArgumentList @("run", "-c", $cfgPath) `
+                    -WorkingDirectory $binDir `
+                    -WindowStyle Hidden `
+                    -PassThru
+            }
+            $slots.Add(@{
+                prof   = $cand
+                port   = $probePort
+                cfg    = $cfgPath
+                proc   = $proc
+                req    = $null
+                iar    = $null
+                reqAt  = [DateTime]::MinValue
+                failed = $false
+                done   = $false
+            })
+        }
+        $deadline = (Get-Date).AddMilliseconds($timeoutMs)
+        while ((Get-Date) -lt $deadline) {
+            $pendingCount = 0
+            foreach ($s in $slots) {
+                if ($s.failed -or $s.done) { continue }
+                if ($null -eq $s.proc -or $s.proc.HasExited) {
+                    $s.failed = $true
+                    continue
+                }
+                $pendingCount++
+                if ($null -eq $s.req) {
+                    if (Test-PortListening $s.port) {
+                        try {
+                            $req = [System.Net.HttpWebRequest]::Create("http://www.gstatic.com/generate_204")
+                            $req.Method = "GET"
+                            $req.Proxy = New-Object System.Net.WebProxy("http://127.0.0.1:$($s.port)")
+                            $req.KeepAlive = $false
+                            $req.AllowAutoRedirect = $false
+                            $req.Timeout = 3500
+                            $req.ReadWriteTimeout = 3500
+                            $s.req = $req
+                            $s.reqAt = Get-Date
+                            $s.iar = $req.BeginGetResponse($null, $null)
+                        } catch {
+                            $s.failed = $true
+                        }
+                    }
+                } elseif ($null -ne $s.iar -and $s.iar.IsCompleted) {
+                    try {
+                        $resp = $s.req.EndGetResponse($s.iar)
+                        if ($null -ne $resp) { $resp.Close() }
+                        $rttMs = [int][Math]::Max(1, [Math]::Round(((Get-Date) - $s.reqAt).TotalMilliseconds))
+                        $results[$s.prof.id] = $rttMs
+                        $s.done = $true
+                    } catch {
+                        $s.failed = $true
+                    }
+                }
+            }
+            if ($pendingCount -eq 0) { break }
+            Start-Sleep -Milliseconds 50
+        }
+    } catch {
+    } finally {
+        foreach ($s in $slots) {
+            if ($null -ne $s.req) { try { $s.req.Abort() } catch {} }
+            if ($null -ne $s.proc -and (-not $s.proc.HasExited)) {
+                Stop-Process -Id $s.proc.Id -Force -ErrorAction SilentlyContinue
+                try { $s.proc.WaitForExit(800) | Out-Null } catch {}
+            }
+            if ($s.cfg -and (Test-Path -LiteralPath $s.cfg)) {
+                Remove-Item -LiteralPath $s.cfg -Force -ErrorAction SilentlyContinue
+            }
+        }
+    }
+    return $results
 }
 
 function Sync-SystemClockIfSkewed {
@@ -3309,9 +3419,9 @@ function Configure-DiscordTun {
         Start-Sleep -Milliseconds 50
     }
     if ($configured) {
-        Start-Sleep -Milliseconds 400
+        Start-Sleep -Milliseconds 150
         Enforce-DiscordTunClean
-        Start-Sleep -Milliseconds 800
+        Start-Sleep -Milliseconds 250
         Enforce-DiscordTunClean
         $checkIf = Get-NetIPInterface -InterfaceAlias "unitymesh-discord" -AddressFamily IPv4 -ErrorAction SilentlyContinue
         $checkDns = Get-DnsClientServerAddress -InterfaceAlias "unitymesh-discord" -AddressFamily IPv4 -ErrorAction SilentlyContinue
@@ -3408,9 +3518,12 @@ function Enable-Vpn {
     $script:highRttStreak = 0
     $plan = Get-ActiveTunPlan
     Write-DaemonLog "Enable-Vpn requested (discord=$($plan.discord_on), domains=$($plan.domains.Count))"
+    Drain-PendingStatusRequests
     Clear-AllProfilePenalties
     $null = Select-WorkingProfile "vpn enable" $false
+    Drain-PendingStatusRequests
     Start-Xray $true | Out-Null
+    Drain-PendingStatusRequests
     if ($plan.need_singbox) {
         Add-DiscordNrpt $plan.domains
         Start-SingBox $plan | Out-Null
@@ -3418,9 +3531,11 @@ function Enable-Vpn {
         Stop-SingBox
         Remove-DiscordNrpt
     }
+    Drain-PendingStatusRequests
     Apply-AllEnabledProxyHooks
     Flush-SystemDnsCache
     $script:vpnEnabled = $true
+    $script:vpnStarting = $false
     $script:connectedAt = Get-Date
     Refresh-NetCache -Force
     $fp = Get-NetFingerprint
@@ -3432,6 +3547,7 @@ function Enable-Vpn {
 function Disable-Vpn {
     Write-DaemonLog "Disable-Vpn requested"
     $script:vpnEnabled = $false
+    $script:vpnStarting = $false
     $script:connectedAt = $null
     $script:lastProbeRttMs = -1
     Reset-HealthProbe
@@ -4110,7 +4226,7 @@ function Get-StatusJson {
     $custProxyArr = if ($script:state.custom_proxy_domains) { [string[]]@($script:state.custom_proxy_domains) } else { [string[]]@() }
     $srvHost = if ($script:vpnServerHost) { [string]$script:vpnServerHost } else { "" }
     $b = { param([bool]$v) if ($v) { "true" } else { "false" } }
-    return ('{{"vpn_enabled":{0},"discord_tun_enabled":{1},"autostart_vpn":{2},"bypass_ru":{3},"xray_running":{4},"xray_mode":"{5}","singbox_running":{6},"socks_listening":{7},"tun_up":{8},"tun_metric":{9},"default_route_iface":"{10}","nrpt_active":{11},"uptime_sec":{12},"active_profile":"{13}","active_profile_label":"{14}","active_port":{15},"preferred_profile":"{16}","latency_ms":{17},"custom_direct_domains":{18},"custom_proxy_domains":{19},"apps":{20},"server_host":"{21}"}}' -f `
+    return ('{{"vpn_enabled":{0},"discord_tun_enabled":{1},"autostart_vpn":{2},"bypass_ru":{3},"xray_running":{4},"xray_mode":"{5}","singbox_running":{6},"socks_listening":{7},"tun_up":{8},"tun_metric":{9},"default_route_iface":"{10}","nrpt_active":{11},"uptime_sec":{12},"active_profile":"{13}","active_profile_label":"{14}","active_port":{15},"preferred_profile":"{16}","latency_ms":{17},"custom_direct_domains":{18},"custom_proxy_domains":{19},"apps":{20},"server_host":"{21}","starting":{22}}}' -f `
         (& $b $script:vpnEnabled),
         (& $b $discEnabled),
         (& $b $script:state.autostart_vpn),
@@ -4132,7 +4248,8 @@ function Get-StatusJson {
         (Format-JsonStringArray $custDirectArr),
         (Format-JsonStringArray $custProxyArr),
         (Format-AppsJson $script:state.apps),
-        (Escape-JsonAscii $srvHost))
+        (Escape-JsonAscii $srvHost),
+        (& $b $script:vpnStarting))
 }
 
 function Send-HttpResponse($client, [int]$statusCode, [string]$statusText, [string]$jsonBody) {
@@ -4260,9 +4377,23 @@ function Handle-ControlRequest($client) {
         }
 
         $routeKey = "$($req.method) $($req.path)"
+        if ($script:vpnStarting -and $routeKey -ne "GET /status") {
+            Send-HttpResponse $client 503 "Service Unavailable" '{"error":"starting"}'
+            return
+        }
         switch ($routeKey) {
             "GET /status" {
                 Send-HttpResponse $client 200 "OK" (Get-StatusJson)
+            }
+            "POST /profiles/probe" {
+                $resMap = Probe-AllProfilesParallel 4500
+                $parts = @()
+                foreach ($k in $resMap.Keys) {
+                    $parts += ('"{0}":{1}' -f (Escape-JsonAscii ([string]$k)), ([int]$resMap[$k]))
+                }
+                $summary = ($resMap.Keys | ForEach-Object { "$_=$($resMap[$_])" }) -join ', '
+                Write-DaemonLog "Profile live probe: $summary"
+                Send-HttpResponse $client 200 "OK" ('{"results":{' + ($parts -join ",") + '}}')
             }
             "POST /vpn/on" {
                 Enable-Vpn
@@ -4720,14 +4851,31 @@ function Invoke-SelfHeal([switch]$FullRepair) {
     Write-DaemonLog "Self-heal FULL REPAIR finished."
 }
 
+function Drain-PendingStatusRequests {
+    if ($null -eq $script:controlListener) { return }
+    try {
+        while ($script:controlListener.Pending()) {
+            $c = $script:controlListener.AcceptTcpClient()
+            Handle-ControlRequest $c
+        }
+    } catch {}
+}
+
 $listener = $null
 try {
     Stop-UnityMeshProcesses
-    Start-Sleep -Milliseconds 300
+    Start-Sleep -Milliseconds 200
     Load-State
+    $script:vpnStarting = [bool]$script:state.autostart_vpn
+    $listener = New-Object System.Net.Sockets.TcpListener([System.Net.IPAddress]::Loopback, 10810)
+    $listener.Start()
+    $script:controlListener = $listener
+    Write-DaemonLog "Control API listening on http://127.0.0.1:10810 (instant startup)"
+    Drain-PendingStatusRequests
+
     Invoke-SelfHeal
+    Drain-PendingStatusRequests
     Sync-StartupApprovedState
-    Sync-InstalledBrowsers | Out-Null
     Write-DaemonLog "Loaded state: autostart_vpn=$($script:state.autostart_vpn), apps=$($script:state.apps.Count)"
 
     $initFp = Get-NetFingerprint
@@ -4739,10 +4887,9 @@ try {
     } else {
         Disable-Vpn
     }
-
-    $listener = New-Object System.Net.Sockets.TcpListener([System.Net.IPAddress]::Loopback, 10810)
-    $listener.Start()
-    Write-DaemonLog "Control API listening on http://127.0.0.1:10810"
+    $script:vpnStarting = $false
+    Drain-PendingStatusRequests
+    Sync-InstalledBrowsers | Out-Null
 
     try { [UnityMeshNetWatcher]::Start() } catch {}
     $lastWatchdog = Get-Date

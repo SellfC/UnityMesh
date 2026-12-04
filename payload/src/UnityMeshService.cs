@@ -39,6 +39,16 @@ namespace UnityMeshServiceHost
             {
                 string dir = Path.GetDirectoryName(LogPath);
                 if (!Directory.Exists(dir)) Directory.CreateDirectory(dir);
+                try
+                {
+                    if (File.Exists(LogPath) && (new FileInfo(LogPath)).Length > 524288)
+                    {
+                        string prev = LogPath + ".prev";
+                        if (File.Exists(prev)) File.Delete(prev);
+                        File.Move(LogPath, prev);
+                    }
+                }
+                catch { }
                 string line = "[" + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + "] " + msg + Environment.NewLine;
                 File.AppendAllText(LogPath, line, new UTF8Encoding(false));
             }
@@ -222,7 +232,7 @@ namespace UnityMeshServiceHost
         {
             if (args != null && args.Length > 0 && string.Equals(args[0], "--version", StringComparison.OrdinalIgnoreCase))
             {
-                Console.WriteLine("UnityMeshService 2.3.0");
+                Console.WriteLine("UnityMeshService 2.4.0");
                 return 0;
             }
             ServiceBase.Run(new UnityMeshSvc());
