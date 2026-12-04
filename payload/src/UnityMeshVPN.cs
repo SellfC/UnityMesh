@@ -2281,6 +2281,10 @@ namespace UnityMeshVPNApp
         private static readonly object _brushLock = new object();
         private static ControlTemplate _dialogCloseBtnTemplate;
         private static CubicEase _cubicEaseOut;
+        private static QuinticEase _quinticEaseOut;
+        private static ControlTemplate _animatedMenuTemplateDown;
+        private static ControlTemplate _animatedMenuTemplateUp;
+        private static ControlTemplate _animatedMenuItemTemplate;
 
         private ControlTemplate _switchTemplate;
         private ControlTemplate _flatBtnTemplate;
@@ -2288,6 +2292,7 @@ namespace UnityMeshVPNApp
         private ControlTemplate _iconBtnTemplate;
 
         private Border _rootCard;
+        private ScaleTransform _rootScale;
         private TranslateTransform _rootTranslate;
         private System.Windows.Shapes.Line _titleMeshActiveSpoke;
         private Ellipse _titleMeshCenterNode;
@@ -2424,19 +2429,27 @@ namespace UnityMeshVPNApp
         private Grid _tabGrid;
         private Border _tabIndicator;
         private TranslateTransform _tabIndicatorTranslate;
+        private ScaleTransform _tabIndicatorScale;
         private WpfButton _tabHomeBtn;
         private TextBlock _tabHomeText;
+        private SolidColorBrush _tabHomeTextBrush;
         private WpfButton _tabAppsBtn;
         private TextBlock _tabAppsText;
+        private SolidColorBrush _tabAppsTextBrush;
         private WpfButton _tabSettingsBtn;
         private TextBlock _tabSettingsText;
+        private SolidColorBrush _tabSettingsTextBrush;
         private UIElement _tabHomePanel;
         private UIElement _tabAppsPanel;
         private UIElement _tabSettingsPanel;
         private TranslateTransform _tabHomeTranslate;
         private TranslateTransform _tabAppsTranslate;
         private TranslateTransform _tabSettingsTranslate;
+        private ScaleTransform _tabHomeScale;
+        private ScaleTransform _tabAppsScale;
+        private ScaleTransform _tabSettingsScale;
         private int _activeTabIndex;
+        private int _tabAnimToken;
 
         private Ellipse _heroStatusDot;
         private SolidColorBrush _heroStatusDotBrush;
@@ -2602,6 +2615,145 @@ namespace UnityMeshVPNApp
             return _cubicEaseOut;
         }
 
+        public static QuinticEase CreateQuinticEase()
+        {
+            if (_quinticEaseOut == null)
+            {
+                QuinticEase ease = new QuinticEase();
+                ease.EasingMode = EasingMode.EaseOut;
+                ease.Freeze();
+                _quinticEaseOut = ease;
+            }
+            return _quinticEaseOut;
+        }
+
+        private static ControlTemplate GetAnimatedMenuItemTemplate()
+        {
+            if (_animatedMenuItemTemplate == null)
+            {
+                string miXaml =
+                    "<ControlTemplate xmlns=\"http://schemas.microsoft.com/winfx/2006/xaml/presentation\" xmlns:x=\"http://schemas.microsoft.com/winfx/2006/xaml\" TargetType=\"MenuItem\">" +
+                    "<Grid SnapsToDevicePixels=\"True\">" +
+                    "<Border x:Name=\"hi\" CornerRadius=\"8\" Background=\"#282D36\" Opacity=\"0\" IsHitTestVisible=\"False\"/>" +
+                    "<Border Background=\"Transparent\" Padding=\"10,7,12,7\">" +
+                    "<ContentPresenter x:Name=\"cp\" ContentSource=\"Header\" VerticalAlignment=\"Center\">" +
+                    "<ContentPresenter.RenderTransform><TranslateTransform x:Name=\"cpTx\" X=\"0\"/></ContentPresenter.RenderTransform>" +
+                    "</ContentPresenter>" +
+                    "</Border>" +
+                    "</Grid>" +
+                    "<ControlTemplate.Triggers>" +
+                    "<Trigger Property=\"IsHighlighted\" Value=\"True\">" +
+                    "<Trigger.EnterActions><BeginStoryboard><Storyboard>" +
+                    "<DoubleAnimation Storyboard.TargetName=\"hi\" Storyboard.TargetProperty=\"Opacity\" To=\"1\" Duration=\"0:0:0.11\"/>" +
+                    "<DoubleAnimation Storyboard.TargetName=\"cpTx\" Storyboard.TargetProperty=\"X\" To=\"2.5\" Duration=\"0:0:0.14\" DecelerationRatio=\"0.8\"/>" +
+                    "</Storyboard></BeginStoryboard></Trigger.EnterActions>" +
+                    "<Trigger.ExitActions><BeginStoryboard><Storyboard>" +
+                    "<DoubleAnimation Storyboard.TargetName=\"hi\" Storyboard.TargetProperty=\"Opacity\" To=\"0\" Duration=\"0:0:0.14\"/>" +
+                    "<DoubleAnimation Storyboard.TargetName=\"cpTx\" Storyboard.TargetProperty=\"X\" To=\"0\" Duration=\"0:0:0.14\" DecelerationRatio=\"0.8\"/>" +
+                    "</Storyboard></BeginStoryboard></Trigger.ExitActions>" +
+                    "</Trigger>" +
+                    "<Trigger Property=\"IsEnabled\" Value=\"False\"><Setter Property=\"Opacity\" Value=\"0.48\"/></Trigger>" +
+                    "</ControlTemplate.Triggers></ControlTemplate>";
+                _animatedMenuItemTemplate = (ControlTemplate)XamlReader.Parse(miXaml);
+            }
+            return _animatedMenuItemTemplate;
+        }
+
+        private static System.Windows.Controls.ContextMenu BuildAnimatedContextMenu(bool opensUpward)
+        {
+            System.Windows.Controls.ContextMenu cm = new System.Windows.Controls.ContextMenu();
+            cm.Background = WpfBrushes.Transparent;
+            cm.BorderThickness = new Thickness(0);
+            cm.HasDropShadow = false;
+            try
+            {
+                ControlTemplate tmpl = opensUpward ? _animatedMenuTemplateUp : _animatedMenuTemplateDown;
+                if (tmpl == null)
+                {
+                    string originStr = opensUpward ? "0.5,1" : "0.5,0";
+                    string cmXaml =
+                        "<ControlTemplate xmlns=\"http://schemas.microsoft.com/winfx/2006/xaml/presentation\" xmlns:x=\"http://schemas.microsoft.com/winfx/2006/xaml\" TargetType=\"ContextMenu\">" +
+                        "<Border x:Name=\"menuCard\" CornerRadius=\"12\" Background=\"#1C1F24\" BorderBrush=\"#2E333B\" BorderThickness=\"1\" Padding=\"4\" SnapsToDevicePixels=\"True\" RenderTransformOrigin=\"" + originStr + "\">" +
+                        "<Border.RenderTransform><TransformGroup><ScaleTransform x:Name=\"mcScale\" ScaleX=\"1\" ScaleY=\"1\"/><TranslateTransform x:Name=\"mcTx\" X=\"0\" Y=\"0\"/></TransformGroup></Border.RenderTransform>" +
+                        "<StackPanel IsItemsHost=\"True\" KeyboardNavigation.DirectionalNavigation=\"Cycle\"/>" +
+                        "</Border></ControlTemplate>";
+                    tmpl = (ControlTemplate)XamlReader.Parse(cmXaml);
+                    if (opensUpward) _animatedMenuTemplateUp = tmpl;
+                    else _animatedMenuTemplateDown = tmpl;
+                }
+                cm.Template = tmpl;
+            }
+            catch { }
+
+            cm.Opened += delegate
+            {
+                try
+                {
+                    if (cm.Template == null) return;
+                    QuinticEase ease = CreateQuinticEase();
+                    Duration scaleDur = new Duration(TimeSpan.FromMilliseconds(220));
+                    Duration fadeDur = new Duration(TimeSpan.FromMilliseconds(150));
+
+                    Border card = cm.Template.FindName("menuCard", cm) as Border;
+                    if (card != null)
+                    {
+                        DoubleAnimation opAnim = new DoubleAnimation(0.0, 1.0, fadeDur);
+                        opAnim.EasingFunction = ease;
+                        card.BeginAnimation(UIElement.OpacityProperty, opAnim);
+                    }
+                    ScaleTransform sc = cm.Template.FindName("mcScale", cm) as ScaleTransform;
+                    if (sc != null)
+                    {
+                        DoubleAnimation sx = new DoubleAnimation(0.94, 1.0, scaleDur);
+                        DoubleAnimation sy = new DoubleAnimation(0.88, 1.0, scaleDur);
+                        sx.EasingFunction = ease;
+                        sy.EasingFunction = ease;
+                        sc.BeginAnimation(ScaleTransform.ScaleXProperty, sx);
+                        sc.BeginAnimation(ScaleTransform.ScaleYProperty, sy);
+                    }
+                    TranslateTransform tx = cm.Template.FindName("mcTx", cm) as TranslateTransform;
+                    if (tx != null)
+                    {
+                        double fromY = opensUpward ? 10.0 : -10.0;
+                        DoubleAnimation ty = new DoubleAnimation(fromY, 0.0, scaleDur);
+                        ty.EasingFunction = ease;
+                        tx.BeginAnimation(TranslateTransform.YProperty, ty);
+                    }
+
+                    int visIdx = 0;
+                    double itemFromY = opensUpward ? 5.0 : -5.0;
+                    for (int idx = 0; idx < cm.Items.Count; idx++)
+                    {
+                        System.Windows.Controls.MenuItem mi = cm.Items[idx] as System.Windows.Controls.MenuItem;
+                        if (mi == null) continue;
+                        TranslateTransform itx = mi.RenderTransform as TranslateTransform;
+                        if (itx == null)
+                        {
+                            itx = new TranslateTransform(0.0, 0.0);
+                            mi.RenderTransform = itx;
+                        }
+                        if (visIdx < 9)
+                        {
+                            TimeSpan delay = TimeSpan.FromMilliseconds(visIdx * 16);
+                            DoubleAnimation iOp = new DoubleAnimation(0.15, 1.0, new Duration(TimeSpan.FromMilliseconds(180)));
+                            iOp.BeginTime = delay;
+                            iOp.EasingFunction = ease;
+                            mi.BeginAnimation(UIElement.OpacityProperty, iOp);
+
+                            DoubleAnimation iTy = new DoubleAnimation(itemFromY, 0.0, new Duration(TimeSpan.FromMilliseconds(190)));
+                            iTy.BeginTime = delay;
+                            iTy.EasingFunction = ease;
+                            itx.BeginAnimation(TranslateTransform.YProperty, iTy);
+                        }
+                        visIdx++;
+                    }
+                }
+                catch { }
+            };
+
+            return cm;
+        }
+
         public static WpfBrush CreateFrozenVerticalGradient(string topHex, string bottomHex)
         {
             string key = "vgrad:" + topHex + ":" + bottomHex;
@@ -2644,6 +2796,36 @@ namespace UnityMeshVPNApp
             card.CornerRadius = new CornerRadius(16);
             card.ClipToBounds = true;
             card.SnapsToDevicePixels = true;
+            card.RenderTransformOrigin = new System.Windows.Point(0.5, 0.46);
+
+            ScaleTransform dScale = new ScaleTransform(0.955, 0.955);
+            TranslateTransform dTx = new TranslateTransform(0.0, 10.0);
+            TransformGroup dGroup = new TransformGroup();
+            dGroup.Children.Add(dScale);
+            dGroup.Children.Add(dTx);
+            card.RenderTransform = dGroup;
+            card.Opacity = 0.0;
+
+            card.Loaded += delegate
+            {
+                QuinticEase ease = CreateQuinticEase();
+                Duration motionDur = new Duration(TimeSpan.FromMilliseconds(240));
+                Duration fadeDur = new Duration(TimeSpan.FromMilliseconds(180));
+
+                DoubleAnimation opAnim = new DoubleAnimation(0.0, 1.0, fadeDur);
+                opAnim.EasingFunction = ease;
+                card.BeginAnimation(UIElement.OpacityProperty, opAnim);
+
+                DoubleAnimation sxAnim = new DoubleAnimation(0.955, 1.0, motionDur);
+                DoubleAnimation syAnim = new DoubleAnimation(0.955, 1.0, motionDur);
+                DoubleAnimation tyAnim = new DoubleAnimation(10.0, 0.0, motionDur);
+                sxAnim.EasingFunction = ease;
+                syAnim.EasingFunction = ease;
+                tyAnim.EasingFunction = ease;
+                dScale.BeginAnimation(ScaleTransform.ScaleXProperty, sxAnim);
+                dScale.BeginAnimation(ScaleTransform.ScaleYProperty, syAnim);
+                dTx.BeginAnimation(TranslateTransform.YProperty, tyAnim);
+            };
 
             contentHost = new StackPanel();
             card.Child = contentHost;
@@ -2656,12 +2838,28 @@ namespace UnityMeshVPNApp
             {
                 string xaml =
                     "<ControlTemplate xmlns=\"http://schemas.microsoft.com/winfx/2006/xaml/presentation\" xmlns:x=\"http://schemas.microsoft.com/winfx/2006/xaml\" TargetType=\"Button\">" +
-                    "<Border x:Name=\"bd\" CornerRadius=\"8\" Background=\"Transparent\" Width=\"26\" Height=\"26\" SnapsToDevicePixels=\"True\">" +
+                    "<Border x:Name=\"bd\" CornerRadius=\"8\" Background=\"Transparent\" Width=\"26\" Height=\"26\" RenderTransformOrigin=\"0.5,0.5\" SnapsToDevicePixels=\"True\">" +
+                    "<Border.RenderTransform><ScaleTransform x:Name=\"bdScale\" ScaleX=\"1\" ScaleY=\"1\"/></Border.RenderTransform>" +
+                    "<Grid>" +
+                    "<Border x:Name=\"hoverBg\" CornerRadius=\"8\" Background=\"#272B31\" Opacity=\"0\" IsHitTestVisible=\"False\"/>" +
                     "<ContentPresenter HorizontalAlignment=\"Center\" VerticalAlignment=\"Center\"/>" +
+                    "</Grid>" +
                     "</Border>" +
                     "<ControlTemplate.Triggers>" +
-                    "<Trigger Property=\"IsMouseOver\" Value=\"True\"><Setter TargetName=\"bd\" Property=\"Background\" Value=\"#272B31\"/></Trigger>" +
-                    "<Trigger Property=\"IsPressed\" Value=\"True\"><Setter TargetName=\"bd\" Property=\"Background\" Value=\"#2E333A\"/></Trigger>" +
+                    "<Trigger Property=\"IsMouseOver\" Value=\"True\">" +
+                    "<Trigger.EnterActions><BeginStoryboard><Storyboard><DoubleAnimation Storyboard.TargetName=\"hoverBg\" Storyboard.TargetProperty=\"Opacity\" To=\"1\" Duration=\"0:0:0.11\"/></Storyboard></BeginStoryboard></Trigger.EnterActions>" +
+                    "<Trigger.ExitActions><BeginStoryboard><Storyboard><DoubleAnimation Storyboard.TargetName=\"hoverBg\" Storyboard.TargetProperty=\"Opacity\" To=\"0\" Duration=\"0:0:0.14\"/></Storyboard></BeginStoryboard></Trigger.ExitActions>" +
+                    "</Trigger>" +
+                    "<Trigger Property=\"IsPressed\" Value=\"True\">" +
+                    "<Trigger.EnterActions><BeginStoryboard><Storyboard>" +
+                    "<DoubleAnimation Storyboard.TargetName=\"bdScale\" Storyboard.TargetProperty=\"ScaleX\" To=\"0.92\" Duration=\"0:0:0.07\"/>" +
+                    "<DoubleAnimation Storyboard.TargetName=\"bdScale\" Storyboard.TargetProperty=\"ScaleY\" To=\"0.92\" Duration=\"0:0:0.07\"/>" +
+                    "</Storyboard></BeginStoryboard></Trigger.EnterActions>" +
+                    "<Trigger.ExitActions><BeginStoryboard><Storyboard>" +
+                    "<DoubleAnimation Storyboard.TargetName=\"bdScale\" Storyboard.TargetProperty=\"ScaleX\" To=\"1.0\" Duration=\"0:0:0.13\"/>" +
+                    "<DoubleAnimation Storyboard.TargetName=\"bdScale\" Storyboard.TargetProperty=\"ScaleY\" To=\"1.0\" Duration=\"0:0:0.13\"/>" +
+                    "</Storyboard></BeginStoryboard></Trigger.ExitActions>" +
+                    "</Trigger>" +
                     "</ControlTemplate.Triggers></ControlTemplate>";
                 _dialogCloseBtnTemplate = (ControlTemplate)XamlReader.Parse(xaml);
             }
@@ -4083,49 +4281,116 @@ namespace UnityMeshVPNApp
 
             string tabBtnXaml =
                 "<ControlTemplate xmlns=\"http://schemas.microsoft.com/winfx/2006/xaml/presentation\" xmlns:x=\"http://schemas.microsoft.com/winfx/2006/xaml\" TargetType=\"Button\">" +
-                "<Border x:Name=\"bd\" CornerRadius=\"8\" Background=\"Transparent\" Padding=\"{TemplateBinding Padding}\" SnapsToDevicePixels=\"True\">" +
+                "<Border x:Name=\"bd\" CornerRadius=\"8\" Background=\"Transparent\" Padding=\"{TemplateBinding Padding}\" RenderTransformOrigin=\"0.5,0.5\" SnapsToDevicePixels=\"True\">" +
+                "<Border.RenderTransform><ScaleTransform x:Name=\"bdScale\" ScaleX=\"1\" ScaleY=\"1\"/></Border.RenderTransform>" +
+                "<Grid>" +
+                "<Border x:Name=\"hoverBg\" CornerRadius=\"8\" Background=\"#0DFFFFFF\" Margin=\"-4,-3\" Opacity=\"0\" IsHitTestVisible=\"False\"/>" +
                 "<ContentPresenter HorizontalAlignment=\"Center\" VerticalAlignment=\"Center\"/>" +
+                "</Grid>" +
                 "</Border>" +
                 "<ControlTemplate.Triggers>" +
-                "<Trigger Property=\"IsMouseOver\" Value=\"True\"><Setter TargetName=\"bd\" Property=\"Background\" Value=\"#0CFFFFFF\"/></Trigger>" +
-                "<Trigger Property=\"IsPressed\" Value=\"True\"><Setter TargetName=\"bd\" Property=\"Background\" Value=\"#14FFFFFF\"/></Trigger>" +
+                "<Trigger Property=\"IsMouseOver\" Value=\"True\">" +
+                "<Trigger.EnterActions><BeginStoryboard><Storyboard><DoubleAnimation Storyboard.TargetName=\"hoverBg\" Storyboard.TargetProperty=\"Opacity\" To=\"1\" Duration=\"0:0:0.12\"/></Storyboard></BeginStoryboard></Trigger.EnterActions>" +
+                "<Trigger.ExitActions><BeginStoryboard><Storyboard><DoubleAnimation Storyboard.TargetName=\"hoverBg\" Storyboard.TargetProperty=\"Opacity\" To=\"0\" Duration=\"0:0:0.15\"/></Storyboard></BeginStoryboard></Trigger.ExitActions>" +
+                "</Trigger>" +
+                "<Trigger Property=\"IsPressed\" Value=\"True\">" +
+                "<Trigger.EnterActions><BeginStoryboard><Storyboard>" +
+                "<DoubleAnimation Storyboard.TargetName=\"bdScale\" Storyboard.TargetProperty=\"ScaleX\" To=\"0.965\" Duration=\"0:0:0.07\"/>" +
+                "<DoubleAnimation Storyboard.TargetName=\"bdScale\" Storyboard.TargetProperty=\"ScaleY\" To=\"0.965\" Duration=\"0:0:0.07\"/>" +
+                "</Storyboard></BeginStoryboard></Trigger.EnterActions>" +
+                "<Trigger.ExitActions><BeginStoryboard><Storyboard>" +
+                "<DoubleAnimation Storyboard.TargetName=\"bdScale\" Storyboard.TargetProperty=\"ScaleX\" To=\"1.0\" Duration=\"0:0:0.14\"/>" +
+                "<DoubleAnimation Storyboard.TargetName=\"bdScale\" Storyboard.TargetProperty=\"ScaleY\" To=\"1.0\" Duration=\"0:0:0.14\"/>" +
+                "</Storyboard></BeginStoryboard></Trigger.ExitActions>" +
+                "</Trigger>" +
                 "</ControlTemplate.Triggers></ControlTemplate>";
             _tabBtnTemplate = (ControlTemplate)XamlReader.Parse(tabBtnXaml);
 
             string iconBtnXaml =
                 "<ControlTemplate xmlns=\"http://schemas.microsoft.com/winfx/2006/xaml/presentation\" xmlns:x=\"http://schemas.microsoft.com/winfx/2006/xaml\" TargetType=\"Button\">" +
-                "<Border x:Name=\"bd\" CornerRadius=\"8\" Background=\"Transparent\" Width=\"26\" Height=\"26\" SnapsToDevicePixels=\"True\">" +
+                "<Border x:Name=\"bd\" CornerRadius=\"8\" Background=\"Transparent\" Width=\"26\" Height=\"26\" RenderTransformOrigin=\"0.5,0.5\" SnapsToDevicePixels=\"True\">" +
+                "<Border.RenderTransform><ScaleTransform x:Name=\"bdScale\" ScaleX=\"1\" ScaleY=\"1\"/></Border.RenderTransform>" +
+                "<Grid>" +
+                "<Border x:Name=\"hoverBg\" CornerRadius=\"8\" Background=\"#272B31\" Opacity=\"0\" IsHitTestVisible=\"False\"/>" +
                 "<ContentPresenter HorizontalAlignment=\"Center\" VerticalAlignment=\"Center\"/>" +
+                "</Grid>" +
                 "</Border>" +
                 "<ControlTemplate.Triggers>" +
-                "<Trigger Property=\"IsMouseOver\" Value=\"True\"><Setter TargetName=\"bd\" Property=\"Background\" Value=\"#272B31\"/></Trigger>" +
-                "<Trigger Property=\"IsPressed\" Value=\"True\"><Setter TargetName=\"bd\" Property=\"Background\" Value=\"#2E333A\"/></Trigger>" +
+                "<Trigger Property=\"IsMouseOver\" Value=\"True\">" +
+                "<Trigger.EnterActions><BeginStoryboard><Storyboard><DoubleAnimation Storyboard.TargetName=\"hoverBg\" Storyboard.TargetProperty=\"Opacity\" To=\"1\" Duration=\"0:0:0.11\"/></Storyboard></BeginStoryboard></Trigger.EnterActions>" +
+                "<Trigger.ExitActions><BeginStoryboard><Storyboard><DoubleAnimation Storyboard.TargetName=\"hoverBg\" Storyboard.TargetProperty=\"Opacity\" To=\"0\" Duration=\"0:0:0.14\"/></Storyboard></BeginStoryboard></Trigger.ExitActions>" +
+                "</Trigger>" +
+                "<Trigger Property=\"IsPressed\" Value=\"True\">" +
+                "<Trigger.EnterActions><BeginStoryboard><Storyboard>" +
+                "<DoubleAnimation Storyboard.TargetName=\"bdScale\" Storyboard.TargetProperty=\"ScaleX\" To=\"0.92\" Duration=\"0:0:0.07\"/>" +
+                "<DoubleAnimation Storyboard.TargetName=\"bdScale\" Storyboard.TargetProperty=\"ScaleY\" To=\"0.92\" Duration=\"0:0:0.07\"/>" +
+                "</Storyboard></BeginStoryboard></Trigger.EnterActions>" +
+                "<Trigger.ExitActions><BeginStoryboard><Storyboard>" +
+                "<DoubleAnimation Storyboard.TargetName=\"bdScale\" Storyboard.TargetProperty=\"ScaleX\" To=\"1.0\" Duration=\"0:0:0.13\"/>" +
+                "<DoubleAnimation Storyboard.TargetName=\"bdScale\" Storyboard.TargetProperty=\"ScaleY\" To=\"1.0\" Duration=\"0:0:0.13\"/>" +
+                "</Storyboard></BeginStoryboard></Trigger.ExitActions>" +
+                "</Trigger>" +
                 "<Trigger Property=\"IsEnabled\" Value=\"False\"><Setter TargetName=\"bd\" Property=\"Opacity\" Value=\"0.4\"/></Trigger>" +
                 "</ControlTemplate.Triggers></ControlTemplate>";
             _iconBtnTemplate = (ControlTemplate)XamlReader.Parse(iconBtnXaml);
 
             string titleBtnXaml =
                 "<ControlTemplate xmlns=\"http://schemas.microsoft.com/winfx/2006/xaml/presentation\" xmlns:x=\"http://schemas.microsoft.com/winfx/2006/xaml\" TargetType=\"Button\">" +
-                "<Border x:Name=\"bd\" CornerRadius=\"8\" Background=\"Transparent\" Width=\"28\" Height=\"24\" SnapsToDevicePixels=\"True\">" +
+                "<Border x:Name=\"bd\" CornerRadius=\"8\" Background=\"Transparent\" Width=\"28\" Height=\"24\" RenderTransformOrigin=\"0.5,0.5\" SnapsToDevicePixels=\"True\">" +
+                "<Border.RenderTransform><ScaleTransform x:Name=\"bdScale\" ScaleX=\"1\" ScaleY=\"1\"/></Border.RenderTransform>" +
+                "<Grid>" +
+                "<Border x:Name=\"hoverBg\" CornerRadius=\"8\" Background=\"#272B31\" Opacity=\"0\" IsHitTestVisible=\"False\"/>" +
                 "<ContentPresenter HorizontalAlignment=\"Center\" VerticalAlignment=\"Center\"/>" +
+                "</Grid>" +
                 "</Border>" +
                 "<ControlTemplate.Triggers>" +
-                "<Trigger Property=\"IsMouseOver\" Value=\"True\"><Setter TargetName=\"bd\" Property=\"Background\" Value=\"#272B31\"/></Trigger>" +
-                "<Trigger Property=\"IsPressed\" Value=\"True\"><Setter TargetName=\"bd\" Property=\"Background\" Value=\"#2E333A\"/></Trigger>" +
+                "<Trigger Property=\"IsMouseOver\" Value=\"True\">" +
+                "<Trigger.EnterActions><BeginStoryboard><Storyboard><DoubleAnimation Storyboard.TargetName=\"hoverBg\" Storyboard.TargetProperty=\"Opacity\" To=\"1\" Duration=\"0:0:0.11\"/></Storyboard></BeginStoryboard></Trigger.EnterActions>" +
+                "<Trigger.ExitActions><BeginStoryboard><Storyboard><DoubleAnimation Storyboard.TargetName=\"hoverBg\" Storyboard.TargetProperty=\"Opacity\" To=\"0\" Duration=\"0:0:0.14\"/></Storyboard></BeginStoryboard></Trigger.ExitActions>" +
+                "</Trigger>" +
+                "<Trigger Property=\"IsPressed\" Value=\"True\">" +
+                "<Trigger.EnterActions><BeginStoryboard><Storyboard>" +
+                "<DoubleAnimation Storyboard.TargetName=\"bdScale\" Storyboard.TargetProperty=\"ScaleX\" To=\"0.92\" Duration=\"0:0:0.07\"/>" +
+                "<DoubleAnimation Storyboard.TargetName=\"bdScale\" Storyboard.TargetProperty=\"ScaleY\" To=\"0.92\" Duration=\"0:0:0.07\"/>" +
+                "</Storyboard></BeginStoryboard></Trigger.EnterActions>" +
+                "<Trigger.ExitActions><BeginStoryboard><Storyboard>" +
+                "<DoubleAnimation Storyboard.TargetName=\"bdScale\" Storyboard.TargetProperty=\"ScaleX\" To=\"1.0\" Duration=\"0:0:0.13\"/>" +
+                "<DoubleAnimation Storyboard.TargetName=\"bdScale\" Storyboard.TargetProperty=\"ScaleY\" To=\"1.0\" Duration=\"0:0:0.13\"/>" +
+                "</Storyboard></BeginStoryboard></Trigger.ExitActions>" +
+                "</Trigger>" +
                 "</ControlTemplate.Triggers></ControlTemplate>";
             ControlTemplate titleBtnTemplate = (ControlTemplate)XamlReader.Parse(titleBtnXaml);
 
             string switchXaml =
                 "<ControlTemplate xmlns=\"http://schemas.microsoft.com/winfx/2006/xaml/presentation\" xmlns:x=\"http://schemas.microsoft.com/winfx/2006/xaml\" TargetType=\"CheckBox\">" +
-                "<Border x:Name=\"track\" Width=\"40\" Height=\"22\" CornerRadius=\"11\" BorderThickness=\"1\" Background=\"#262A30\" BorderBrush=\"#383D45\" Cursor=\"Hand\" SnapsToDevicePixels=\"True\">" +
-                "<Ellipse x:Name=\"thumb\" Width=\"16\" Height=\"16\" Fill=\"#DEDAD2\" HorizontalAlignment=\"Left\" Margin=\"2,0,2,0\"/>" +
+                "<Border x:Name=\"track\" Width=\"40\" Height=\"22\" CornerRadius=\"11\" BorderThickness=\"1\" Background=\"#262A30\" BorderBrush=\"#383D45\" Cursor=\"Hand\" SnapsToDevicePixels=\"True\" ClipToBounds=\"True\">" +
+                "<Grid>" +
+                "<Border x:Name=\"activeFill\" CornerRadius=\"10\" Background=\"#7C9E89\" BorderBrush=\"#8DAE99\" BorderThickness=\"1\" Margin=\"-1\" Opacity=\"0\" IsHitTestVisible=\"False\"/>" +
+                "<Border x:Name=\"thumb\" Width=\"16\" Height=\"16\" CornerRadius=\"8\" Background=\"#DEDAD2\" HorizontalAlignment=\"Left\" VerticalAlignment=\"Center\" Margin=\"2,0,0,0\" RenderTransformOrigin=\"0.5,0.5\">" +
+                "<Border.RenderTransform><TransformGroup><ScaleTransform x:Name=\"thumbSc\" ScaleX=\"1\" ScaleY=\"1\"/><TranslateTransform x:Name=\"thumbTx\" X=\"0\"/></TransformGroup></Border.RenderTransform>" +
+                "</Border>" +
+                "</Grid>" +
                 "</Border>" +
                 "<ControlTemplate.Triggers>" +
                 "<Trigger Property=\"IsChecked\" Value=\"True\">" +
-                "<Setter TargetName=\"track\" Property=\"Background\" Value=\"#7C9E89\"/>" +
-                "<Setter TargetName=\"track\" Property=\"BorderBrush\" Value=\"#8DAE99\"/>" +
-                "<Setter TargetName=\"thumb\" Property=\"Margin\" Value=\"20,0,2,0\"/>" +
+                "<Trigger.EnterActions><BeginStoryboard><Storyboard>" +
+                "<DoubleAnimation Storyboard.TargetName=\"activeFill\" Storyboard.TargetProperty=\"Opacity\" To=\"1\" Duration=\"0:0:0.20\" DecelerationRatio=\"0.75\"/>" +
+                "<DoubleAnimation Storyboard.TargetName=\"thumbTx\" Storyboard.TargetProperty=\"X\" To=\"18\" Duration=\"0:0:0.24\" DecelerationRatio=\"0.82\"/>" +
+                "</Storyboard></BeginStoryboard></Trigger.EnterActions>" +
+                "<Trigger.ExitActions><BeginStoryboard><Storyboard>" +
+                "<DoubleAnimation Storyboard.TargetName=\"activeFill\" Storyboard.TargetProperty=\"Opacity\" To=\"0\" Duration=\"0:0:0.18\" DecelerationRatio=\"0.75\"/>" +
+                "<DoubleAnimation Storyboard.TargetName=\"thumbTx\" Storyboard.TargetProperty=\"X\" To=\"0\" Duration=\"0:0:0.24\" DecelerationRatio=\"0.82\"/>" +
+                "</Storyboard></BeginStoryboard></Trigger.ExitActions>" +
                 "</Trigger>" +
+                "<Trigger Property=\"IsPressed\" Value=\"True\">" +
+                "<Trigger.EnterActions><BeginStoryboard><Storyboard>" +
+                "<DoubleAnimation Storyboard.TargetName=\"thumbSc\" Storyboard.TargetProperty=\"ScaleX\" To=\"1.16\" Duration=\"0:0:0.08\"/>" +
+                "</Storyboard></BeginStoryboard></Trigger.EnterActions>" +
+                "<Trigger.ExitActions><BeginStoryboard><Storyboard>" +
+                "<DoubleAnimation Storyboard.TargetName=\"thumbSc\" Storyboard.TargetProperty=\"ScaleX\" To=\"1.0\" Duration=\"0:0:0.14\"/>" +
+                "</Storyboard></BeginStoryboard></Trigger.ExitActions>" +
+                "</Trigger>" +
+                "<Trigger Property=\"IsMouseOver\" Value=\"True\"><Setter TargetName=\"track\" Property=\"BorderBrush\" Value=\"#4B5360\"/></Trigger>" +
                 "<Trigger Property=\"IsEnabled\" Value=\"False\"><Setter TargetName=\"track\" Property=\"Opacity\" Value=\"0.45\"/></Trigger>" +
                 "</ControlTemplate.Triggers></ControlTemplate>";
             _switchTemplate = (ControlTemplate)XamlReader.Parse(switchXaml);
@@ -4134,7 +4399,11 @@ namespace UnityMeshVPNApp
             outerMargin.Padding = new Thickness(4);
             outerMargin.Background = WpfBrushes.Transparent;
 
+            _rootScale = new ScaleTransform(1.0, 1.0);
             _rootTranslate = new TranslateTransform(0, 0);
+            TransformGroup rootTxGroup = new TransformGroup();
+            rootTxGroup.Children.Add(_rootScale);
+            rootTxGroup.Children.Add(_rootTranslate);
             _rootCard = new Border();
             _rootCard.Background = BrushFromHex("#181A1D");
             _rootCard.BorderBrush = BrushFromHex("#282B30");
@@ -4142,7 +4411,8 @@ namespace UnityMeshVPNApp
             _rootCard.CornerRadius = new CornerRadius(18);
             _rootCard.ClipToBounds = true;
             _rootCard.SnapsToDevicePixels = true;
-            _rootCard.RenderTransform = _rootTranslate;
+            _rootCard.RenderTransformOrigin = new System.Windows.Point(0.5, 0.48);
+            _rootCard.RenderTransform = rootTxGroup;
 
             Grid rootGrid = new Grid();
             rootGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto }); // 0: Title bar
@@ -4402,12 +4672,18 @@ namespace UnityMeshVPNApp
 
             // 3. Tab Host
             Grid tabHost = new Grid();
+            tabHost.ClipToBounds = true;
             Grid.SetRow(tabHost, 2);
 
             // --- TAB 0: TUNNEL / CARTOGRAPHIC HOME ---
+            _tabHomeScale = new ScaleTransform(1.0, 1.0);
             _tabHomeTranslate = new TranslateTransform(0, 0);
+            TransformGroup homeTxGroup = new TransformGroup();
+            homeTxGroup.Children.Add(_tabHomeScale);
+            homeTxGroup.Children.Add(_tabHomeTranslate);
             Grid homeGrid = new Grid();
-            homeGrid.RenderTransform = _tabHomeTranslate;
+            homeGrid.RenderTransformOrigin = new System.Windows.Point(0.5, 0.45);
+            homeGrid.RenderTransform = homeTxGroup;
             homeGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto }); // Cartographic Hero Map + Power Button
             homeGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) }); // Flat Architectural Telemetry & Controls
 
@@ -5062,10 +5338,15 @@ namespace UnityMeshVPNApp
             tabHost.Children.Add(_tabHomePanel);
 
             // --- TAB 1: APPS ---
+            _tabAppsScale = new ScaleTransform(1.0, 1.0);
             _tabAppsTranslate = new TranslateTransform(0, 0);
+            TransformGroup appsTxGroup = new TransformGroup();
+            appsTxGroup.Children.Add(_tabAppsScale);
+            appsTxGroup.Children.Add(_tabAppsTranslate);
             Grid appsPanel = new Grid();
             appsPanel.Margin = new Thickness(16, 4, 16, 6);
-            appsPanel.RenderTransform = _tabAppsTranslate;
+            appsPanel.RenderTransformOrigin = new System.Windows.Point(0.5, 0.45);
+            appsPanel.RenderTransform = appsTxGroup;
             appsPanel.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
             appsPanel.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
 
@@ -5194,12 +5475,17 @@ namespace UnityMeshVPNApp
             tabHost.Children.Add(_tabAppsPanel);
 
             // --- TAB 2: SETTINGS ---
+            _tabSettingsScale = new ScaleTransform(1.0, 1.0);
             _tabSettingsTranslate = new TranslateTransform(0, 0);
+            TransformGroup settingsTxGroup = new TransformGroup();
+            settingsTxGroup.Children.Add(_tabSettingsScale);
+            settingsTxGroup.Children.Add(_tabSettingsTranslate);
             ScrollViewer settingsScroll = new ScrollViewer();
             settingsScroll.Margin = new Thickness(16, 4, 16, 6);
             settingsScroll.VerticalScrollBarVisibility = ScrollBarVisibility.Auto;
             settingsScroll.HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled;
-            settingsScroll.RenderTransform = _tabSettingsTranslate;
+            settingsScroll.RenderTransformOrigin = new System.Windows.Point(0.5, 0.45);
+            settingsScroll.RenderTransform = settingsTxGroup;
             StackPanel settingsPanel = new StackPanel();
             settingsScroll.Content = settingsPanel;
 
@@ -5445,29 +5731,37 @@ namespace UnityMeshVPNApp
             _tabGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.0, GridUnitType.Star) });
             _tabGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.0, GridUnitType.Star) });
 
+            _tabIndicatorScale = new ScaleTransform(1.0, 1.0);
             _tabIndicatorTranslate = new TranslateTransform(0, 0);
+            TransformGroup tabIndTx = new TransformGroup();
+            tabIndTx.Children.Add(_tabIndicatorScale);
+            tabIndTx.Children.Add(_tabIndicatorTranslate);
             _tabIndicator = new Border();
             _tabIndicator.Background = BrushFromHex("#7C9E89");
-            _tabIndicator.Height = 2;
-            _tabIndicator.CornerRadius = new CornerRadius(1);
+            _tabIndicator.Height = 2.5;
+            _tabIndicator.CornerRadius = new CornerRadius(1.25);
             _tabIndicator.HorizontalAlignment = WpfHorizontalAlignment.Left;
             _tabIndicator.VerticalAlignment = VerticalAlignment.Top;
             _tabIndicator.Width = 116;
             _tabIndicator.IsHitTestVisible = false;
-            _tabIndicator.RenderTransform = _tabIndicatorTranslate;
+            _tabIndicator.RenderTransformOrigin = new System.Windows.Point(0.5, 0.5);
+            _tabIndicator.RenderTransform = tabIndTx;
             Grid.SetColumn(_tabIndicator, 0);
             Grid.SetColumnSpan(_tabIndicator, 3);
             _tabGrid.Children.Add(_tabIndicator);
 
-            _tabHomeText = new TextBlock { Text = "Туннель", FontSize = 11.4 };
+            _tabHomeTextBrush = new SolidColorBrush(ColorFromHex("#DEDAD2"));
+            _tabHomeText = new TextBlock { Text = "Туннель", FontSize = 11.4, Foreground = _tabHomeTextBrush };
             _tabHomeBtn = CreateTabButton(_tabHomeText, 0);
             Grid.SetColumn(_tabHomeBtn, 0);
 
-            _tabAppsText = new TextBlock { Text = "Программы", FontSize = 11.4 };
+            _tabAppsTextBrush = new SolidColorBrush(ColorFromHex("#6E7278"));
+            _tabAppsText = new TextBlock { Text = "Программы", FontSize = 11.4, Foreground = _tabAppsTextBrush };
             _tabAppsBtn = CreateTabButton(_tabAppsText, 1);
             Grid.SetColumn(_tabAppsBtn, 1);
 
-            _tabSettingsText = new TextBlock { Text = "Настройки", FontSize = 11.4 };
+            _tabSettingsTextBrush = new SolidColorBrush(ColorFromHex("#6E7278"));
+            _tabSettingsText = new TextBlock { Text = "Настройки", FontSize = 11.4, Foreground = _tabSettingsTextBrush };
             _tabSettingsBtn = CreateTabButton(_tabSettingsText, 2);
             Grid.SetColumn(_tabSettingsBtn, 2);
 
@@ -5518,48 +5812,173 @@ namespace UnityMeshVPNApp
             return btn;
         }
 
+        private static void ResetTabPanelTransform(UIElement panel, TranslateTransform tx, ScaleTransform sc)
+        {
+            if (panel != null)
+            {
+                panel.BeginAnimation(UIElement.OpacityProperty, null);
+                panel.Opacity = 1.0;
+                panel.IsHitTestVisible = true;
+            }
+            if (tx != null)
+            {
+                tx.BeginAnimation(TranslateTransform.XProperty, null);
+                tx.X = 0.0;
+            }
+            if (sc != null)
+            {
+                sc.BeginAnimation(ScaleTransform.ScaleXProperty, null);
+                sc.BeginAnimation(ScaleTransform.ScaleYProperty, null);
+                sc.ScaleX = 1.0;
+                sc.ScaleY = 1.0;
+            }
+        }
+
         private void SelectTab(int idx)
         {
             if (idx < 0 || idx > 2) idx = 0;
             int prevIdx = _activeTabIndex;
             _activeTabIndex = idx;
+            int token = ++_tabAnimToken;
 
-            if (_tabHomePanel != null) _tabHomePanel.Visibility = (idx == 0) ? Visibility.Visible : Visibility.Collapsed;
-            if (_tabAppsPanel != null) _tabAppsPanel.Visibility = (idx == 1) ? Visibility.Visible : Visibility.Collapsed;
-            if (_tabSettingsPanel != null) _tabSettingsPanel.Visibility = (idx == 2) ? Visibility.Visible : Visibility.Collapsed;
-
-            StyleTabText(_tabHomeText, idx == 0);
-            StyleTabText(_tabAppsText, idx == 1);
-            StyleTabText(_tabSettingsText, idx == 2);
+            StyleTabText(_tabHomeText, _tabHomeTextBrush, idx == 0, IsWindowActivelyShown());
+            StyleTabText(_tabAppsText, _tabAppsTextBrush, idx == 1, IsWindowActivelyShown());
+            StyleTabText(_tabSettingsText, _tabSettingsTextBrush, idx == 2, IsWindowActivelyShown());
 
             bool shouldAnimate = (prevIdx != idx) && IsWindowActivelyShown();
             UpdateTabIndicator(idx, shouldAnimate);
 
-            UIElement activePanel = (idx == 0) ? _tabHomePanel : ((idx == 1) ? _tabAppsPanel : _tabSettingsPanel);
-            TranslateTransform activeTx = (idx == 0) ? _tabHomeTranslate : ((idx == 1) ? _tabAppsTranslate : _tabSettingsTranslate);
-            if (activePanel != null && activeTx != null)
+            UIElement[] panels = new UIElement[] { _tabHomePanel, _tabAppsPanel, _tabSettingsPanel };
+            TranslateTransform[] txList = new TranslateTransform[] { _tabHomeTranslate, _tabAppsTranslate, _tabSettingsTranslate };
+            ScaleTransform[] scList = new ScaleTransform[] { _tabHomeScale, _tabAppsScale, _tabSettingsScale };
+
+            UIElement activePanel = panels[idx];
+            TranslateTransform activeTx = txList[idx];
+            ScaleTransform activeSc = scList[idx];
+            UIElement prevPanel = (prevIdx >= 0 && prevIdx <= 2 && prevIdx != idx) ? panels[prevIdx] : null;
+            TranslateTransform prevTx = (prevIdx >= 0 && prevIdx <= 2 && prevIdx != idx) ? txList[prevIdx] : null;
+            ScaleTransform prevSc = (prevIdx >= 0 && prevIdx <= 2 && prevIdx != idx) ? scList[prevIdx] : null;
+
+            for (int k = 0; k < 3; k++)
             {
-                if (shouldAnimate)
+                if (k == idx || (shouldAnimate && k == prevIdx)) continue;
+                if (panels[k] != null)
                 {
-                    double startX = (idx >= prevIdx) ? 12.0 : -12.0;
-                    Duration dur = new Duration(TimeSpan.FromMilliseconds(180));
-                    CubicEase ease = CreateCubicEase();
-
-                    DoubleAnimation opAnim = new DoubleAnimation(0.55, 1.0, dur);
-                    opAnim.EasingFunction = ease;
-                    activePanel.BeginAnimation(UIElement.OpacityProperty, opAnim);
-
-                    DoubleAnimation txAnim = new DoubleAnimation(startX, 0.0, dur);
-                    txAnim.EasingFunction = ease;
-                    activeTx.BeginAnimation(TranslateTransform.XProperty, txAnim);
+                    ResetTabPanelTransform(panels[k], txList[k], scList[k]);
+                    panels[k].Visibility = Visibility.Collapsed;
                 }
-                else
+            }
+
+            if (shouldAnimate && activePanel != null)
+            {
+                double dir = (idx > prevIdx) ? 1.0 : -1.0;
+                QuinticEase ease = CreateQuinticEase();
+
+                if (prevPanel != null)
                 {
-                    activePanel.BeginAnimation(UIElement.OpacityProperty, null);
-                    activePanel.Opacity = 1.0;
-                    activeTx.BeginAnimation(TranslateTransform.XProperty, null);
-                    activeTx.X = 0.0;
+                    Panel.SetZIndex(prevPanel, 1);
+                    prevPanel.Visibility = Visibility.Visible;
+                    prevPanel.IsHitTestVisible = false;
+
+                    Duration outFadeDur = new Duration(TimeSpan.FromMilliseconds(155));
+                    Duration outSlideDur = new Duration(TimeSpan.FromMilliseconds(190));
+
+                    DoubleAnimation opOut = new DoubleAnimation(prevPanel.Opacity, 0.0, outFadeDur);
+                    opOut.EasingFunction = ease;
+                    UIElement capturedOutPanel = prevPanel;
+                    TranslateTransform capturedOutTx = prevTx;
+                    ScaleTransform capturedOutSc = prevSc;
+                    int capturedPrevIdx = prevIdx;
+                    int capturedToken = token;
+                    opOut.Completed += delegate
+                    {
+                        if (_activeTabIndex != capturedPrevIdx && capturedOutPanel != null)
+                        {
+                            if (_tabAnimToken == capturedToken || capturedOutPanel.Visibility == Visibility.Visible)
+                            {
+                                capturedOutPanel.Visibility = Visibility.Collapsed;
+                                ResetTabPanelTransform(capturedOutPanel, capturedOutTx, capturedOutSc);
+                            }
+                        }
+                    };
+                    prevPanel.BeginAnimation(UIElement.OpacityProperty, opOut);
+
+                    if (prevTx != null)
+                    {
+                        DoubleAnimation txOut = new DoubleAnimation(prevTx.X, -20.0 * dir, outSlideDur);
+                        txOut.EasingFunction = ease;
+                        prevTx.BeginAnimation(TranslateTransform.XProperty, txOut);
+                    }
+                    if (prevSc != null)
+                    {
+                        DoubleAnimation scOutX = new DoubleAnimation(prevSc.ScaleX, 0.985, outSlideDur);
+                        DoubleAnimation scOutY = new DoubleAnimation(prevSc.ScaleY, 0.985, outSlideDur);
+                        scOutX.EasingFunction = ease;
+                        scOutY.EasingFunction = ease;
+                        prevSc.BeginAnimation(ScaleTransform.ScaleXProperty, scOutX);
+                        prevSc.BeginAnimation(ScaleTransform.ScaleYProperty, scOutY);
+                    }
                 }
+
+                Panel.SetZIndex(activePanel, 2);
+                activePanel.Visibility = Visibility.Visible;
+                activePanel.IsHitTestVisible = true;
+
+                Duration inFadeDur = new Duration(TimeSpan.FromMilliseconds(220));
+                Duration inSlideDur = new Duration(TimeSpan.FromMilliseconds(285));
+
+                DoubleAnimation opIn = new DoubleAnimation(0.0, 1.0, inFadeDur);
+                opIn.EasingFunction = ease;
+                activePanel.BeginAnimation(UIElement.OpacityProperty, opIn);
+
+                if (activeTx != null)
+                {
+                    DoubleAnimation txIn = new DoubleAnimation(26.0 * dir, 0.0, inSlideDur);
+                    txIn.EasingFunction = ease;
+                    activeTx.BeginAnimation(TranslateTransform.XProperty, txIn);
+                }
+                if (activeSc != null)
+                {
+                    DoubleAnimation scInX = new DoubleAnimation(0.982, 1.0, inSlideDur);
+                    DoubleAnimation scInY = new DoubleAnimation(0.982, 1.0, inSlideDur);
+                    scInX.EasingFunction = ease;
+                    scInY.EasingFunction = ease;
+                    activeSc.BeginAnimation(ScaleTransform.ScaleXProperty, scInX);
+                    activeSc.BeginAnimation(ScaleTransform.ScaleYProperty, scInY);
+                }
+
+                if (idx == 1 && _appsListStack != null)
+                {
+                    int rowAnimCount = 0;
+                    for (int cIdx = 0; cIdx < _appsListStack.Children.Count && rowAnimCount < 8; cIdx++)
+                    {
+                        Border rowCard = _appsListStack.Children[cIdx] as Border;
+                        if (rowCard == null || rowCard.Height == 1.0) continue;
+                        TranslateTransform rtx = rowCard.RenderTransform as TranslateTransform;
+                        if (rtx == null)
+                        {
+                            rtx = new TranslateTransform(0.0, 0.0);
+                            rowCard.RenderTransform = rtx;
+                        }
+                        TimeSpan stagger = TimeSpan.FromMilliseconds(rowAnimCount * 18);
+                        DoubleAnimation rOp = new DoubleAnimation(0.25, 1.0, new Duration(TimeSpan.FromMilliseconds(220)));
+                        rOp.BeginTime = stagger;
+                        rOp.EasingFunction = ease;
+                        rowCard.BeginAnimation(UIElement.OpacityProperty, rOp);
+
+                        DoubleAnimation rTy = new DoubleAnimation(8.0, 0.0, new Duration(TimeSpan.FromMilliseconds(240)));
+                        rTy.BeginTime = stagger;
+                        rTy.EasingFunction = ease;
+                        rtx.BeginAnimation(TranslateTransform.YProperty, rTy);
+                        rowAnimCount++;
+                    }
+                }
+            }
+            else if (activePanel != null)
+            {
+                Panel.SetZIndex(activePanel, 2);
+                activePanel.Visibility = Visibility.Visible;
+                ResetTabPanelTransform(activePanel, activeTx, activeSc);
             }
         }
 
@@ -5590,8 +6009,8 @@ namespace UnityMeshVPNApp
 
             if (animate && IsWindowActivelyShown())
             {
-                Duration dur = new Duration(TimeSpan.FromMilliseconds(180));
-                CubicEase ease = CreateCubicEase();
+                Duration dur = new Duration(TimeSpan.FromMilliseconds(270));
+                QuinticEase ease = CreateQuinticEase();
                 double curW = double.IsNaN(_tabIndicator.Width) ? targetW : _tabIndicator.Width;
 
                 DoubleAnimation xAnim = new DoubleAnimation(targetX, dur);
@@ -5601,6 +6020,16 @@ namespace UnityMeshVPNApp
                 DoubleAnimation wAnim = new DoubleAnimation(curW, targetW, dur);
                 wAnim.EasingFunction = ease;
                 _tabIndicator.BeginAnimation(FrameworkElement.WidthProperty, wAnim);
+
+                if (_tabIndicatorScale != null)
+                {
+                    DoubleAnimationUsingKeyFrames stretch = new DoubleAnimationUsingKeyFrames();
+                    stretch.Duration = dur;
+                    stretch.KeyFrames.Add(new EasingDoubleKeyFrame(1.0, KeyTime.FromPercent(0.0)));
+                    stretch.KeyFrames.Add(new EasingDoubleKeyFrame(1.18, KeyTime.FromPercent(0.32), ease));
+                    stretch.KeyFrames.Add(new EasingDoubleKeyFrame(1.0, KeyTime.FromPercent(1.0), ease));
+                    _tabIndicatorScale.BeginAnimation(ScaleTransform.ScaleXProperty, stretch);
+                }
             }
             else
             {
@@ -5608,13 +6037,27 @@ namespace UnityMeshVPNApp
                 _tabIndicatorTranslate.X = targetX;
                 _tabIndicator.BeginAnimation(FrameworkElement.WidthProperty, null);
                 _tabIndicator.Width = targetW;
+                if (_tabIndicatorScale != null)
+                {
+                    _tabIndicatorScale.BeginAnimation(ScaleTransform.ScaleXProperty, null);
+                    _tabIndicatorScale.ScaleX = 1.0;
+                }
             }
         }
 
-        private static void StyleTabText(TextBlock text, bool active)
+        private static void StyleTabText(TextBlock text, SolidColorBrush brush, bool active, bool animate)
         {
             if (text == null) return;
-            text.Foreground = BrushFromHex(active ? "#DEDAD2" : "#6E7278");
+            string hex = active ? "#DEDAD2" : "#6E7278";
+            if (brush != null)
+            {
+                if (animate) AnimateBrushColor(brush, hex, 220);
+                else SetBrushColorImmediate(brush, hex);
+            }
+            else
+            {
+                text.Foreground = BrushFromHex(hex);
+            }
             text.FontWeight = active ? FontWeights.SemiBold : FontWeights.Medium;
         }
 
@@ -5829,31 +6272,9 @@ namespace UnityMeshVPNApp
         {
             if (_actionInFlight || _lastStatus == null || !_lastStatus.Online) return;
             UIElement anchor = (sender as UIElement) ?? _profileBtn;
-            System.Windows.Controls.ContextMenu cm = new System.Windows.Controls.ContextMenu();
-            cm.Background = WpfBrushes.Transparent;
-            cm.BorderThickness = new Thickness(0);
-            cm.HasDropShadow = false;
-            try
-            {
-                string cmXaml =
-                    "<ControlTemplate xmlns=\"http://schemas.microsoft.com/winfx/2006/xaml/presentation\" xmlns:x=\"http://schemas.microsoft.com/winfx/2006/xaml\" TargetType=\"ContextMenu\">" +
-                    "<Border CornerRadius=\"12\" Background=\"#1C1F24\" BorderBrush=\"#2E333B\" BorderThickness=\"1\" Padding=\"4\" SnapsToDevicePixels=\"True\">" +
-                    "<StackPanel IsItemsHost=\"True\" KeyboardNavigation.DirectionalNavigation=\"Cycle\"/>" +
-                    "</Border></ControlTemplate>";
-                cm.Template = (ControlTemplate)XamlReader.Parse(cmXaml);
-            }
-            catch { }
-
-            string miXaml =
-                "<ControlTemplate xmlns=\"http://schemas.microsoft.com/winfx/2006/xaml/presentation\" xmlns:x=\"http://schemas.microsoft.com/winfx/2006/xaml\" TargetType=\"MenuItem\">" +
-                "<Border x:Name=\"bd\" CornerRadius=\"8\" Background=\"Transparent\" Padding=\"10,7,12,7\" SnapsToDevicePixels=\"True\">" +
-                "<ContentPresenter ContentSource=\"Header\" VerticalAlignment=\"Center\"/>" +
-                "</Border>" +
-                "<ControlTemplate.Triggers>" +
-                "<Trigger Property=\"IsHighlighted\" Value=\"True\"><Setter TargetName=\"bd\" Property=\"Background\" Value=\"#262A31\"/></Trigger>" +
-                "</ControlTemplate.Triggers></ControlTemplate>";
-            ControlTemplate miTemplate = null;
-            try { miTemplate = (ControlTemplate)XamlReader.Parse(miXaml); } catch { }
+            bool opensUpward = (anchor != _homeChannelBtn);
+            System.Windows.Controls.ContextMenu cm = BuildAnimatedContextMenu(opensUpward);
+            ControlTemplate miTemplate = GetAnimatedMenuItemTemplate();
 
             string curPref = string.IsNullOrEmpty(_lastStatus.PreferredProfile) ? "auto" : _lastStatus.PreferredProfile;
             string[,] opts = new string[,]
@@ -6225,8 +6646,17 @@ namespace UnityMeshVPNApp
                     _appsListStack.Children.Add(div);
                 }
 
+                Border rowWrap = new Border();
+                rowWrap.CornerRadius = new CornerRadius(8);
+                rowWrap.Padding = new Thickness(6, 5, 4, 5);
+                rowWrap.Margin = new Thickness(0, 1, 0, 1);
+                SolidColorBrush rowBgBrush = new SolidColorBrush(ColorFromHex("#001E2329"));
+                rowWrap.Background = rowBgBrush;
+                rowWrap.RenderTransform = new TranslateTransform(0.0, 0.0);
+                rowWrap.MouseEnter += delegate { AnimateBrushColor(rowBgBrush, "#FF1E2329", 110); };
+                rowWrap.MouseLeave += delegate { AnimateBrushColor(rowBgBrush, "#001E2329", 150); };
+
                 Grid row = new Grid();
-                row.Margin = new Thickness(0, 6, 0, 6);
                 row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
                 row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
                 row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
@@ -6332,7 +6762,8 @@ namespace UnityMeshVPNApp
                 row.Children.Add(dot);
                 row.Children.Add(info);
                 row.Children.Add(ctrls);
-                _appsListStack.Children.Add(row);
+                rowWrap.Child = row;
+                _appsListStack.Children.Add(rowWrap);
             }
 
             _appsCountText.Text = enabledCount + " вкл.";
@@ -7318,16 +7749,27 @@ namespace UnityMeshVPNApp
 
             if (wasHidden && _rootCard != null && _rootTranslate != null)
             {
-                Duration dur = new Duration(TimeSpan.FromMilliseconds(150));
-                CubicEase ease = CreateCubicEase();
+                Duration opDur = new Duration(TimeSpan.FromMilliseconds(180));
+                Duration movDur = new Duration(TimeSpan.FromMilliseconds(240));
+                QuinticEase ease = CreateQuinticEase();
 
-                DoubleAnimation opAnim = new DoubleAnimation(0.0, 1.0, dur);
+                DoubleAnimation opAnim = new DoubleAnimation(0.0, 1.0, opDur);
                 opAnim.EasingFunction = ease;
                 _rootCard.BeginAnimation(UIElement.OpacityProperty, opAnim);
 
-                DoubleAnimation yAnim = new DoubleAnimation(8.0, 0.0, dur);
+                DoubleAnimation yAnim = new DoubleAnimation(12.0, 0.0, movDur);
                 yAnim.EasingFunction = ease;
                 _rootTranslate.BeginAnimation(TranslateTransform.YProperty, yAnim);
+
+                if (_rootScale != null)
+                {
+                    DoubleAnimation sxAnim = new DoubleAnimation(0.968, 1.0, movDur);
+                    DoubleAnimation syAnim = new DoubleAnimation(0.968, 1.0, movDur);
+                    sxAnim.EasingFunction = ease;
+                    syAnim.EasingFunction = ease;
+                    _rootScale.BeginAnimation(ScaleTransform.ScaleXProperty, sxAnim);
+                    _rootScale.BeginAnimation(ScaleTransform.ScaleYProperty, syAnim);
+                }
             }
 
             RenderRouteMap();
@@ -8757,31 +9199,8 @@ namespace UnityMeshVPNApp
 
         private void CopyProxyBtn_Click(object sender, RoutedEventArgs e)
         {
-            System.Windows.Controls.ContextMenu cm = new System.Windows.Controls.ContextMenu();
-            cm.Background = WpfBrushes.Transparent;
-            cm.BorderThickness = new Thickness(0);
-            cm.HasDropShadow = false;
-            try
-            {
-                string cmXaml =
-                    "<ControlTemplate xmlns=\"http://schemas.microsoft.com/winfx/2006/xaml/presentation\" xmlns:x=\"http://schemas.microsoft.com/winfx/2006/xaml\" TargetType=\"ContextMenu\">" +
-                    "<Border CornerRadius=\"12\" Background=\"#1C1F24\" BorderBrush=\"#2E333B\" BorderThickness=\"1\" Padding=\"4\" SnapsToDevicePixels=\"True\">" +
-                    "<StackPanel IsItemsHost=\"True\" KeyboardNavigation.DirectionalNavigation=\"Cycle\"/>" +
-                    "</Border></ControlTemplate>";
-                cm.Template = (ControlTemplate)XamlReader.Parse(cmXaml);
-            }
-            catch { }
-
-            string miXaml =
-                "<ControlTemplate xmlns=\"http://schemas.microsoft.com/winfx/2006/xaml/presentation\" xmlns:x=\"http://schemas.microsoft.com/winfx/2006/xaml\" TargetType=\"MenuItem\">" +
-                "<Border x:Name=\"bd\" CornerRadius=\"8\" Background=\"Transparent\" Padding=\"10,7,12,7\" SnapsToDevicePixels=\"True\">" +
-                "<ContentPresenter ContentSource=\"Header\" VerticalAlignment=\"Center\"/>" +
-                "</Border>" +
-                "<ControlTemplate.Triggers>" +
-                "<Trigger Property=\"IsHighlighted\" Value=\"True\"><Setter TargetName=\"bd\" Property=\"Background\" Value=\"#262A31\"/></Trigger>" +
-                "</ControlTemplate.Triggers></ControlTemplate>";
-            ControlTemplate miTemplate = null;
-            try { miTemplate = (ControlTemplate)XamlReader.Parse(miXaml); } catch { }
+            System.Windows.Controls.ContextMenu cm = BuildAnimatedContextMenu(true);
+            ControlTemplate miTemplate = GetAnimatedMenuItemTemplate();
 
             string[,] opts = new string[,]
             {
