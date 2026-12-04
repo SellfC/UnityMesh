@@ -71,6 +71,7 @@ $xrayDirectCfg  = "$base\xray-direct.json"
 $sbCfg          = "$base\sing-box.json"
 $sbRuntimeCfg   = "$base\sing-box.runtime.json"
 $hy2Cfg         = "$base\hy2-relay.json"
+$xrayAccessLog  = "$logDir\xray-access.log"
 $statePath      = "$base\state.json"
 $tokenPath      = "$base\auth.token"
 $script:hy2Proc = $null
@@ -1779,7 +1780,21 @@ $script:lastHasNet        = $false
 $script:lastNetFingerprint = ""
 $script:healthProbeReq    = $null
 $script:healthProbeIar    = $null
+$script:healthProbeResp   = $null
+$script:healthProbeStream = $null
+$script:healthProbeReadIar = $null
+$script:healthProbeBuf    = $null
+$script:healthProbeBytes  = 0
+$script:healthProbeIsPayload = $false
+$script:healthProbeCounter = 0
 $script:healthProbeStartedAt = [DateTime]::MinValue
+$script:probe36kPrimaryUrl  = "https://unitymesh.bond/probe-36k.bin"
+$script:probe36kFallbackUrl = "https://speed.cloudflare.com/__down?bytes=36864"
+$script:probe36kMinBytes    = 32768
+$script:domCaptureActive      = $false
+$script:domCaptureStartedAt   = [DateTime]::MinValue
+$script:domCaptureStartOffset = [int64]0
+$script:lastAccessLogTrimAt   = [DateTime]::MinValue
 $script:healthFailCount      = 0
 $script:failoverStreak       = 0
 $script:healthProbeToggle    = $false
@@ -2153,16 +2168,19 @@ function Build-XrayOutboundsForProfile($prof) {
     $srvPort = [int]$prof.port
 
     if ($prof.network -eq "xhttp_tls") {
-        $outboundsJson = '[{{"tag":"proxy","protocol":"vless","settings":{{"vnext":[{{"address":"{0}","port":{1},"users":[{{"id":"{2}","encryption":"none"}}]}}]}},"streamSettings":{{"network":"xhttp","xhttpSettings":{{"path":"{3}","mode":"{4}"}},"security":"tls","tlsSettings":{{"serverName":"{5}","fingerprint":"{6}","alpn":["h2"]}},"sockopt":{{"tcpKeepAliveIdle":15,"tcpKeepAliveInterval":5,"tcpNoDelay":true}}}}}},{{"tag":"direct","protocol":"freedom"}}]' -f `
+        $xhttpExtra = '"extra":{"xPaddingBytes":"100-1000","xmux":{"maxConcurrency":"16-32","maxConnections":0,"cMaxReuseTimes":0,"hMaxRequestTimes":"600-900","hMaxReusableSecs":"1800-3000","hKeepAlivePeriod":0}}'
+        $outboundsJson = '[{{"tag":"proxy","protocol":"vless","settings":{{"vnext":[{{"address":"{0}","port":{1},"users":[{{"id":"{2}","encryption":"none"}}]}}]}},"streamSettings":{{"network":"xhttp","xhttpSettings":{{"path":"{3}","mode":"{4}",{7}}},"security":"tls","tlsSettings":{{"serverName":"{5}","fingerprint":"{6}","alpn":["h2"]}},"sockopt":{{"tcpKeepAliveIdle":15,"tcpKeepAliveInterval":5,"tcpNoDelay":true}}}}}},{{"tag":"direct","protocol":"freedom"}}]' -f `
             (Escape-JsonAscii $vn.address),
             ([int]$prof.port),
             (Escape-JsonAscii $u.id),
             (Escape-JsonAscii $xhPath),
             (Escape-JsonAscii $xhMode),
             (Escape-JsonAscii $prof.sni),
-            (Escape-JsonAscii $fp)
+            (Escape-JsonAscii $fp),
+            $xhttpExtra
     } elseif ($prof.network -eq "xhttp") {
-        $outboundsJson = '[{{"tag":"proxy","protocol":"vless","settings":{{"vnext":[{{"address":"{0}","port":{1},"users":[{{"id":"{2}","encryption":"none"}}]}}]}},"streamSettings":{{"network":"xhttp","xhttpSettings":{{"path":"{3}","mode":"{4}"}},"security":"reality","realitySettings":{{"fingerprint":"{5}","serverName":"{6}","publicKey":"{7}","shortId":"{8}","spiderX":"{9}"}},"sockopt":{{"tcpKeepAliveIdle":15,"tcpKeepAliveInterval":5,"tcpNoDelay":true}}}}}},{{"tag":"direct","protocol":"freedom"}}]' -f `
+        $xhttpExtra = '"extra":{"xPaddingBytes":"100-1000","xmux":{"maxConcurrency":"16-32","maxConnections":0,"cMaxReuseTimes":0,"hMaxRequestTimes":"600-900","hMaxReusableSecs":"1800-3000","hKeepAlivePeriod":0}}'
+        $outboundsJson = '[{{"tag":"proxy","protocol":"vless","settings":{{"vnext":[{{"address":"{0}","port":{1},"users":[{{"id":"{2}","encryption":"none"}}]}}]}},"streamSettings":{{"network":"xhttp","xhttpSettings":{{"path":"{3}","mode":"{4}",{10}}},"security":"reality","realitySettings":{{"fingerprint":"{5}","serverName":"{6}","publicKey":"{7}","shortId":"{8}","spiderX":"{9}"}},"sockopt":{{"tcpKeepAliveIdle":15,"tcpKeepAliveInterval":5,"tcpNoDelay":true}}}}}},{{"tag":"direct","protocol":"freedom"}}]' -f `
             (Escape-JsonAscii $vn.address),
             ([int]$prof.port),
             (Escape-JsonAscii $u.id),
@@ -2172,7 +2190,8 @@ function Build-XrayOutboundsForProfile($prof) {
             (Escape-JsonAscii $prof.sni),
             (Escape-JsonAscii $rl.publicKey),
             (Escape-JsonAscii $rl.shortId),
-            (Escape-JsonAscii $rl.spiderX)
+            (Escape-JsonAscii $rl.spiderX),
+            $xhttpExtra
     } elseif ($prof.network -eq "hy2_udp") {
         $outboundsJson = '[{"tag":"proxy","protocol":"socks","settings":{"servers":[{"address":"127.0.0.1","port":10895}]}},{"tag":"direct","protocol":"freedom"}]'
     } elseif ($prof.network -eq "vmess_ws") {
@@ -2225,8 +2244,19 @@ function Prepare-XrayRuntimeConfig([bool]$vpnOn) {
 
         $routingJson = Build-XrayRoutingRules $info.proxyTags $info.directTags $true
 
-        $json = '{{"log":{{"loglevel":"warning","access":"none"}},"stats":{{}},"metrics":{{"tag":"metrics_out","listen":"127.0.0.1:10814"}},"api":{{"tag":"api","services":["RoutingService"]}},"policy":{{"system":{{"statsOutboundUplink":true,"statsOutboundDownlink":true}},"levels":{{"0":{{"handshake":15,"connIdle":300,"uplinkOnly":8,"downlinkOnly":15,"bufferSize":512}}}}}},"inbounds":{0},"outbounds":{1},"routing":{2}}}' -f `
-            $inboundsJson, $built.outboundsJson, $routingJson
+        $ruDns = if ($script:cachedLocalDns -match '^\d{1,3}(\.\d{1,3}){3}$') { $script:cachedLocalDns } else { "77.88.8.8" }
+        $ruDnsDomains = @("domain:ru", "domain:su", "domain:xn--p1ai")
+        if (Test-Path (Join-Path $binDir "geosite.dat")) {
+            $ruDnsDomains += "geosite:category-ru"
+            $ruDnsDomains += "geosite:category-gov-ru"
+        }
+        $dnsJson = '{{"queryStrategy":"UseIPv4","servers":[{{"address":"https://1.1.1.1/dns-query","skipFallback":false}},{{"address":"https://8.8.8.8/dns-query","skipFallback":false}},{{"address":"{0}","domains":{1},"skipFallback":true}}]}}' -f `
+            (Escape-JsonAscii $ruDns),
+            (Format-JsonStringArray $ruDnsDomains)
+        $accessLogEsc = Escape-JsonAscii $xrayAccessLog
+
+        $json = '{{"log":{{"loglevel":"warning","access":"{3}"}},"dns":{4},"stats":{{}},"metrics":{{"tag":"metrics_out","listen":"127.0.0.1:10814"}},"api":{{"tag":"api","services":["RoutingService"]}},"policy":{{"system":{{"statsOutboundUplink":true,"statsOutboundDownlink":true}},"levels":{{"0":{{"handshake":15,"connIdle":300,"uplinkOnly":8,"downlinkOnly":15,"bufferSize":512}}}}}},"inbounds":{0},"outbounds":{1},"routing":{2}}}' -f `
+            $inboundsJson, $built.outboundsJson, $routingJson, $accessLogEsc, $dnsJson
 
         [System.IO.File]::WriteAllText($xrayRuntimeCfg, $json, $utf8NoBom)
         Write-DaemonLog "Prepared xray runtime config (vpn=$vpnOn, profile=$($prof.id), port=$($prof.port), proxyTags=$($info.proxyTags.Count), directTags=$($info.directTags.Count))"
@@ -2330,6 +2360,111 @@ function Start-Hy2Relay($prof) {
     return $p
 }
 
+function Test-ProxyPayload36K([string]$proxyUrl, [int]$timeoutMs = 4500) {
+    foreach ($pUrl in @($script:probe36kPrimaryUrl, $script:probe36kFallbackUrl)) {
+        $resp = $null
+        $stream = $null
+        try {
+            $req = [System.Net.HttpWebRequest]::Create($pUrl)
+            $req.Method = "GET"
+            $req.Proxy = New-Object System.Net.WebProxy($proxyUrl)
+            $req.KeepAlive = $false
+            $req.AllowAutoRedirect = $false
+            $req.Timeout = $timeoutMs
+            $req.ReadWriteTimeout = $timeoutMs
+            $resp = $req.GetResponse()
+            $stream = $resp.GetResponseStream()
+            $buf = New-Object byte[] 8192
+            $total = 0
+            $deadline = (Get-Date).AddMilliseconds($timeoutMs)
+            while ((Get-Date) -lt $deadline) {
+                $n = $stream.Read($buf, 0, $buf.Length)
+                if ($n -le 0) { break }
+                $total += $n
+                if ($total -ge $script:probe36kMinBytes) { return $true }
+            }
+        } catch {
+        } finally {
+            if ($null -ne $stream) { try { $stream.Close() } catch {} }
+            if ($null -ne $resp) { try { $resp.Close() } catch {} }
+        }
+    }
+    return $false
+}
+
+function Get-CapturedDomainsJson {
+    $now = Get-Date
+    if ($script:domCaptureActive) {
+        $elapsed = ($now - $script:domCaptureStartedAt).TotalSeconds
+        if ($elapsed -ge 35) {
+            $script:domCaptureActive = $false
+        }
+    }
+    $remSec = 0
+    if ($script:domCaptureActive) {
+        $remSec = [int][Math]::Max(0, [Math]::Ceiling(30 - ($now - $script:domCaptureStartedAt).TotalSeconds))
+        if ($remSec -le 0) { $script:domCaptureActive = $false }
+    }
+
+    $stats = @{}
+    $seq = 0
+    $ignoreSet = @{
+        "unitymesh.bond" = $true
+        "www.unitymesh.bond" = $true
+        "guesswho.unitymesh.bond" = $true
+        "gstatic.com" = $true
+        "www.gstatic.com" = $true
+        "cp.cloudflare.com" = $true
+        "api.ipify.org" = $true
+        "speed.cloudflare.com" = $true
+    }
+
+    if ($script:domCaptureStartedAt -gt [DateTime]::MinValue -and (Test-Path -LiteralPath $xrayAccessLog)) {
+        $fs = $null
+        $sr = $null
+        try {
+            $fs = [System.IO.FileStream]::new($xrayAccessLog, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
+            $off = $script:domCaptureStartOffset
+            if ($off -lt 0 -or $off -gt $fs.Length) { $off = 0 }
+            [void]$fs.Seek($off, [System.IO.SeekOrigin]::Begin)
+            $sr = New-Object System.IO.StreamReader($fs, [System.Text.Encoding]::UTF8)
+            $rawText = $sr.ReadToEnd()
+            if (-not [string]::IsNullOrEmpty($rawText)) {
+                $rx = [regex]'accepted\s+(?:tcp:|udp:|http://|https://|//)?([a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)+)(?::\d+|/|\s).*?\[[^\]]*(?:->|>>)\s*(proxy|direct)\]'
+                foreach ($line in ($rawText -split "`n")) {
+                    $m = $rx.Match($line)
+                    if (-not $m.Success) { continue }
+                    $dom = $m.Groups[1].Value.ToLowerInvariant().TrimEnd('.')
+                    if ($dom.StartsWith("www.") -and $dom.Length -gt 4) { $dom = $dom.Substring(4) }
+                    if ($dom -match '^\d+(\.\d+){3}$') { continue }
+                    if ($ignoreSet.ContainsKey($dom)) { continue }
+                    $rt = $m.Groups[2].Value.ToLowerInvariant()
+                    $seq++
+                    if ($stats.ContainsKey($dom)) {
+                        $stats[$dom].route = $rt
+                        $stats[$dom].count++
+                        $stats[$dom].seq = $seq
+                    } else {
+                        $stats[$dom] = @{ domain = $dom; route = $rt; count = 1; seq = $seq }
+                    }
+                }
+            }
+        } catch {
+        } finally {
+            if ($null -ne $sr) { try { $sr.Dispose() } catch {} }
+            if ($null -ne $fs) { try { $fs.Dispose() } catch {} }
+        }
+    }
+
+    $sorted = @($stats.Values | Sort-Object -Property seq -Descending | Select-Object -First 40)
+    $itemParts = @()
+    foreach ($it in $sorted) {
+        $itemParts += ('{{"domain":"{0}","route":"{1}","count":{2}}}' -f (Escape-JsonAscii ([string]$it.domain)), (Escape-JsonAscii ([string]$it.route)), ([int]$it.count))
+    }
+    $actStr = if ($script:domCaptureActive) { "true" } else { "false" }
+    return ('{{"active":{0},"remaining_sec":{1},"items":[{2}]}}' -f $actStr, $remSec, ($itemParts -join ","))
+}
+
 function Test-ProfileLive($prof) {
     $probePort = 10898
     for ($candPort = 10898; $candPort -le 10910; $candPort++) {
@@ -2385,9 +2520,13 @@ function Test-ProfileLive($prof) {
                     $resp = $req.GetResponse()
                     $sw.Stop()
                     if ($null -ne $resp) {
-                        $ok = $true
-                        $script:lastLiveProbeRttMs = [int][Math]::Max(1, $sw.ElapsedMilliseconds)
                         $resp.Close()
+                        if (Test-ProxyPayload36K "http://127.0.0.1:$probePort" 4500) {
+                            $ok = $true
+                            $script:lastLiveProbeRttMs = [int][Math]::Max(1, $sw.ElapsedMilliseconds)
+                        } else {
+                            Write-DaemonLog "Profile $($prof.id) passed 204 but failed 36KB payload check (possible TSPU cutoff)"
+                        }
                         break
                     }
                 } catch {}
@@ -2414,7 +2553,7 @@ function Get-ProfileTier($prof) {
     return 3
 }
 
-function Select-FastestProfileParallel([array]$candidates, [int]$timeoutMs = 4500) {
+function Select-FastestProfileParallel([array]$candidates, [int]$timeoutMs = 5500) {
     $validCands = @($candidates | Where-Object { $null -ne $_ })
     if ($validCands.Count -eq 0) { return $null }
     if ($validCands.Count -eq 1) {
@@ -2465,15 +2604,20 @@ function Select-FastestProfileParallel([array]$candidates, [int]$timeoutMs = 450
             }
 
             $slots.Add(@{
-                prof    = $cand
-                port    = $probePort
-                cfg     = $cfgPath
-                proc    = $proc
-                req     = $null
-                iar     = $null
-                reqAt   = [DateTime]::MinValue
-                failed  = $false
-                done    = $false
+                prof      = $cand
+                port      = $probePort
+                cfg       = $cfgPath
+                proc      = $proc
+                req       = $null
+                iar       = $null
+                resp      = $null
+                stream    = $null
+                readIar   = $null
+                buf       = (New-Object byte[] 16384)
+                bytesRead = 0
+                reqAt     = [DateTime]::MinValue
+                failed    = $false
+                done      = $false
             })
         }
 
@@ -2509,13 +2653,13 @@ function Select-FastestProfileParallel([array]$candidates, [int]$timeoutMs = 450
                 if ($null -eq $s.req) {
                     if (Test-PortListening $s.port) {
                         try {
-                            $req = [System.Net.HttpWebRequest]::Create("http://www.gstatic.com/generate_204")
+                            $req = [System.Net.HttpWebRequest]::Create($script:probe36kPrimaryUrl)
                             $req.Method = "GET"
                             $req.Proxy = New-Object System.Net.WebProxy("http://127.0.0.1:$($s.port)")
                             $req.KeepAlive = $false
                             $req.AllowAutoRedirect = $false
-                            $req.Timeout = 3500
-                            $req.ReadWriteTimeout = 3500
+                            $req.Timeout = 4500
+                            $req.ReadWriteTimeout = 4500
                             $s.req = $req
                             $s.reqAt = Get-Date
                             $s.iar = $req.BeginGetResponse($null, $null)
@@ -2525,37 +2669,57 @@ function Select-FastestProfileParallel([array]$candidates, [int]$timeoutMs = 450
                     }
                 } elseif ($null -ne $s.iar -and $s.iar.IsCompleted) {
                     try {
-                        $resp = $s.req.EndGetResponse($s.iar)
-                        if ($null -ne $resp) { $resp.Close() }
-                        $rttMs = [int][Math]::Max(1, [Math]::Round(((Get-Date) - $s.reqAt).TotalMilliseconds))
-                        $s.done = $true
-                        $tier = Get-ProfileTier $s.prof
-                        $resObj = @{ prof = $s.prof; rtt = $rttMs; tier = $tier }
+                        $s.resp = $s.req.EndGetResponse($s.iar)
+                        $s.iar = $null
+                        $s.stream = $s.resp.GetResponseStream()
+                        $s.readIar = $s.stream.BeginRead($s.buf, 0, $s.buf.Length, $null, $null)
+                    } catch {
+                        $s.failed = $true
+                    }
+                } elseif ($null -ne $s.readIar -and $s.readIar.IsCompleted) {
+                    try {
+                        $n = $s.stream.EndRead($s.readIar)
+                        $s.readIar = $null
+                        if ($n -gt 0) {
+                            $s.bytesRead += $n
+                        }
+                        if ($s.bytesRead -ge $script:probe36kMinBytes) {
+                            try { $s.stream.Close() } catch {}
+                            try { $s.resp.Close() } catch {}
+                            $rttMs = [int][Math]::Max(1, [Math]::Round(((Get-Date) - $s.reqAt).TotalMilliseconds))
+                            $s.done = $true
+                            $tier = Get-ProfileTier $s.prof
+                            $resObj = @{ prof = $s.prof; rtt = $rttMs; tier = $tier }
 
-                        $higherPending = $false
-                        foreach ($xs in $slots) {
-                            if ((-not $xs.failed) -and (-not $xs.done) -and ((Get-ProfileTier $xs.prof) -lt $tier)) {
-                                $higherPending = $true
+                            $higherPending = $false
+                            foreach ($xs in $slots) {
+                                if ((-not $xs.failed) -and (-not $xs.done) -and ((Get-ProfileTier $xs.prof) -lt $tier)) {
+                                    $higherPending = $true
+                                    break
+                                }
+                            }
+
+                            if (-not $higherPending -and ($null -eq $bestPendingWin -or $tier -lt $bestPendingWin.tier -or $rttMs -le 1500)) {
+                                $winner = $resObj
                                 break
                             }
-                        }
 
-                        if (-not $higherPending -and ($null -eq $bestPendingWin -or $tier -lt $bestPendingWin.tier -or $rttMs -le 1200)) {
-                            $winner = $resObj
-                            break
-                        }
-
-                        if ($rttMs -le 1200) {
-                            if ($null -eq $bestPendingWin -or $tier -lt $bestPendingWin.tier -or ($tier -eq $bestPendingWin.tier -and $rttMs -lt $bestPendingWin.rtt)) {
+                            if ($rttMs -le 1500) {
+                                if ($null -eq $bestPendingWin -or $tier -lt $bestPendingWin.tier -or ($tier -eq $bestPendingWin.tier -and $rttMs -lt $bestPendingWin.rtt)) {
+                                    $bestPendingWin = $resObj
+                                }
+                                $graceMs = if ($tier -eq 2) { 250 } else { 350 }
+                                $wantGrace = (Get-Date).AddMilliseconds($graceMs)
+                                if ($wantGrace -lt $graceUntil) {
+                                    $graceUntil = $wantGrace
+                                }
+                            } elseif ($null -eq $bestPendingWin -or $tier -lt $bestPendingWin.tier) {
                                 $bestPendingWin = $resObj
                             }
-                            $graceMs = if ($tier -eq 2) { 250 } else { 350 }
-                            $wantGrace = (Get-Date).AddMilliseconds($graceMs)
-                            if ($wantGrace -lt $graceUntil) {
-                                $graceUntil = $wantGrace
-                            }
-                        } elseif ($null -eq $bestPendingWin -or $tier -lt $bestPendingWin.tier) {
-                            $bestPendingWin = $resObj
+                        } elseif ($n -le 0) {
+                            $s.failed = $true
+                        } else {
+                            $s.readIar = $s.stream.BeginRead($s.buf, 0, $s.buf.Length, $null, $null)
                         }
                     } catch {
                         $s.failed = $true
@@ -2571,6 +2735,8 @@ function Select-FastestProfileParallel([array]$candidates, [int]$timeoutMs = 450
     } catch {
     } finally {
         foreach ($s in $slots) {
+            if ($null -ne $s.stream) { try { $s.stream.Close() } catch {} }
+            if ($null -ne $s.resp) { try { $s.resp.Close() } catch {} }
             if ($null -ne $s.req) {
                 try { $s.req.Abort() } catch {}
             }
@@ -2586,7 +2752,7 @@ function Select-FastestProfileParallel([array]$candidates, [int]$timeoutMs = 450
     return $winner
 }
 
-function Probe-AllProfilesParallel([int]$timeoutMs = 4500) {
+function Probe-AllProfilesParallel([int]$timeoutMs = 5500) {
     $results = [ordered]@{}
     foreach ($p in $script:vpnProfiles) {
         $results[$p.id] = -1
@@ -2626,15 +2792,20 @@ function Probe-AllProfilesParallel([int]$timeoutMs = 4500) {
                     -PassThru
             }
             $slots.Add(@{
-                prof   = $cand
-                port   = $probePort
-                cfg    = $cfgPath
-                proc   = $proc
-                req    = $null
-                iar    = $null
-                reqAt  = [DateTime]::MinValue
-                failed = $false
-                done   = $false
+                prof      = $cand
+                port      = $probePort
+                cfg       = $cfgPath
+                proc      = $proc
+                req       = $null
+                iar       = $null
+                resp      = $null
+                stream    = $null
+                readIar   = $null
+                buf       = (New-Object byte[] 16384)
+                bytesRead = 0
+                reqAt     = [DateTime]::MinValue
+                failed    = $false
+                done      = $false
             })
         }
         $deadline = (Get-Date).AddMilliseconds($timeoutMs)
@@ -2650,13 +2821,13 @@ function Probe-AllProfilesParallel([int]$timeoutMs = 4500) {
                 if ($null -eq $s.req) {
                     if (Test-PortListening $s.port) {
                         try {
-                            $req = [System.Net.HttpWebRequest]::Create("http://www.gstatic.com/generate_204")
+                            $req = [System.Net.HttpWebRequest]::Create($script:probe36kPrimaryUrl)
                             $req.Method = "GET"
                             $req.Proxy = New-Object System.Net.WebProxy("http://127.0.0.1:$($s.port)")
                             $req.KeepAlive = $false
                             $req.AllowAutoRedirect = $false
-                            $req.Timeout = 3500
-                            $req.ReadWriteTimeout = 3500
+                            $req.Timeout = 4500
+                            $req.ReadWriteTimeout = 4500
                             $s.req = $req
                             $s.reqAt = Get-Date
                             $s.iar = $req.BeginGetResponse($null, $null)
@@ -2666,11 +2837,31 @@ function Probe-AllProfilesParallel([int]$timeoutMs = 4500) {
                     }
                 } elseif ($null -ne $s.iar -and $s.iar.IsCompleted) {
                     try {
-                        $resp = $s.req.EndGetResponse($s.iar)
-                        if ($null -ne $resp) { $resp.Close() }
-                        $rttMs = [int][Math]::Max(1, [Math]::Round(((Get-Date) - $s.reqAt).TotalMilliseconds))
-                        $results[$s.prof.id] = $rttMs
-                        $s.done = $true
+                        $s.resp = $s.req.EndGetResponse($s.iar)
+                        $s.iar = $null
+                        $s.stream = $s.resp.GetResponseStream()
+                        $s.readIar = $s.stream.BeginRead($s.buf, 0, $s.buf.Length, $null, $null)
+                    } catch {
+                        $s.failed = $true
+                    }
+                } elseif ($null -ne $s.readIar -and $s.readIar.IsCompleted) {
+                    try {
+                        $n = $s.stream.EndRead($s.readIar)
+                        $s.readIar = $null
+                        if ($n -gt 0) {
+                            $s.bytesRead += $n
+                        }
+                        if ($s.bytesRead -ge $script:probe36kMinBytes) {
+                            try { $s.stream.Close() } catch {}
+                            try { $s.resp.Close() } catch {}
+                            $rttMs = [int][Math]::Max(1, [Math]::Round(((Get-Date) - $s.reqAt).TotalMilliseconds))
+                            $results[$s.prof.id] = $rttMs
+                            $s.done = $true
+                        } elseif ($n -le 0) {
+                            $s.failed = $true
+                        } else {
+                            $s.readIar = $s.stream.BeginRead($s.buf, 0, $s.buf.Length, $null, $null)
+                        }
                     } catch {
                         $s.failed = $true
                     }
@@ -2682,6 +2873,8 @@ function Probe-AllProfilesParallel([int]$timeoutMs = 4500) {
     } catch {
     } finally {
         foreach ($s in $slots) {
+            if ($null -ne $s.stream) { try { $s.stream.Close() } catch {} }
+            if ($null -ne $s.resp) { try { $s.resp.Close() } catch {} }
             if ($null -ne $s.req) { try { $s.req.Abort() } catch {} }
             if ($null -ne $s.proc -and (-not $s.proc.HasExited)) {
                 Stop-Process -Id $s.proc.Id -Force -ErrorAction SilentlyContinue
@@ -3038,9 +3231,10 @@ function Prepare-SingBoxRuntimeConfig($plan) {
             $dnsRules += ('{{"domain_suffix":{0},"query_type":["A"],"server":"dns-fakeip"}}' -f $domJson)
             $dnsRules += ('{{"domain_suffix":{0},"query_type":["AAAA","HTTPS","SVCB"],"action":"predefined","rcode":"NOERROR"}}' -f $domJson)
         }
+        $dnsRules += '{"domain_suffix":[".ru",".su",".xn--p1ai"],"server":"dns-local"}'
 
         $cacheDbPath = Escape-JsonAscii (Join-Path $logDir "sing-box-cache.db")
-        $json = '{{"log":{{"level":"warn","timestamp":true}},"experimental":{{"cache_file":{{"enabled":true,"path":"{4}","store_fakeip":true}}}},"dns":{{"servers":[{{"tag":"dns-fakeip","type":"fakeip","inet4_range":"198.18.0.0/15"}},{{"tag":"dns-local","type":"udp","server":"{0}","server_port":53}}],"rules":[{1}],"final":"dns-local","independent_cache":true}},"inbounds":[{{"type":"tun","tag":"tun-in","interface_name":"unitymesh-discord","address":["172.20.0.1/30","fdfe:dcba:9876::1/126"],"mtu":1400,"auto_route":true,"strict_route":false,"endpoint_independent_nat":true,"udp_timeout":"5m","route_address":{2},"stack":"system"}}],"outbounds":[{{"type":"socks","tag":"proxy","server":"127.0.0.1","server_port":10812}},{{"type":"direct","tag":"direct"}}],"route":{{"auto_detect_interface":true,"default_domain_resolver":"dns-local","final":"direct","rules":[{3}]}}}}' -f `
+        $json = '{{"log":{{"level":"warn","timestamp":true}},"experimental":{{"cache_file":{{"enabled":true,"path":"{4}","store_fakeip":true}}}},"dns":{{"servers":[{{"tag":"dns-fakeip","type":"fakeip","inet4_range":"198.18.0.0/15"}},{{"tag":"dns-remote","type":"https","server":"1.1.1.1","server_port":443,"path":"/dns-query","detour":"proxy"}},{{"tag":"dns-local","type":"udp","server":"{0}","server_port":53}}],"rules":[{1}],"final":"dns-remote","independent_cache":true}},"inbounds":[{{"type":"tun","tag":"tun-in","interface_name":"unitymesh-discord","address":["172.20.0.1/30","fdfe:dcba:9876::1/126"],"mtu":1400,"auto_route":true,"strict_route":false,"endpoint_independent_nat":true,"udp_timeout":"5m","route_address":{2},"stack":"system"}}],"outbounds":[{{"type":"socks","tag":"proxy","server":"127.0.0.1","server_port":10812}},{{"type":"direct","tag":"direct"}}],"route":{{"auto_detect_interface":true,"default_domain_resolver":"dns-local","final":"direct","rules":[{3}]}}}}' -f `
             (Escape-JsonAscii $dnsIp),
             ($dnsRules -join ","),
             $routeAddrsJson,
@@ -3215,11 +3409,23 @@ function Start-Xray([bool]$vpnOn) {
 }
 
 function Reset-HealthProbe {
+    if ($null -ne $script:healthProbeStream) {
+        try { $script:healthProbeStream.Close() } catch {}
+    }
+    if ($null -ne $script:healthProbeResp) {
+        try { $script:healthProbeResp.Close() } catch {}
+    }
     if ($null -ne $script:healthProbeReq) {
         try { $script:healthProbeReq.Abort() } catch {}
     }
     $script:healthProbeReq = $null
     $script:healthProbeIar = $null
+    $script:healthProbeResp = $null
+    $script:healthProbeStream = $null
+    $script:healthProbeReadIar = $null
+    $script:healthProbeBuf = $null
+    $script:healthProbeBytes = 0
+    $script:healthProbeIsPayload = $false
     $script:healthProbeStartedAt = [DateTime]::MinValue
 }
 
@@ -3272,15 +3478,25 @@ function Test-ActiveTunnelFast {
 function Start-HealthProbe {
     Reset-HealthProbe
     try {
-        $script:healthProbeToggle = -not $script:healthProbeToggle
-        $url = if ($script:healthProbeToggle) { "http://cp.cloudflare.com/generate_204" } else { "http://www.gstatic.com/generate_204" }
+        $script:healthProbeCounter++
+        $isPayload = (($script:healthProbeCounter % 10) -eq 0)
+        $script:healthProbeIsPayload = $isPayload
+        $script:healthProbeBytes = 0
+        if ($isPayload) {
+            $url = $script:probe36kPrimaryUrl
+            $toMs = 6000
+        } else {
+            $script:healthProbeToggle = -not $script:healthProbeToggle
+            $url = if ($script:healthProbeToggle) { "http://cp.cloudflare.com/generate_204" } else { "http://www.gstatic.com/generate_204" }
+            $toMs = $script:healthProbeTimeoutMs
+        }
         $req = [System.Net.HttpWebRequest]::Create($url)
         $req.Method = "GET"
         $req.Proxy = New-Object System.Net.WebProxy("http://127.0.0.1:10813")
         $req.KeepAlive = $false
         $req.AllowAutoRedirect = $false
-        $req.Timeout = $script:healthProbeTimeoutMs
-        $req.ReadWriteTimeout = $script:healthProbeTimeoutMs
+        $req.Timeout = $toMs
+        $req.ReadWriteTimeout = $toMs
         $script:healthProbeReq = $req
         $script:healthProbeStartedAt = Get-Date
         $script:healthProbeIar = $req.BeginGetResponse($null, $null)
@@ -3290,19 +3506,50 @@ function Start-HealthProbe {
 }
 
 function Step-HealthProbe {
-    if ($null -eq $script:healthProbeReq -or $null -eq $script:healthProbeIar) { return }
+    if ($null -eq $script:healthProbeReq) { return }
+    if ($null -eq $script:healthProbeIar -and $null -eq $script:healthProbeReadIar) { return }
     $done = $false
     $ok = $false
-    if ($script:healthProbeIar.IsCompleted) {
-        $done = $true
+    $maxWaitSec = if ($script:healthProbeIsPayload) { 6 } else { 4 }
+    if ($null -ne $script:healthProbeIar -and $script:healthProbeIar.IsCompleted) {
         try {
             $resp = $script:healthProbeReq.EndGetResponse($script:healthProbeIar)
-            if ($null -ne $resp) { $resp.Close() }
-            $ok = $true
+            $script:healthProbeIar = $null
+            if ($script:healthProbeIsPayload -and $null -ne $resp) {
+                $script:healthProbeResp = $resp
+                $script:healthProbeStream = $resp.GetResponseStream()
+                $script:healthProbeBuf = New-Object byte[] 16384
+                $script:healthProbeReadIar = $script:healthProbeStream.BeginRead($script:healthProbeBuf, 0, $script:healthProbeBuf.Length, $null, $null)
+            } else {
+                $done = $true
+                if ($null -ne $resp) { $resp.Close() }
+                $ok = $true
+            }
         } catch {
+            $done = $true
             $ok = $false
         }
-    } elseif (((Get-Date) - $script:healthProbeStartedAt).TotalSeconds -ge 4) {
+    } elseif ($null -ne $script:healthProbeReadIar -and $script:healthProbeReadIar.IsCompleted) {
+        try {
+            $n = $script:healthProbeStream.EndRead($script:healthProbeReadIar)
+            $script:healthProbeReadIar = $null
+            if ($n -gt 0) {
+                $script:healthProbeBytes += $n
+            }
+            if ($script:healthProbeBytes -ge $script:probe36kMinBytes) {
+                $done = $true
+                $ok = $true
+            } elseif ($n -le 0) {
+                $done = $true
+                $ok = $false
+            } else {
+                $script:healthProbeReadIar = $script:healthProbeStream.BeginRead($script:healthProbeBuf, 0, $script:healthProbeBuf.Length, $null, $null)
+            }
+        } catch {
+            $done = $true
+            $ok = $false
+        }
+    } elseif (((Get-Date) - $script:healthProbeStartedAt).TotalSeconds -ge $maxWaitSec) {
         $done = $true
         $ok = $false
         try { $script:healthProbeReq.Abort() } catch {}
@@ -3314,9 +3561,8 @@ function Step-HealthProbe {
     } else {
         -1
     }
-    $script:healthProbeReq = $null
-    $script:healthProbeIar = $null
-    $script:healthProbeStartedAt = [DateTime]::MinValue
+    $wasPayload = $script:healthProbeIsPayload
+    Reset-HealthProbe
 
     if ($ok) {
         $script:healthFailCount = 0
@@ -3330,7 +3576,7 @@ function Step-HealthProbe {
             Clear-ProfilePenalty $curProfObj.id
         }
         $prefMode = [string]$script:state.preferred_profile
-        if (($prefMode -eq "" -or $prefMode -eq "auto") -and $probeMs -ge $script:degradeRttThresholdMs) {
+        if ((-not $wasPayload) -and ($prefMode -eq "" -or $prefMode -eq "auto") -and $probeMs -ge $script:degradeRttThresholdMs) {
             $script:highRttStreak++
             if ($script:highRttStreak -ge $script:degradeStreakRequired -and (((Get-Date) - $script:lastDegradeSwitchAt).TotalSeconds -ge $script:degradeCooldownSec)) {
                 $script:highRttStreak = 0
@@ -3343,6 +3589,9 @@ function Step-HealthProbe {
             $script:highRttStreak = 0
         }
         return
+    }
+    if ($wasPayload) {
+        Write-DaemonLog "WARNING: 36KB payload health check failed (possible TSPU cutoff)"
     }
 
     $script:healthFailCount++
@@ -4547,6 +4796,25 @@ function Handle-ControlRequest($client) {
                 }
                 Send-HttpResponse $client 200 "OK" (Get-StatusJson)
             }
+            "POST /domains/capture/start" {
+                $off = [int64]0
+                try {
+                    if (Test-Path -LiteralPath $xrayAccessLog) {
+                        $off = [int64](Get-Item -LiteralPath $xrayAccessLog -ErrorAction Stop).Length
+                    }
+                } catch {}
+                $script:domCaptureStartOffset = $off
+                $script:domCaptureStartedAt = Get-Date
+                $script:domCaptureActive = $true
+                Send-HttpResponse $client 200 "OK" '{"ok":true,"duration_sec":30}'
+            }
+            "GET /domains/capture" {
+                Send-HttpResponse $client 200 "OK" (Get-CapturedDomainsJson)
+            }
+            "POST /domains/capture/stop" {
+                $script:domCaptureActive = $false
+                Send-HttpResponse $client 200 "OK" '{"ok":true}'
+            }
             "POST /config/discord_tun/on" {
                 $disc = Get-AppById "discord"
                 if ($disc) { $disc.enabled = $true }
@@ -4968,6 +5236,17 @@ try {
             $lastWatchdog = Get-Date
             Apply-PendingGeodataUpdate
             Refresh-NetCache
+            if ((-not $script:domCaptureActive) -and (((Get-Date) - $script:lastAccessLogTrimAt).TotalSeconds -ge 60)) {
+                $script:lastAccessLogTrimAt = Get-Date
+                try {
+                    if ((Test-Path -LiteralPath $xrayAccessLog) -and ((Get-Item -LiteralPath $xrayAccessLog -ErrorAction Stop).Length -gt 524288)) {
+                        $tfs = [System.IO.FileStream]::new($xrayAccessLog, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Write, [System.IO.FileShare]::ReadWrite)
+                        $tfs.SetLength(0)
+                        $tfs.Dispose()
+                        $script:domCaptureStartOffset = [int64]0
+                    }
+                } catch {}
+            }
             if ($script:vpnEnabled) {
                 if ($null -eq $script:xrayProc -or $script:xrayProc.HasExited) {
                     $ec = if ($script:xrayProc) { $script:xrayProc.ExitCode } else { "null" }

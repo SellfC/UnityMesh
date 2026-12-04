@@ -726,12 +726,23 @@ namespace UnityMeshVPNApp
         private WpfButton _targetProxyBtn;
         private WpfButton _targetDirectBtn;
         private List<KeyValuePair<WpfButton, string>> _presetChips = new List<KeyValuePair<WpfButton, string>>();
+        private ControlTemplate _flatBtnTemplate;
+        private Func<string, string, string, int, string> _callDaemonRaw;
+        private WpfButton _captureBtn;
+        private Border _captureContainer;
+        private StackPanel _captureListPanel;
+        private DispatcherTimer _captureTimer;
+        private volatile bool _capturing;
+        private volatile bool _capturePollInFlight;
+        private volatile bool _dialogClosed;
 
         public string ResultDirectText;
         public string ResultProxyText;
 
-        public DomainRulesDialog(Window owner, List<string> currentDirect, List<string> currentProxy, ControlTemplate flatBtnTemplate)
+        public DomainRulesDialog(Window owner, List<string> currentDirect, List<string> currentProxy, ControlTemplate flatBtnTemplate, Func<string, string, string, int, string> callDaemonRaw = null)
         {
+            _flatBtnTemplate = flatBtnTemplate;
+            _callDaemonRaw = callDaemonRaw;
             this.Owner = owner;
             this.Title = "Исключения доменов";
             this.Width = 454;
@@ -837,6 +848,60 @@ namespace UnityMeshVPNApp
                 chipsPanel.Children.Add(chip);
             }
             stack.Children.Add(chipsPanel);
+
+            if (_callDaemonRaw != null)
+            {
+                Grid capHdr = new Grid();
+                capHdr.Margin = new Thickness(0, 2, 0, 5);
+                capHdr.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                capHdr.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+                TextBlock capLbl = new TextBlock();
+                capLbl.Text = "Живой захват доменов";
+                capLbl.Foreground = MainWindow.BrushFromHex("#94A3B8");
+                capLbl.FontSize = 11.2;
+                capLbl.FontWeight = FontWeights.SemiBold;
+                capLbl.VerticalAlignment = VerticalAlignment.Center;
+                Grid.SetColumn(capLbl, 0);
+
+                _captureBtn = new WpfButton();
+                _captureBtn.Template = flatBtnTemplate;
+                _captureBtn.Content = new TextBlock { Text = "\u25B6 Захват 30 с", Foreground = MainWindow.BrushFromHex("#93C5FD"), FontSize = 10.6, FontWeight = FontWeights.SemiBold };
+                _captureBtn.Background = MainWindow.BrushFromHex("#162238");
+                _captureBtn.BorderBrush = MainWindow.BrushFromHex("#3B82F6");
+                _captureBtn.BorderThickness = new Thickness(1);
+                _captureBtn.Padding = new Thickness(9, 3, 9, 3);
+                _captureBtn.Cursor = System.Windows.Input.Cursors.Hand;
+                _captureBtn.Click += delegate { ToggleDomainCapture(); };
+                Grid.SetColumn(_captureBtn, 1);
+
+                capHdr.Children.Add(capLbl);
+                capHdr.Children.Add(_captureBtn);
+                stack.Children.Add(capHdr);
+
+                _captureContainer = new Border();
+                _captureContainer.Background = MainWindow.BrushFromHex("#0D1422");
+                _captureContainer.BorderBrush = MainWindow.BrushFromHex("#243352");
+                _captureContainer.BorderThickness = new Thickness(1);
+                _captureContainer.CornerRadius = new CornerRadius(8);
+                _captureContainer.Padding = new Thickness(6, 5, 6, 5);
+                _captureContainer.Margin = new Thickness(0, 0, 0, 8);
+                _captureContainer.Visibility = Visibility.Collapsed;
+
+                ScrollViewer capScroll = new ScrollViewer();
+                capScroll.MaxHeight = 135;
+                capScroll.VerticalScrollBarVisibility = ScrollBarVisibility.Auto;
+                _captureListPanel = new StackPanel();
+                capScroll.Content = _captureListPanel;
+                _captureContainer.Child = capScroll;
+                stack.Children.Add(_captureContainer);
+            }
+
+            this.Closed += delegate
+            {
+                _dialogClosed = true;
+                StopDomainCapture(true);
+            };
 
             TextBlock directLbl = new TextBlock();
             directLbl.Text = "Всегда напрямую (без VPN)";
@@ -1034,6 +1099,236 @@ namespace UnityMeshVPNApp
             tb.VerticalScrollBarVisibility = ScrollBarVisibility.Auto;
             tb.Margin = new Thickness(0, 4, 0, 4);
             return tb;
+        }
+
+        private void ToggleDomainCapture()
+        {
+            if (_capturing)
+            {
+                StopDomainCapture(true);
+                return;
+            }
+            if (_callDaemonRaw == null) return;
+            _capturing = true;
+            _capturePollInFlight = false;
+            if (_captureContainer != null) _captureContainer.Visibility = Visibility.Visible;
+            if (_captureBtn != null)
+            {
+                _captureBtn.Background = MainWindow.BrushFromHex("#2A1822");
+                _captureBtn.BorderBrush = MainWindow.BrushFromHex("#F59E0B");
+                TextBlock tb = _captureBtn.Content as TextBlock;
+                if (tb != null)
+                {
+                    tb.Text = "\u23F9 Стоп (30 с)";
+                    tb.Foreground = MainWindow.BrushFromHex("#FDE68A");
+                }
+            }
+            RenderCapturedPlaceholder("Захват запущен — откройте сайт или программу...");
+
+            Task.Factory.StartNew(delegate()
+            {
+                try { _callDaemonRaw("POST", "/domains/capture/start", "{}", 4000); } catch { }
+            });
+
+            if (_captureTimer == null)
+            {
+                _captureTimer = new DispatcherTimer();
+                _captureTimer.Interval = TimeSpan.FromMilliseconds(1200);
+                _captureTimer.Tick += delegate { PollCapturedDomainsOnce(); };
+            }
+            _captureTimer.Start();
+        }
+
+        private void StopDomainCapture(bool notifyDaemon)
+        {
+            bool wasCapturing = _capturing;
+            _capturing = false;
+            if (_captureTimer != null) _captureTimer.Stop();
+            if (_captureBtn != null)
+            {
+                _captureBtn.Background = MainWindow.BrushFromHex("#162238");
+                _captureBtn.BorderBrush = MainWindow.BrushFromHex("#3B82F6");
+                TextBlock tb = _captureBtn.Content as TextBlock;
+                if (tb != null)
+                {
+                    tb.Text = "\u25B6 Захват 30 с";
+                    tb.Foreground = MainWindow.BrushFromHex("#93C5FD");
+                }
+            }
+            if (notifyDaemon && wasCapturing && _callDaemonRaw != null)
+            {
+                Task.Factory.StartNew(delegate()
+                {
+                    try { _callDaemonRaw("POST", "/domains/capture/stop", "{}", 2500); } catch { }
+                });
+            }
+        }
+
+        private void RenderCapturedPlaceholder(string text)
+        {
+            if (_captureListPanel == null) return;
+            _captureListPanel.Children.Clear();
+            TextBlock ph = new TextBlock();
+            ph.Text = text;
+            ph.Foreground = MainWindow.BrushFromHex("#64748B");
+            ph.FontSize = 10.6;
+            ph.Padding = new Thickness(4, 4, 4, 4);
+            _captureListPanel.Children.Add(ph);
+        }
+
+        private void PollCapturedDomainsOnce()
+        {
+            if (!_capturing || _dialogClosed || _capturePollInFlight || _callDaemonRaw == null) return;
+            _capturePollInFlight = true;
+            Task.Factory.StartNew(delegate()
+            {
+                try { return _callDaemonRaw("GET", "/domains/capture", null, 3000); }
+                catch { return ""; }
+            }).ContinueWith(delegate(Task<string> t)
+            {
+                this.Dispatcher.BeginInvoke(new Action(delegate()
+                {
+                    _capturePollInFlight = false;
+                    if (_dialogClosed || !_capturing) return;
+                    string raw = (t.Exception == null) ? t.Result : "";
+                    if (string.IsNullOrEmpty(raw)) return;
+                    try
+                    {
+                        JavaScriptSerializer ser = new JavaScriptSerializer();
+                        Dictionary<string, object> root = ser.Deserialize<Dictionary<string, object>>(raw);
+                        if (root == null) return;
+                        bool active = root.ContainsKey("active") && Convert.ToBoolean(root["active"]);
+                        int remSec = root.ContainsKey("remaining_sec") ? Convert.ToInt32(root["remaining_sec"]) : 0;
+                        if (_captureBtn != null && active)
+                        {
+                            TextBlock tb = _captureBtn.Content as TextBlock;
+                            if (tb != null) tb.Text = "\u23F9 Стоп (" + remSec + " с)";
+                        }
+                        if (_captureListPanel != null && root.ContainsKey("items") && root["items"] is IEnumerable)
+                        {
+                            List<Dictionary<string, object>> rows = new List<Dictionary<string, object>>();
+                            foreach (object obj in (IEnumerable)root["items"])
+                            {
+                                Dictionary<string, object> d = obj as Dictionary<string, object>;
+                                if (d != null && d.ContainsKey("domain")) rows.Add(d);
+                            }
+                            if (rows.Count == 0)
+                            {
+                                RenderCapturedPlaceholder(active ? "Слушаем обращения доменов..." : "Захват завершён — новых доменов нет");
+                            }
+                            else
+                            {
+                                _captureListPanel.Children.Clear();
+                                foreach (Dictionary<string, object> row in rows)
+                                {
+                                    string dom = Convert.ToString(row["domain"]) ?? "";
+                                    string rt = row.ContainsKey("route") ? (Convert.ToString(row["route"]) ?? "proxy") : "proxy";
+                                    if (!string.IsNullOrEmpty(dom))
+                                    {
+                                        _captureListPanel.Children.Add(BuildCapturedDomainRow(dom, rt));
+                                    }
+                                }
+                            }
+                        }
+                        if (!active) StopDomainCapture(false);
+                    }
+                    catch { }
+                }));
+            });
+        }
+
+        private UIElement BuildCapturedDomainRow(string dom, string route)
+        {
+            Grid g = new Grid();
+            g.Margin = new Thickness(0, 2, 0, 2);
+            g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            g.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            g.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            TextBlock dTb = new TextBlock();
+            dTb.Text = dom;
+            dTb.Foreground = MainWindow.BrushFromHex("#E2E8F0");
+            dTb.FontSize = 11.0;
+            dTb.VerticalAlignment = VerticalAlignment.Center;
+            dTb.TextTrimming = TextTrimming.CharacterEllipsis;
+            dTb.ToolTip = dom;
+            Grid.SetColumn(dTb, 0);
+
+            bool isProxy = string.Equals(route, "proxy", StringComparison.OrdinalIgnoreCase);
+            Border badge = new Border();
+            badge.CornerRadius = new CornerRadius(5);
+            badge.Padding = new Thickness(5, 1, 5, 1);
+            badge.Margin = new Thickness(6, 0, 6, 0);
+            badge.VerticalAlignment = VerticalAlignment.Center;
+            badge.Background = MainWindow.BrushFromHex(isProxy ? "#132F21" : "#15253D");
+            TextBlock bTb = new TextBlock();
+            bTb.Text = isProxy ? "VPN" : "Прямо";
+            bTb.Foreground = MainWindow.BrushFromHex(isProxy ? "#4ADE80" : "#38BDF8");
+            bTb.FontSize = 9.5;
+            bTb.FontWeight = FontWeights.SemiBold;
+            badge.Child = bTb;
+            Grid.SetColumn(badge, 1);
+
+            StackPanel btns = new StackPanel();
+            btns.Orientation = WpfOrientation.Horizontal;
+            WpfButton addVpnBtn = CreateCaptureActionPill("+ VPN", "#132F21", "#22C55E", "#86EFAC");
+            addVpnBtn.Margin = new Thickness(0, 0, 4, 0);
+            string capturedDom = dom;
+            addVpnBtn.Click += delegate { AddCapturedDomain(capturedDom, true, addVpnBtn); };
+
+            WpfButton addDirBtn = CreateCaptureActionPill("+ Прямо", "#15253D", "#38BDF8", "#BAE6FD");
+            addDirBtn.Click += delegate { AddCapturedDomain(capturedDom, false, addDirBtn); };
+
+            btns.Children.Add(addVpnBtn);
+            btns.Children.Add(addDirBtn);
+            Grid.SetColumn(btns, 2);
+
+            g.Children.Add(dTb);
+            g.Children.Add(badge);
+            g.Children.Add(btns);
+            return g;
+        }
+
+        private WpfButton CreateCaptureActionPill(string label, string bgHex, string bdHex, string fgHex)
+        {
+            WpfButton b = new WpfButton();
+            if (_flatBtnTemplate != null) b.Template = _flatBtnTemplate;
+            b.Content = new TextBlock { Text = label, Foreground = MainWindow.BrushFromHex(fgHex), FontSize = 9.8, FontWeight = FontWeights.SemiBold };
+            b.Background = MainWindow.BrushFromHex(bgHex);
+            b.BorderBrush = MainWindow.BrushFromHex(bdHex);
+            b.BorderThickness = new Thickness(1);
+            b.Padding = new Thickness(6, 2, 6, 2);
+            b.Cursor = System.Windows.Input.Cursors.Hand;
+            return b;
+        }
+
+        private void AddCapturedDomain(string dom, bool toProxy, WpfButton pill)
+        {
+            WpfTextBox targetBox = toProxy ? _proxyBox : _directBox;
+            WpfTextBox otherBox = toProxy ? _directBox : _proxyBox;
+            if (targetBox != null)
+            {
+                List<string> cur = ParseDomainTokens(targetBox.Text);
+                HashSet<string> set = new HashSet<string>(cur, StringComparer.OrdinalIgnoreCase);
+                if (set.Add(dom)) cur.Add(dom);
+                targetBox.Text = string.Join("\r\n", cur.ToArray());
+            }
+            if (otherBox != null)
+            {
+                List<string> curOther = ParseDomainTokens(otherBox.Text);
+                List<string> kept = new List<string>();
+                foreach (string d in curOther)
+                {
+                    if (!string.Equals(d, dom, StringComparison.OrdinalIgnoreCase)) kept.Add(d);
+                }
+                if (kept.Count != curOther.Count) otherBox.Text = string.Join("\r\n", kept.ToArray());
+            }
+            RefreshPresetVisuals();
+            if (pill != null)
+            {
+                TextBlock tb = pill.Content as TextBlock;
+                if (tb != null) tb.Text = "\u2713 " + (toProxy ? "VPN" : "Прямо");
+            }
         }
     }
 
@@ -3378,7 +3673,7 @@ namespace UnityMeshVPNApp
         {
             if (_probingProfiles || _actionInFlight) return;
             _probingProfiles = true;
-            _diagText.Text = "Проверяем все 6 каналов (параллельно ~4 с)...";
+            _diagText.Text = "Проверяем все 6 каналов (36 КБ тест ~5 с)...";
             _diagText.Foreground = BrushFromHex("#FBBF24");
 
             Task.Factory.StartNew(delegate()
@@ -3386,7 +3681,7 @@ namespace UnityMeshVPNApp
                 Dictionary<string, int> map = new Dictionary<string, int>();
                 try
                 {
-                    string raw = CallDaemonRawJson("POST", "/profiles/probe", "{}", 12000);
+                    string raw = CallDaemonRawJson("POST", "/profiles/probe", "{}", 15000);
                     if (!string.IsNullOrEmpty(raw))
                     {
                         JavaScriptSerializer ser = new JavaScriptSerializer();
@@ -3517,7 +3812,7 @@ namespace UnityMeshVPNApp
         private void DomainsBtn_Click(object sender, RoutedEventArgs e)
         {
             if (_actionInFlight || _lastStatus == null || !_lastStatus.Online) return;
-            DomainRulesDialog dlg = new DomainRulesDialog(this, _lastStatus.CustomDirectDomains, _lastStatus.CustomProxyDomains, _flatBtnTemplate);
+            DomainRulesDialog dlg = new DomainRulesDialog(this, _lastStatus.CustomDirectDomains, _lastStatus.CustomProxyDomains, _flatBtnTemplate, delegate(string m, string p, string b, int t) { return CallDaemonRawJson(m, p, b, t); });
             if (dlg.ShowDialog() == true)
             {
                 string body = BuildJsonObject(new string[,]
