@@ -2143,11 +2143,18 @@ namespace UnityMeshVPNApp
         private WpfPath _titleShield;
 
         private Canvas _mapCanvas;
+        private Canvas _mapWorldLayer;
+        private ScaleTransform _mapWorldScale;
+        private TranslateTransform _mapWorldTranslate;
         private WpfPath _mapGridPath;
         private WpfPath _mapLandPath;
         private WpfPath _mapSeaCutoutPath;
         private WpfPath _mapArcGlowPath;
         private WpfPath _mapArcPath;
+        private Ellipse _mapArcTipHalo;
+        private Ellipse _mapArcTipDot;
+        private Ellipse _mapOriginRipple;
+        private Ellipse _mapDestRipple;
         private Ellipse _mapOriginHalo;
         private Ellipse _mapOriginDot;
         private Ellipse _mapDestHalo;
@@ -2175,18 +2182,33 @@ namespace UnityMeshVPNApp
         private volatile bool _geoInFlight;
         private long _lastGeoSuccessTicks;
         private string _mapVisualMode = "off";
+        private bool _mapWorldGeomDirty = true;
+        private double _ovMinLon = 3.0;
+        private double _ovMaxLon = 55.0;
+        private double _ovMinMercY;
+        private double _ovMaxMercY;
+        private double _ovW;
+        private double _ovH;
+        private System.Windows.Point _worldOrigPt;
+        private System.Windows.Point _worldDestPt;
         private double _mapCameraZoom;
         private double _mapArcProgress;
         private double _mapAnimFromZoom;
         private double _mapAnimToZoom;
         private double _mapAnimFromArc;
         private double _mapAnimToArc;
-        private long _mapAnimStartTicks;
-        private double _mapAnimDurationMs = 760.0;
+        private long _mapAnimStartStamp;
+        private double _mapAnimDurationMs = 960.0;
         private bool _mapAnimExpanding = true;
         private bool _mapTargetShowRoute;
         private bool _mapInitialSynced;
-        private DispatcherTimer _mapAnimTimer;
+        private bool _mapAnimActive;
+        private bool _mapRippleActive;
+        private bool _mapRippleOnDest = true;
+        private double _mapRippleProgress = 1.0;
+        private long _mapRippleStartStamp;
+        private double _mapRippleDurationMs = 560.0;
+        private bool _mapRenderingHooked;
 
         private Grid _tabGrid;
         private Border _tabIndicator;
@@ -2768,6 +2790,7 @@ namespace UnityMeshVPNApp
                         _destLon = outDestLon;
                         _resolvedDestHost = string.IsNullOrEmpty(destHost) ? "77.232.143.169" : destHost;
                     }
+                    _mapWorldGeomDirty = true;
                     RenderRouteMap();
                 }));
             });
@@ -2810,21 +2833,57 @@ namespace UnityMeshVPNApp
             return (t < 0.5) ? (4.0 * t * t * t) : (1.0 - Math.Pow(-2.0 * t + 2.0, 3.0) / 2.0);
         }
 
+        private static double EaseInOutQuart(double t)
+        {
+            t = Clamp01(t);
+            return (t < 0.5) ? (8.0 * t * t * t * t) : (1.0 - Math.Pow(-2.0 * t + 2.0, 4.0) / 2.0);
+        }
+
+        private static double EaseOutQuint(double t)
+        {
+            double u = 1.0 - Clamp01(t);
+            return 1.0 - u * u * u * u * u;
+        }
+
+        private void HookMapRendering(bool enable)
+        {
+            if (enable && !_mapRenderingHooked)
+            {
+                CompositionTarget.Rendering += OnMapRenderFrame;
+                _mapRenderingHooked = true;
+            }
+            else if (!enable && _mapRenderingHooked)
+            {
+                CompositionTarget.Rendering -= OnMapRenderFrame;
+                _mapRenderingHooked = false;
+            }
+        }
+
         private void StopMapAnimTimer(bool snapToTarget)
         {
-            if (_mapAnimTimer != null)
-            {
-                _mapAnimTimer.Stop();
-            }
+            _mapAnimActive = false;
+            _mapRippleActive = false;
+            HookMapRendering(false);
             if (snapToTarget)
             {
                 _mapCameraZoom = _mapTargetShowRoute ? 1.0 : 0.0;
                 _mapArcProgress = _mapTargetShowRoute ? 1.0 : 0.0;
+                _mapRippleProgress = 1.0;
                 RenderRouteMap();
             }
         }
 
-        private void StartMapCameraTransition(bool showRoute, bool animate)
+        private void TriggerMapRipple(bool onDest)
+        {
+            if (_allowClose || !IsWindowActivelyShown()) return;
+            _mapRippleActive = true;
+            _mapRippleOnDest = onDest;
+            _mapRippleProgress = 0.0;
+            _mapRippleStartStamp = Stopwatch.GetTimestamp();
+            HookMapRendering(true);
+        }
+
+        private void StartMapCameraTransition(bool showRoute, bool animate, bool triggerLockRipple)
         {
             _mapTargetShowRoute = showRoute;
             double targetZoom = showRoute ? 1.0 : 0.0;
@@ -2832,7 +2891,10 @@ namespace UnityMeshVPNApp
 
             if (!_mapInitialSynced || !animate || !IsWindowActivelyShown())
             {
-                if (_mapAnimTimer != null) _mapAnimTimer.Stop();
+                _mapAnimActive = false;
+                _mapRippleActive = false;
+                _mapRippleProgress = 1.0;
+                HookMapRendering(false);
                 _mapCameraZoom = targetZoom;
                 _mapArcProgress = targetArc;
                 _mapInitialSynced = true;
@@ -2840,11 +2902,25 @@ namespace UnityMeshVPNApp
                 return;
             }
 
+            if (_mapAnimActive && _mapAnimExpanding == showRoute)
+            {
+                RenderRouteMap();
+                return;
+            }
+
             if (Math.Abs(_mapCameraZoom - targetZoom) < 0.001 && Math.Abs(_mapArcProgress - targetArc) < 0.001)
             {
-                if (_mapAnimTimer != null) _mapAnimTimer.Stop();
+                _mapAnimActive = false;
                 _mapCameraZoom = targetZoom;
                 _mapArcProgress = targetArc;
+                if (triggerLockRipple)
+                {
+                    TriggerMapRipple(true);
+                }
+                else if (!_mapRippleActive)
+                {
+                    HookMapRendering(false);
+                }
                 RenderRouteMap();
                 return;
             }
@@ -2854,20 +2930,16 @@ namespace UnityMeshVPNApp
             _mapAnimFromArc = _mapArcProgress;
             _mapAnimToArc = targetArc;
             _mapAnimExpanding = showRoute;
-            _mapAnimDurationMs = showRoute ? 820.0 : 720.0;
-            _mapAnimStartTicks = DateTime.UtcNow.Ticks;
-
-            if (_mapAnimTimer == null)
-            {
-                _mapAnimTimer = new DispatcherTimer();
-                _mapAnimTimer.Interval = TimeSpan.FromMilliseconds(16);
-                _mapAnimTimer.Tick += MapAnimTimer_Tick;
-            }
-            _mapAnimTimer.Start();
+            _mapAnimDurationMs = showRoute ? 900.0 : 780.0;
+            _mapAnimStartStamp = Stopwatch.GetTimestamp();
+            _mapAnimActive = true;
+            _mapRippleActive = false;
+            _mapRippleProgress = 1.0;
+            HookMapRendering(true);
             RenderRouteMap();
         }
 
-        private void MapAnimTimer_Tick(object sender, EventArgs e)
+        private void OnMapRenderFrame(object sender, EventArgs e)
         {
             if (_allowClose || !IsWindowActivelyShown())
             {
@@ -2875,31 +2947,62 @@ namespace UnityMeshVPNApp
                 return;
             }
 
-            double elapsedMs = (DateTime.UtcNow.Ticks - _mapAnimStartTicks) / 10000.0;
-            double t = Clamp01(elapsedMs / Math.Max(1.0, _mapAnimDurationMs));
+            long nowStamp = Stopwatch.GetTimestamp();
+            double freq = (double)Stopwatch.Frequency;
 
-            if (_mapAnimExpanding)
+            if (_mapAnimActive)
             {
-                double ez = EaseInOutCubic(Clamp01(t / 0.72));
-                double ea = EaseOutCubic(Clamp01((t - 0.24) / 0.76));
-                _mapCameraZoom = Lerp(_mapAnimFromZoom, _mapAnimToZoom, ez);
-                _mapArcProgress = Lerp(_mapAnimFromArc, _mapAnimToArc, ea);
-            }
-            else
-            {
-                double ea = EaseInOutCubic(Clamp01(t / 0.42));
-                double ez = EaseInOutCubic(Clamp01((t - 0.16) / 0.84));
-                _mapArcProgress = Lerp(_mapAnimFromArc, _mapAnimToArc, ea);
-                _mapCameraZoom = Lerp(_mapAnimFromZoom, _mapAnimToZoom, ez);
+                double elapsedMs = ((nowStamp - _mapAnimStartStamp) * 1000.0) / Math.Max(1.0, freq);
+                double t = Clamp01(elapsedMs / Math.Max(1.0, _mapAnimDurationMs));
+
+                if (_mapAnimExpanding)
+                {
+                    double ez = EaseInOutQuart(Clamp01(t / 0.65));
+                    double ea = EaseOutCubic(Clamp01((t - 0.14) / 0.68));
+                    _mapCameraZoom = Lerp(_mapAnimFromZoom, _mapAnimToZoom, ez);
+                    _mapArcProgress = Lerp(_mapAnimFromArc, _mapAnimToArc, ea);
+                    if (_mapArcProgress >= 0.96 && !_mapRippleActive && _mapAnimToArc > 0.5)
+                    {
+                        TriggerMapRipple(true);
+                    }
+                }
+                else
+                {
+                    double ea = EaseInOutCubic(Clamp01(t / 0.42));
+                    double ez = EaseInOutQuart(Clamp01((t - 0.14) / 0.84));
+                    _mapArcProgress = Lerp(_mapAnimFromArc, _mapAnimToArc, ea);
+                    _mapCameraZoom = Lerp(_mapAnimFromZoom, _mapAnimToZoom, ez);
+                    if (t >= 0.85 && !_mapRippleActive && _mapAnimToZoom < 0.5)
+                    {
+                        TriggerMapRipple(false);
+                    }
+                }
+
+                if (t >= 1.0)
+                {
+                    _mapAnimActive = false;
+                    _mapCameraZoom = _mapAnimToZoom;
+                    _mapArcProgress = _mapAnimToArc;
+                }
             }
 
-            if (t >= 1.0)
+            if (_mapRippleActive)
             {
-                _mapAnimTimer.Stop();
-                _mapCameraZoom = _mapAnimToZoom;
-                _mapArcProgress = _mapAnimToArc;
+                double rElapsedMs = ((nowStamp - _mapRippleStartStamp) * 1000.0) / Math.Max(1.0, freq);
+                double rt = Clamp01(rElapsedMs / Math.Max(1.0, _mapRippleDurationMs));
+                _mapRippleProgress = rt;
+                if (rt >= 1.0)
+                {
+                    _mapRippleActive = false;
+                }
             }
+
             RenderRouteMap();
+
+            if (!_mapAnimActive && !_mapRippleActive)
+            {
+                HookMapRendering(false);
+            }
         }
 
         private static void FitMercatorBoundsAspect(ref double minLon, ref double maxLon, ref double minMercY, ref double maxMercY, double w, double h)
@@ -2924,15 +3027,15 @@ namespace UnityMeshVPNApp
             }
         }
 
-        private void RenderRouteMap()
+        private void EnsureMapWorldGeometry(double w, double h)
         {
-            if (_mapCanvas == null) return;
-            double w = _mapCanvas.ActualWidth;
-            double h = _mapCanvas.ActualHeight;
-            if (w < 60.0) w = 394.0;
-            if (h < 60.0) h = 170.0;
+            if (!_mapWorldGeomDirty && Math.Abs(_ovW - w) < 0.5 && Math.Abs(_ovH - h) < 0.5)
+            {
+                return;
+            }
 
-            // Overview camera (zoom = 1.0): origin -> VPN destination region
+            _ovW = w;
+            _ovH = h;
             double ovMinLon = 3.0;
             double ovMaxLon = 55.0;
             double ovMinLat = 40.5;
@@ -2952,43 +3055,30 @@ namespace UnityMeshVPNApp
             double ovMaxMercY = MercatorY(ovMaxLat);
             FitMercatorBoundsAspect(ref ovMinLon, ref ovMaxLon, ref ovMinMercY, ref ovMaxMercY, w, h);
 
-            // Zoomed-in camera (zoom = 0.0): centered around user's real non-VPN city
-            double zmLonSpan = 16.0;
-            double zmMinLon = _originLon - zmLonSpan * 0.5;
-            double zmMaxLon = _originLon + zmLonSpan * 0.5;
-            double origMerc = MercatorY(_originLat);
-            double zmMercSpan = ((zmLonSpan * Math.PI / 180.0) * h) / Math.Max(1.0, w);
-            // Offset center slightly down so the city marker clears both top overlay & bottom power disc
-            double zmCenterMerc = origMerc - zmMercSpan * 0.06;
-            double zmMinMercY = zmCenterMerc - zmMercSpan * 0.5;
-            double zmMaxMercY = zmCenterMerc + zmMercSpan * 0.5;
-
-            double z = Clamp01(_mapCameraZoom);
-            double minLon = Lerp(zmMinLon, ovMinLon, z);
-            double maxLon = Lerp(zmMaxLon, ovMaxLon, z);
-            double minMercY = Lerp(zmMinMercY, ovMinMercY, z);
-            double maxMercY = Lerp(zmMaxMercY, ovMaxMercY, z);
+            _ovMinLon = ovMinLon;
+            _ovMaxLon = ovMaxLon;
+            _ovMinMercY = ovMinMercY;
+            _ovMaxMercY = ovMaxMercY;
+            _worldOrigPt = ProjectGeoPoint(_originLat, _originLon, ovMinLon, ovMaxLon, ovMinMercY, ovMaxMercY, w, h);
+            _worldDestPt = ProjectGeoPoint(_destLat, _destLon, ovMinLon, ovMaxLon, ovMinMercY, ovMaxMercY, w, h);
 
             if (_mapGridPath != null)
             {
-                bool tightGrid = ((maxLon - minLon) < 28.0);
-                double lonStep = tightGrid ? 5.0 : 10.0;
-                double latStep = tightGrid ? 2.5 : 5.0;
                 StreamGeometry gridGeom = new StreamGeometry();
                 using (StreamGeometryContext ctx = gridGeom.Open())
                 {
-                    for (double gLon = -20.0; gLon <= 150.0; gLon += lonStep)
+                    for (double gLon = -20.0; gLon <= 150.0; gLon += 5.0)
                     {
-                        if (gLon <= minLon || gLon >= maxLon) continue;
-                        double gx = ((gLon - minLon) / (maxLon - minLon)) * w;
+                        if (gLon <= ovMinLon || gLon >= ovMaxLon) continue;
+                        double gx = ((gLon - ovMinLon) / (ovMaxLon - ovMinLon)) * w;
                         ctx.BeginFigure(new System.Windows.Point(gx, 0), false, false);
                         ctx.LineTo(new System.Windows.Point(gx, h), true, false);
                     }
-                    for (double gLat = 20.0; gLat <= 75.0; gLat += latStep)
+                    for (double gLat = 20.0; gLat <= 75.0; gLat += 2.5)
                     {
                         double gm = MercatorY(gLat);
-                        if (gm <= minMercY || gm >= maxMercY) continue;
-                        double gy = (1.0 - ((gm - minMercY) / (maxMercY - minMercY))) * h;
+                        if (gm <= ovMinMercY || gm >= ovMaxMercY) continue;
+                        double gy = (1.0 - ((gm - ovMinMercY) / (ovMaxMercY - ovMinMercY))) * h;
                         ctx.BeginFigure(new System.Windows.Point(0, gy), false, false);
                         ctx.LineTo(new System.Windows.Point(w, gy), true, false);
                     }
@@ -3007,10 +3097,10 @@ namespace UnityMeshVPNApp
                         double[,] ring = _coastLandRings[r];
                         int n = ring.GetLength(0);
                         if (n < 3) continue;
-                        ctx.BeginFigure(ProjectGeoPoint(ring[0, 0], ring[0, 1], minLon, maxLon, minMercY, maxMercY, w, h), true, true);
+                        ctx.BeginFigure(ProjectGeoPoint(ring[0, 0], ring[0, 1], ovMinLon, ovMaxLon, ovMinMercY, ovMaxMercY, w, h), true, true);
                         for (int i = 1; i < n; i++)
                         {
-                            ctx.LineTo(ProjectGeoPoint(ring[i, 0], ring[i, 1], minLon, maxLon, minMercY, maxMercY, w, h), true, false);
+                            ctx.LineTo(ProjectGeoPoint(ring[i, 0], ring[i, 1], ovMinLon, ovMaxLon, ovMinMercY, ovMaxMercY, w, h), true, false);
                         }
                     }
                 }
@@ -3028,10 +3118,10 @@ namespace UnityMeshVPNApp
                         double[,] ring = _seaCutoutRings[r];
                         int n = ring.GetLength(0);
                         if (n < 3) continue;
-                        ctx.BeginFigure(ProjectGeoPoint(ring[0, 0], ring[0, 1], minLon, maxLon, minMercY, maxMercY, w, h), true, true);
+                        ctx.BeginFigure(ProjectGeoPoint(ring[0, 0], ring[0, 1], ovMinLon, ovMaxLon, ovMinMercY, ovMaxMercY, w, h), true, true);
                         for (int i = 1; i < n; i++)
                         {
-                            ctx.LineTo(ProjectGeoPoint(ring[i, 0], ring[i, 1], minLon, maxLon, minMercY, maxMercY, w, h), true, false);
+                            ctx.LineTo(ProjectGeoPoint(ring[i, 0], ring[i, 1], ovMinLon, ovMaxLon, ovMinMercY, ovMaxMercY, w, h), true, false);
                         }
                     }
                 }
@@ -3039,8 +3129,48 @@ namespace UnityMeshVPNApp
                 _mapSeaCutoutPath.Data = seaGeom;
             }
 
-            System.Windows.Point pOrig = ProjectGeoPoint(_originLat, _originLon, minLon, maxLon, minMercY, maxMercY, w, h);
-            System.Windows.Point pDest = ProjectGeoPoint(_destLat, _destLon, minLon, maxLon, minMercY, maxMercY, w, h);
+            _mapWorldGeomDirty = false;
+        }
+
+        private void RenderRouteMap()
+        {
+            if (_mapCanvas == null) return;
+            double w = _mapCanvas.ActualWidth;
+            double h = _mapCanvas.ActualHeight;
+            if (w < 60.0) w = 394.0;
+            if (h < 60.0) h = 170.0;
+
+            EnsureMapWorldGeometry(w, h);
+
+            double z = Clamp01(_mapCameraZoom);
+            double ovLonSpan = Math.Max(1.0, _ovMaxLon - _ovMinLon);
+            double zoomInScale = Math.Max(1.6, Math.Min(3.4, ovLonSpan / 16.0));
+            double scale = Math.Pow(zoomInScale, 1.0 - z);
+
+            // World-space anchor point & screen target blend for silky logarithmic camera glide
+            double focusWx = Lerp(_worldOrigPt.X, w * 0.50, z);
+            double focusWy = Lerp(_worldOrigPt.Y, h * 0.50, z);
+            double targetSx = w * 0.50;
+            double targetSy = Lerp(h * 0.44, h * 0.50, z);
+            double tx = targetSx - focusWx * scale;
+            double ty = targetSy - focusWy * scale;
+
+            if (_mapWorldScale != null)
+            {
+                _mapWorldScale.ScaleX = scale;
+                _mapWorldScale.ScaleY = scale;
+            }
+            if (_mapWorldTranslate != null)
+            {
+                _mapWorldTranslate.X = tx;
+                _mapWorldTranslate.Y = ty;
+            }
+            if (_mapLandPath != null) _mapLandPath.StrokeThickness = 0.85 / scale;
+            if (_mapSeaCutoutPath != null) _mapSeaCutoutPath.StrokeThickness = 0.85 / scale;
+            if (_mapGridPath != null) _mapGridPath.StrokeThickness = 0.55 / scale;
+
+            System.Windows.Point pOrig = new System.Windows.Point(_worldOrigPt.X * scale + tx, _worldOrigPt.Y * scale + ty);
+            System.Windows.Point pDest = new System.Windows.Point(_worldDestPt.X * scale + tx, _worldDestPt.Y * scale + ty);
 
             double dx = pDest.X - pOrig.X;
             double dy = pDest.Y - pOrig.Y;
@@ -3070,7 +3200,6 @@ namespace UnityMeshVPNApp
 
             if (arcU > 0.005)
             {
-                // Exact De Casteljau split for progressive Bezier drawing [0..arcU]
                 System.Windows.Point q0 = new System.Windows.Point(Lerp(pOrig.X, ctrl.X, arcU), Lerp(pOrig.Y, ctrl.Y, arcU));
                 System.Windows.Point q1 = new System.Windows.Point(Lerp(ctrl.X, pDest.X, arcU), Lerp(ctrl.Y, pDest.Y, arcU));
                 System.Windows.Point pCur = new System.Windows.Point(Lerp(q0.X, q1.X, arcU), Lerp(q0.Y, q1.Y, arcU));
@@ -3108,11 +3237,29 @@ namespace UnityMeshVPNApp
                     _mapArcGlowPath.Visibility = isOn ? Visibility.Visible : Visibility.Collapsed;
                     _mapArcGlowPath.Opacity = arcU;
                 }
+
+                double tipAlpha = Clamp01(Math.Min(arcU / 0.12, (1.0 - arcU) / 0.14));
+                if (_mapArcTipHalo != null)
+                {
+                    _mapArcTipHalo.Fill = BrushFromHex(isOn ? "#38A8C4B2" : "#34D8C3A0");
+                    _mapArcTipHalo.Opacity = tipAlpha;
+                    Canvas.SetLeft(_mapArcTipHalo, pCur.X - 7.0);
+                    Canvas.SetTop(_mapArcTipHalo, pCur.Y - 7.0);
+                }
+                if (_mapArcTipDot != null)
+                {
+                    _mapArcTipDot.Fill = BrushFromHex(isOn ? "#DEDAD2" : "#E6D5B8");
+                    _mapArcTipDot.Opacity = tipAlpha;
+                    Canvas.SetLeft(_mapArcTipDot, pCur.X - 2.5);
+                    Canvas.SetTop(_mapArcTipDot, pCur.Y - 2.5);
+                }
             }
             else
             {
                 if (_mapArcPath != null) _mapArcPath.Visibility = Visibility.Collapsed;
                 if (_mapArcGlowPath != null) _mapArcGlowPath.Visibility = Visibility.Collapsed;
+                if (_mapArcTipHalo != null) _mapArcTipHalo.Opacity = 0.0;
+                if (_mapArcTipDot != null) _mapArcTipDot.Opacity = 0.0;
             }
 
             if (_mapOriginHalo != null)
@@ -3148,6 +3295,41 @@ namespace UnityMeshVPNApp
                 _mapDestDot.Opacity = destFade;
                 Canvas.SetLeft(_mapDestDot, pDest.X - 3.6);
                 Canvas.SetTop(_mapDestDot, pDest.Y - 3.6);
+            }
+
+            if (_mapDestRipple != null)
+            {
+                if (_mapRippleActive && _mapRippleOnDest)
+                {
+                    double rp = EaseOutQuint(_mapRippleProgress);
+                    double dia = Lerp(8.0, 28.0, rp);
+                    _mapDestRipple.Width = dia;
+                    _mapDestRipple.Height = dia;
+                    _mapDestRipple.Opacity = 0.58 * (1.0 - _mapRippleProgress) * destFade;
+                    Canvas.SetLeft(_mapDestRipple, pDest.X - dia * 0.5);
+                    Canvas.SetTop(_mapDestRipple, pDest.Y - dia * 0.5);
+                }
+                else
+                {
+                    _mapDestRipple.Opacity = 0.0;
+                }
+            }
+            if (_mapOriginRipple != null)
+            {
+                if (_mapRippleActive && !_mapRippleOnDest)
+                {
+                    double rp = EaseOutQuint(_mapRippleProgress);
+                    double dia = Lerp(7.0, 24.0, rp);
+                    _mapOriginRipple.Width = dia;
+                    _mapOriginRipple.Height = dia;
+                    _mapOriginRipple.Opacity = 0.45 * (1.0 - _mapRippleProgress);
+                    Canvas.SetLeft(_mapOriginRipple, pOrig.X - dia * 0.5);
+                    Canvas.SetTop(_mapOriginRipple, pOrig.Y - dia * 0.5);
+                }
+                else
+                {
+                    _mapOriginRipple.Opacity = 0.0;
+                }
             }
 
             if (_mapOriginLabel != null)
@@ -3656,11 +3838,21 @@ namespace UnityMeshVPNApp
             _mapCanvas.HorizontalAlignment = WpfHorizontalAlignment.Stretch;
             _mapCanvas.VerticalAlignment = VerticalAlignment.Stretch;
             _mapCanvas.ClipToBounds = true;
-            _mapCanvas.SizeChanged += delegate { RenderRouteMap(); };
+            _mapCanvas.SizeChanged += delegate { _mapWorldGeomDirty = true; RenderRouteMap(); };
+
+            _mapWorldScale = new ScaleTransform(1.0, 1.0);
+            _mapWorldTranslate = new TranslateTransform(0.0, 0.0);
+            TransformGroup worldTxGroup = new TransformGroup();
+            worldTxGroup.Children.Add(_mapWorldScale);
+            worldTxGroup.Children.Add(_mapWorldTranslate);
+
+            _mapWorldLayer = new Canvas();
+            _mapWorldLayer.IsHitTestVisible = false;
+            _mapWorldLayer.RenderTransform = worldTxGroup;
 
             _mapGridPath = new WpfPath();
-            _mapGridPath.Stroke = BrushFromHex("#1B1E23");
-            _mapGridPath.StrokeThickness = 0.6;
+            _mapGridPath.Stroke = BrushFromHex("#1A1D22");
+            _mapGridPath.StrokeThickness = 0.55;
             _mapGridPath.IsHitTestVisible = false;
 
             _mapLandPath = new WpfPath();
@@ -3677,6 +3869,10 @@ namespace UnityMeshVPNApp
             _mapSeaCutoutPath.StrokeLineJoin = PenLineJoin.Round;
             _mapSeaCutoutPath.IsHitTestVisible = false;
 
+            _mapWorldLayer.Children.Add(_mapGridPath);
+            _mapWorldLayer.Children.Add(_mapLandPath);
+            _mapWorldLayer.Children.Add(_mapSeaCutoutPath);
+
             _mapArcGlowPath = new WpfPath();
             _mapArcGlowPath.Stroke = BrushFromHex("#287C9E89");
             _mapArcGlowPath.StrokeThickness = 5.0;
@@ -3691,6 +3887,34 @@ namespace UnityMeshVPNApp
             _mapArcPath.StrokeStartLineCap = PenLineCap.Round;
             _mapArcPath.StrokeEndLineCap = PenLineCap.Round;
             _mapArcPath.IsHitTestVisible = false;
+
+            _mapArcTipHalo = new Ellipse();
+            _mapArcTipHalo.Width = 14;
+            _mapArcTipHalo.Height = 14;
+            _mapArcTipHalo.Opacity = 0.0;
+            _mapArcTipHalo.IsHitTestVisible = false;
+
+            _mapArcTipDot = new Ellipse();
+            _mapArcTipDot.Width = 5;
+            _mapArcTipDot.Height = 5;
+            _mapArcTipDot.Opacity = 0.0;
+            _mapArcTipDot.IsHitTestVisible = false;
+
+            _mapOriginRipple = new Ellipse();
+            _mapOriginRipple.Width = 16;
+            _mapOriginRipple.Height = 16;
+            _mapOriginRipple.Stroke = BrushFromHex("#DEDAD2");
+            _mapOriginRipple.StrokeThickness = 1.25;
+            _mapOriginRipple.Opacity = 0.0;
+            _mapOriginRipple.IsHitTestVisible = false;
+
+            _mapDestRipple = new Ellipse();
+            _mapDestRipple.Width = 18;
+            _mapDestRipple.Height = 18;
+            _mapDestRipple.Stroke = BrushFromHex("#7C9E89");
+            _mapDestRipple.StrokeThickness = 1.4;
+            _mapDestRipple.Opacity = 0.0;
+            _mapDestRipple.IsHitTestVisible = false;
 
             _mapDestHalo = new Ellipse();
             _mapDestHalo.Width = 17;
@@ -3730,11 +3954,13 @@ namespace UnityMeshVPNApp
             _mapDestLabel.FontWeight = FontWeights.SemiBold;
             _mapDestLabel.IsHitTestVisible = false;
 
-            _mapCanvas.Children.Add(_mapGridPath);
-            _mapCanvas.Children.Add(_mapLandPath);
-            _mapCanvas.Children.Add(_mapSeaCutoutPath);
+            _mapCanvas.Children.Add(_mapWorldLayer);
             _mapCanvas.Children.Add(_mapArcGlowPath);
             _mapCanvas.Children.Add(_mapArcPath);
+            _mapCanvas.Children.Add(_mapArcTipHalo);
+            _mapCanvas.Children.Add(_mapArcTipDot);
+            _mapCanvas.Children.Add(_mapOriginRipple);
+            _mapCanvas.Children.Add(_mapDestRipple);
             _mapCanvas.Children.Add(_mapOriginHalo);
             _mapCanvas.Children.Add(_mapDestHalo);
             _mapCanvas.Children.Add(_mapOriginDot);
@@ -4639,6 +4865,7 @@ namespace UnityMeshVPNApp
         private void SetHeroVisualTheme(string mode, string powerTip, string shieldHex, string iconStrokeHex,
             string dotHex, string ringBgHex, string ringBdHex)
         {
+            string prevMode = _mapVisualMode;
             _mapVisualMode = (mode == "transition_on" || mode == "transition_off") ? "transition" : mode;
             if (_powerButton != null) _powerButton.ToolTip = powerTip;
             if (_titleShield != null) _titleShield.Fill = BrushFromHex(shieldHex);
@@ -4660,7 +4887,8 @@ namespace UnityMeshVPNApp
             }
 
             bool showRoute = (mode == "on" || mode == "starting" || mode == "transition_on");
-            StartMapCameraTransition(showRoute, animate);
+            bool triggerLockRipple = (mode == "on" && prevMode == "transition");
+            StartMapCameraTransition(showRoute, animate, triggerLockRipple);
         }
 
         private void SetHeroDotPulse(bool active)
@@ -6112,7 +6340,9 @@ namespace UnityMeshVPNApp
         private void CleanupTray()
         {
             _allowClose = true;
-            if (_mapAnimTimer != null) _mapAnimTimer.Stop();
+            _mapAnimActive = false;
+            _mapRippleActive = false;
+            HookMapRendering(false);
             if (_hotkeyHwnd != IntPtr.Zero)
             {
                 try { if (_hotkeyRegistered) UnregisterHotKey(_hotkeyHwnd, HOTKEY_TOGGLE_ID); } catch { }
