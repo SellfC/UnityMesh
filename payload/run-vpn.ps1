@@ -428,31 +428,37 @@ function Test-IsRuNode([string]$name, [string]$hostStr) {
 function Detect-NodeCountry([string]$name, [bool]$isRu) {
     if ($isRu) { return "RU" }
     $n = if ($name) { $name } else { "" }
-    $flagPairs = @(
-        @{ e = ([char]::ConvertFromUtf32(0x1F1F3) + [char]::ConvertFromUtf32(0x1F1F1)); c = "NL" },
-        @{ e = ([char]::ConvertFromUtf32(0x1F1E9) + [char]::ConvertFromUtf32(0x1F1EA)); c = "DE" },
-        @{ e = ([char]::ConvertFromUtf32(0x1F1F5) + [char]::ConvertFromUtf32(0x1F1F1)); c = "PL" },
-        @{ e = ([char]::ConvertFromUtf32(0x1F1EB) + [char]::ConvertFromUtf32(0x1F1EE)); c = "FI" },
-        @{ e = ([char]::ConvertFromUtf32(0x1F1FA) + [char]::ConvertFromUtf32(0x1F1F8)); c = "US" },
-        @{ e = ([char]::ConvertFromUtf32(0x1F1EC) + [char]::ConvertFromUtf32(0x1F1E7)); c = "GB" },
-        @{ e = ([char]::ConvertFromUtf32(0x1F1EB) + [char]::ConvertFromUtf32(0x1F1F7)); c = "FR" },
-        @{ e = ([char]::ConvertFromUtf32(0x1F1F8) + [char]::ConvertFromUtf32(0x1F1EA)); c = "SE" },
-        @{ e = ([char]::ConvertFromUtf32(0x1F1F9) + [char]::ConvertFromUtf32(0x1F1F7)); c = "TR" },
-        @{ e = ([char]::ConvertFromUtf32(0x1F1E8) + [char]::ConvertFromUtf32(0x1F1ED)); c = "CH" },
-        @{ e = ([char]::ConvertFromUtf32(0x1F1E6) + [char]::ConvertFromUtf32(0x1F1F9)); c = "AT" },
-        @{ e = ([char]::ConvertFromUtf32(0x1F1EA) + [char]::ConvertFromUtf32(0x1F1FA)); c = "EU" },
-        @{ e = ([char]::ConvertFromUtf32(0x1F1EF) + [char]::ConvertFromUtf32(0x1F1F5)); c = "JP" },
-        @{ e = ([char]::ConvertFromUtf32(0x1F1F8) + [char]::ConvertFromUtf32(0x1F1EC)); c = "SG" }
-    )
-    foreach ($fp in $flagPairs) {
-        if ($n.Contains($fp.e)) { return $fp.c }
+    # Decode any UTF-16 Regional Indicator flag pair (U+1F1E6..U+1F1FF -> A..Z)
+    for ($i = 0; $i -le ($n.Length - 4); $i++) {
+        if ([int][char]$n[$i] -eq 0xD83C -and [int][char]$n[$i + 2] -eq 0xD83C) {
+            $l1 = [int][char]$n[$i + 1]
+            $l2 = [int][char]$n[$i + 3]
+            if ($l1 -ge 0xDDE6 -and $l1 -le 0xDDFF -and $l2 -ge 0xDDE6 -and $l2 -le 0xDDFF) {
+                $c1 = [char](65 + ($l1 - 0xDDE6))
+                $c2 = [char](65 + ($l2 - 0xDDE6))
+                return ($c1 + $c2)
+            }
+        }
     }
     if ($n -match '(?i)(нидерланд|netherland|amsterdam|\bnl\b)') { return "NL" }
     if ($n -match '(?i)(герман|german|frankfurt|\bde\b)') { return "DE" }
     if ($n -match '(?i)(польш|poland|warsaw|\bpl\b)') { return "PL" }
     if ($n -match '(?i)(финлянд|finland|helsinki|\bfi\b)') { return "FI" }
-    if ($n -match '(?i)(сша|usa|united states|\bus\b)') { return "US" }
+    if ($n -match '(?i)(швец|sweden|stockholm|\bse\b)') { return "SE" }
+    if ($n -match '(?i)(инди|india|bangalore|mumbai|\bin\b)') { return "IN" }
+    if ($n -match '(?i)(франц|france|paris|\bfr\b)') { return "FR" }
     if ($n -match '(?i)(великобр|london|\buk\b|\bgb\b)') { return "GB" }
+    if ($n -match '(?i)(сша|usa|united states|\bus\b)') { return "US" }
+    if ($n -match '(?i)(сингапур|singapore|\bsg\b)') { return "SG" }
+    if ($n -match '(?i)(турц|turkey|istanbul|\btr\b)') { return "TR" }
+    if ($n -match '(?i)(казах|kazakh|almaty|\bkz\b)') { return "KZ" }
+    if ($n -match '(?i)(украин|ukraine|\bua\b)') { return "UA" }
+    if ($n -match '(?i)(швейцар|switzerland|zurich|\bch\b)') { return "CH" }
+    if ($n -match '(?i)(австр|austria|vienna|\bat\b)') { return "AT" }
+    if ($n -match '(?i)(эстон|estonia|tallinn|\bee\b)') { return "EE" }
+    if ($n -match '(?i)(латв|latvia|riga|\blv\b)') { return "LV" }
+    if ($n -match '(?i)(литв|lithuania|vilnius|\blt\b)') { return "LT" }
+    if ($n -match '(?i)(чех|czech|prague|\bcz\b)') { return "CZ" }
     if ($n -match '(?i)(евро|euro|\beu\b)') { return "EU" }
     return "WW"
 }
@@ -3007,8 +3013,9 @@ function Start-Hy2Relay($prof) {
     return $p
 }
 
-function Test-ProxyPayload36K([string]$proxyUrl, [int]$timeoutMs = 4500) {
-    foreach ($pUrl in @($script:probe36kPrimaryUrl, $script:probe36kFallbackUrl)) {
+function Test-ProxyPayload36K([string]$proxyUrl, [int]$timeoutMs = 4500, [bool]$preferGlobal = $false) {
+    $urls = if ($preferGlobal) { @($script:probe36kFallbackUrl, $script:probe36kPrimaryUrl) } else { @($script:probe36kPrimaryUrl, $script:probe36kFallbackUrl) }
+    foreach ($pUrl in $urls) {
         $resp = $null
         $stream = $null
         try {
@@ -3298,7 +3305,8 @@ function Test-ProfileLive($prof) {
                     $sw.Stop()
                     if ($null -ne $resp) {
                         $resp.Close()
-                        if (Test-ProxyPayload36K "http://127.0.0.1:$probePort" 4500) {
+                        $preferGlob = ($prof.is_sub -eq $true)
+                        if (Test-ProxyPayload36K "http://127.0.0.1:$probePort" 5000 $preferGlob) {
                             $ok = $true
                             $script:lastLiveProbeRttMs = [int][Math]::Max(1, $sw.ElapsedMilliseconds)
                         } else {
@@ -3422,13 +3430,15 @@ function Select-FastestProfileParallel([array]$candidates, [int]$timeoutMs = 550
                 if ($null -eq $s.req) {
                     if (Test-PortListening $s.port) {
                         try {
-                            $req = [System.Net.HttpWebRequest]::Create($script:probe36kPrimaryUrl)
+                            $probeTargetUrl = if ($s.prof.is_sub -eq $true) { $script:probe36kFallbackUrl } else { $script:probe36kPrimaryUrl }
+                            $reqTimeoutMs = if ($s.prof.is_sub -eq $true) { 5500 } else { 4500 }
+                            $req = [System.Net.HttpWebRequest]::Create($probeTargetUrl)
                             $req.Method = "GET"
                             $req.Proxy = New-Object System.Net.WebProxy("http://127.0.0.1:$($s.port)")
                             $req.KeepAlive = $false
                             $req.AllowAutoRedirect = $false
-                            $req.Timeout = 4500
-                            $req.ReadWriteTimeout = 4500
+                            $req.Timeout = $reqTimeoutMs
+                            $req.ReadWriteTimeout = $reqTimeoutMs
                             $s.req = $req
                             $s.reqAt = Get-Date
                             $s.iar = $req.BeginGetResponse($null, $null)
@@ -3739,6 +3749,8 @@ function Select-DiverseSubCandidates([array]$activePool, [int]$maxCount = 10) {
     $seenIds = @{}
     if (-not $activePool -or $activePool.Count -eq 0) { return $cands }
 
+    $euFastCountries = @("NL","DE","FI","SE","PL","EE","LV","LT","CZ","AT","CH","FR","GB","NO","DK","EU")
+
     # 1. Proven fast performers from prior 36KB probes (up to 2)
     $proven = @($activePool | Where-Object {
         $null -ne $script:profileQuality -and
@@ -3755,16 +3767,19 @@ function Select-DiverseSubCandidates([array]$activePool, [int]$maxCount = 10) {
         }
     }
 
-    # 2. Direct non-bridge nodes with country diversity (max 2 per country on first pass, up to 4 total)
-    $direct = @($activePool | Where-Object {
-        [int]$_.rtt_ms -gt 0 -and $_.network -ne "hy2_udp" -and (-not (Test-IsBridgeNode $_))
-    } | Sort-Object { [int]$_.rtt_ms })
+    # 2. Direct EU low-ping nodes (non-bridge, preferring vless/trojan reality/xhttp/tcp; max 2 per country, up to 5)
+    $directEu = @($activePool | Where-Object {
+        [int]$_.rtt_ms -gt 0 -and $_.network -ne "hy2_udp" -and (-not (Test-IsBridgeNode $_)) -and ($euFastCountries -contains [string]$_.country)
+    } | Sort-Object {
+        $protoBonus = if ($_.scheme -eq "vless" -and [string]$_.uri -match '(?i)(security=reality|type=xhttp|xtls-rprx-vision)') { -30 } elseif ($_.scheme -eq "trojan") { -10 } else { 0 }
+        [int]$_.rtt_ms + $protoBonus
+    })
     $countryCnt = @{}
     $directAdded = 0
-    foreach ($dn in $direct) {
-        if ($directAdded -ge 4 -or $cands.Count -ge $maxCount) { break }
+    foreach ($dn in $directEu) {
+        if ($directAdded -ge 5 -or $cands.Count -ge $maxCount) { break }
         if ($seenIds.ContainsKey($dn.id)) { continue }
-        $cKey = if ([string]::IsNullOrWhiteSpace([string]$dn.country)) { "XX" } else { [string]$dn.country }
+        $cKey = [string]$dn.country
         $cc = if ($countryCnt.ContainsKey($cKey)) { [int]$countryCnt[$cKey] } else { 0 }
         if ($cc -lt 2) {
             [void]$cands.Add($dn)
@@ -3774,8 +3789,12 @@ function Select-DiverseSubCandidates([array]$activePool, [int]$maxCount = 10) {
         }
     }
 
-    # 3. Hysteria2 UDP nodes (up to 2)
-    $hy2 = @($activePool | Where-Object { $_.network -eq "hy2_udp" } | Sort-Object { if ([int]$_.rtt_ms -gt 0) { [int]$_.rtt_ms } else { 65 } })
+    # 3. Hysteria2 UDP nodes (preferring EU, up to 2)
+    $hy2 = @($activePool | Where-Object { $_.network -eq "hy2_udp" } | Sort-Object {
+        $euPen = if ($euFastCountries -contains [string]$_.country) { 0 } else { 80 }
+        $baseRtt = if ([int]$_.rtt_ms -gt 0) { [int]$_.rtt_ms } else { 65 }
+        $baseRtt + $euPen
+    })
     $hy2Added = 0
     foreach ($hn in $hy2) {
         if ($hy2Added -ge 2 -or $cands.Count -ge $maxCount) { break }
@@ -3786,8 +3805,13 @@ function Select-DiverseSubCandidates([array]$activePool, [int]$maxCount = 10) {
         }
     }
 
-    # 4. Bridge/Relay nodes as anti-DPI fallback (up to 2)
-    $bridges = @($activePool | Where-Object { [int]$_.rtt_ms -gt 0 -and (Test-IsBridgeNode $_) } | Sort-Object { [int]$_.rtt_ms })
+    # 4. EU Bridge/Relay nodes as anti-DPI fallback (up to 2)
+    $bridges = @($activePool | Where-Object {
+        [int]$_.rtt_ms -gt 0 -and (Test-IsBridgeNode $_)
+    } | Sort-Object {
+        $euPen = if ($euFastCountries -contains [string]$_.country) { 0 } else { 120 }
+        [int]$_.rtt_ms + $euPen
+    })
     $brAdded = 0
     foreach ($bn in $bridges) {
         if ($brAdded -ge 2 -or $cands.Count -ge $maxCount) { break }
@@ -3798,8 +3822,11 @@ function Select-DiverseSubCandidates([array]$activePool, [int]$maxCount = 10) {
         }
     }
 
-    # 5. Backfill remaining slots with fastest reachable direct/bridge nodes, then full fallback
-    $allReach = @($activePool | Where-Object { [int]$_.rtt_ms -gt 0 } | Sort-Object { [int]$_.rtt_ms })
+    # 5. Backfill remaining slots: EU direct first, then any reachable node, then full fallback
+    $allReach = @($activePool | Where-Object { [int]$_.rtt_ms -gt 0 } | Sort-Object {
+        $euPen = if ($euFastCountries -contains [string]$_.country) { 0 } else { 150 }
+        [int]$_.rtt_ms + $euPen
+    })
     foreach ($rn in $allReach) {
         if ($cands.Count -ge $maxCount) { break }
         if (-not $seenIds.ContainsKey($rn.id)) {
@@ -3828,15 +3855,25 @@ function Select-WorkingSubAutoProfile([string]$subId, [string]$reason, [string]$
     }
     if ($activePool.Count -eq 0) { return $false }
 
-    $null = Test-NodesTcpFast $activePool 1200
-    $cands = Select-DiverseSubCandidates $activePool 10
+    $null = Test-NodesTcpFast @($activePool) 1300
+    $cands = @(Select-DiverseSubCandidates @($activePool) 10)
     if ($cands.Count -eq 0) { return $false }
-    $win = Select-FastestProfileParallel $cands.ToArray() 6000
+    $win = Select-FastestProfileParallel @($cands) 7500
+    if ($null -eq $win -or $null -eq $win.prof) {
+        $seenWave1 = @{}
+        foreach ($c in $cands) { $seenWave1[$c.id] = $true }
+        $wave2 = @($activePool | Where-Object { (-not $seenWave1.ContainsKey($_.id)) -and [int]$_.rtt_ms -gt 0 } | Sort-Object { [int]$_.rtt_ms } | Select-Object -First 8)
+        if ($wave2.Count -gt 0) {
+            Write-DaemonLog "Subscription auto-select wave 1 had no winner; trying wave 2 ($($wave2.Count) fallback nodes)"
+            $win = Select-FastestProfileParallel @($wave2) 7500
+        }
+    }
     if ($null -ne $win -and $null -ne $win.prof) {
         $script:lastProbeRttMs = [int]$win.rtt
         Clear-ProfilePenalty $win.prof.id
         $script:profileStableSince = Get-Date
         $script:state.active_profile = $win.prof.id
+        if ($win.prof.host) { $script:vpnServerHost = [string]$win.prof.host }
         Save-State
         Write-DaemonLog "Selected smartest subscription node ($($win.prof.id), $($win.rtt)ms, score=$($win.score)): $reason"
         return $true
@@ -4035,10 +4072,10 @@ function Try-SwitchToFasterProfile([int]$currentRtt) {
         if ($null -eq $sub -or $null -eq $sub.nodes) { return $false }
         $pool = @($sub.nodes | Where-Object { $_.id -ne $cur.id -and (-not (Test-ProfilePenalized $_.id)) })
         if ($pool.Count -eq 0) { return $false }
-        $null = Test-NodesTcpFast $pool 1200
-        $cands = Select-DiverseSubCandidates $pool 10
+        $null = Test-NodesTcpFast @($pool) 1200
+        $cands = @(Select-DiverseSubCandidates @($pool) 10)
         if ($cands.Count -eq 0) { return $false }
-        $raceRes = Select-FastestProfileParallel $cands.ToArray() 6000
+        $raceRes = Select-FastestProfileParallel @($cands) 7500
     } else {
         $alts = @($script:vpnProfiles | Where-Object { $_.id -ne $cur.id -and (-not (Test-ProfilePenalized $_.id)) })
         if ($alts.Count -eq 0) { return $false }
@@ -5690,6 +5727,7 @@ function Handle-ControlRequest($client) {
                     Send-HttpResponse $client 400 "Bad Request" '{"error":"invalid_profile"}'
                     return
                 }
+                $autoConnectReq = ($null -ne $payload.auto_connect -and [bool]$payload.auto_connect)
                 $script:state.preferred_profile = $reqProf
                 if ($reqProf -eq "auto") {
                     Save-State
@@ -5706,8 +5744,11 @@ function Handle-ControlRequest($client) {
                     Save-State
                     Write-DaemonLog "VPN profile mode -> $reqProf"
                     if ($script:vpnEnabled) {
-                        $null = Select-WorkingSubAutoProfile $subTargetId "switched to sub_auto" ""
-                    } else {
+                        $okSub = Select-WorkingSubAutoProfile $subTargetId "switched to sub_auto" ""
+                        if (-not $okSub) {
+                            Write-DaemonLog "WARNING: Subscription auto-select ($subTargetId) found no working node on switch."
+                        }
+                    } elseif (-not $autoConnectReq) {
                         $subObj = Get-SubscriptionById $subTargetId
                         if ($subObj -and $subObj.nodes.Count -gt 0) {
                             $script:state.active_profile = [string]$subObj.nodes[0].id
@@ -5728,12 +5769,14 @@ function Handle-ControlRequest($client) {
                             $script:state.active_profile = $reqProf
                             Save-State
                         }
-                    } else {
+                    } elseif (-not $autoConnectReq) {
                         $script:state.active_profile = $reqProf
                         Save-State
                     }
                 }
-                if ($script:vpnEnabled) {
+                if ((-not $script:vpnEnabled) -and $autoConnectReq) {
+                    Enable-Vpn
+                } elseif ($script:vpnEnabled) {
                     Reset-HealthProbe
                     $script:healthFailCount = 0
                     $script:failoverStreak = 0
@@ -6143,7 +6186,7 @@ function Handle-ControlRequest($client) {
             }
             "POST /subscriptions/refresh" {
                 $payload = Parse-JsonBody $req.body
-                $reqId = if ($null -ne $payload) { ([string]$payload.id).Trim() } else { "" }
+                $reqId = if ($null -ne $payload) { if ($payload.id) { ([string]$payload.id).Trim() } elseif ($payload.sub_id) { ([string]$payload.sub_id).Trim() } else { "" } } else { "" }
                 $sub = Get-SubscriptionById $reqId
                 if ($null -eq $sub) {
                     Send-HttpResponse $client 404 "Not Found" '{"error":"sub_not_found"}'
@@ -6165,7 +6208,7 @@ function Handle-ControlRequest($client) {
             }
             "POST /subscriptions/delete" {
                 $payload = Parse-JsonBody $req.body
-                $reqId = if ($null -ne $payload) { ([string]$payload.id).Trim() } else { "" }
+                $reqId = if ($null -ne $payload) { if ($payload.id) { ([string]$payload.id).Trim() } elseif ($payload.sub_id) { ([string]$payload.sub_id).Trim() } else { "" } } else { "" }
                 $sub = Get-SubscriptionById $reqId
                 if ($null -eq $sub) {
                     Send-HttpResponse $client 404 "Not Found" '{"error":"sub_not_found"}'
@@ -6252,7 +6295,7 @@ function Handle-ControlRequest($client) {
             }
             "POST /subscriptions/nodes/restore" {
                 $payload = Parse-JsonBody $req.body
-                $subId = if ($null -ne $payload) { ([string]$payload.sub_id).Trim() } else { "" }
+                $subId = if ($null -ne $payload) { if ($payload.sub_id) { ([string]$payload.sub_id).Trim() } elseif ($payload.id) { ([string]$payload.id).Trim() } else { "" } } else { "" }
                 $sub = Get-SubscriptionById $subId
                 if ($null -eq $sub) {
                     Send-HttpResponse $client 404 "Not Found" '{"error":"sub_not_found"}'
@@ -6268,13 +6311,13 @@ function Handle-ControlRequest($client) {
             }
             "POST /subscriptions/probe" {
                 $payload = Parse-JsonBody $req.body
-                $subId = if ($null -ne $payload) { ([string]$payload.sub_id).Trim() } else { "" }
+                $subId = if ($null -ne $payload) { if ($payload.sub_id) { ([string]$payload.sub_id).Trim() } elseif ($payload.id) { ([string]$payload.id).Trim() } else { "" } } else { "" }
                 $sub = Get-SubscriptionById $subId
                 if ($null -eq $sub) {
                     Send-HttpResponse $client 404 "Not Found" '{"error":"sub_not_found"}'
                     return
                 }
-                $null = Test-NodesTcpFast $sub.nodes.ToArray() 1500
+                $null = Test-NodesTcpFast @($sub.nodes) 1800
                 Write-DaemonLog "Probed subscription id=$subId nodes=$($sub.nodes.Count)"
                 Send-HttpResponse $client 200 "OK" (Get-SubscriptionsJson)
             }

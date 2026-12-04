@@ -2573,7 +2573,7 @@ namespace UnityMeshVPNApp
         {
             SubscriptionItem cur = GetCurrentSub();
             if (cur == null) return;
-            RunSubsApi("POST", "/subscriptions/probe", "{\"id\":\"" + MainWindow.EscapeJson(cur.Id) + "\"}", "Замеряем задержку до серверов...", "Пинг серверов обновлён");
+            RunSubsApi("POST", "/subscriptions/probe", "{\"sub_id\":\"" + MainWindow.EscapeJson(cur.Id) + "\"}", "Замеряем задержку до серверов...", "Пинг серверов обновлён");
         }
 
         private void DeleteActiveSub()
@@ -2631,10 +2631,10 @@ namespace UnityMeshVPNApp
         {
             if (_busy || _apiCall == null) return;
             SetBusy(true, waitMsg, "#C2A679");
-            string body = "{\"profile\":\"" + MainWindow.EscapeJson(profileId) + "\"}";
+            string body = "{\"profile\":\"" + MainWindow.EscapeJson(profileId) + "\",\"auto_connect\":true}";
             Task.Factory.StartNew(delegate()
             {
-                return _apiCall("POST", "/config/profile", body, 30000);
+                return _apiCall("POST", "/config/profile", body, 35000);
             }).ContinueWith(delegate(Task<string> t)
             {
                 this.Dispatcher.BeginInvoke(new Action(delegate()
@@ -2648,13 +2648,35 @@ namespace UnityMeshVPNApp
                         DaemonStatus ds = MainWindow.ParseStatusJsonPublic(raw);
                         if (ds != null && ds.Online) _activeProfileId = ds.ActiveProfile ?? "";
                         RebuildNodesList();
-                        _statusLabel.Text = okMsg;
-                        _statusLabel.Foreground = MainWindow.BrushFromHex("#A8C4B2");
+                        string finalMsg = okMsg;
+                        string msgHex = "#A8C4B2";
+                        if (ds != null && ds.Online)
+                        {
+                            if (profileId.StartsWith("sub_auto_", StringComparison.Ordinal))
+                            {
+                                if (!string.IsNullOrEmpty(ds.ActiveProfile) && ds.ActiveProfile.StartsWith("sub_", StringComparison.Ordinal))
+                                {
+                                    finalMsg = "Автоподбор подключил: " + (string.IsNullOrEmpty(ds.ActiveProfileLabel) ? ds.ActiveProfile : ds.ActiveProfileLabel);
+                                }
+                                else
+                                {
+                                    finalMsg = "Серверы подписки не ответили \u2014 активен встроенный канал";
+                                    msgHex = "#D8C3A0";
+                                }
+                            }
+                            else if (!string.IsNullOrEmpty(ds.ActiveProfile) && ds.ActiveProfile != profileId)
+                            {
+                                finalMsg = "Сервер не ответил \u2014 подключён: " + (string.IsNullOrEmpty(ds.ActiveProfileLabel) ? ds.ActiveProfile : ds.ActiveProfileLabel);
+                                msgHex = "#D8C3A0";
+                            }
+                        }
+                        _statusLabel.Text = finalMsg;
+                        _statusLabel.Foreground = MainWindow.BrushFromHex(msgHex);
                         if (_onProfileActivated != null) _onProfileActivated();
                     }
                     else
                     {
-                        _statusLabel.Text = "Не удалось переключить сервер";
+                        _statusLabel.Text = "Не удалось переключить сервер (превышен таймаут)";
                         _statusLabel.Foreground = MainWindow.BrushFromHex("#D4A19C");
                     }
                 }));
@@ -3767,7 +3789,7 @@ namespace UnityMeshVPNApp
 
         private static readonly double[][,] _coastLandRings = new double[][,]
         {
-            // Eurasia + Scandinavia + Finland continuous mainland coastline (lat, lon)
+            // 1. Full Eurasia mainland (Western Europe, Scandinavia, Siberia, East Asia, Indochina, India, Arabia, Mediterranean)
             new double[,]
             {
                 { 43.5, -5.0 }, { 45.5, -1.2 }, { 48.4, -4.5 }, { 50.0, 1.5 }, { 51.2, 3.0 }, { 53.2, 4.9 }, { 53.6, 8.6 },
@@ -3780,29 +3802,136 @@ namespace UnityMeshVPNApp
                 { 59.0, 5.6 }, { 60.4, 5.3 }, { 62.5, 6.2 }, { 64.0, 10.0 }, { 67.3, 14.4 }, { 69.6, 18.9 }, { 71.1, 25.8 },
                 { 70.4, 31.1 }, { 69.1, 33.4 }, { 69.0, 36.5 }, { 67.2, 41.2 }, { 66.1, 38.0 }, { 66.7, 33.0 }, { 65.2, 34.7 },
                 { 64.0, 38.0 }, { 64.7, 40.5 }, { 66.0, 39.8 }, { 67.9, 44.2 }, { 66.8, 44.5 }, { 67.6, 48.0 }, { 68.9, 53.0 },
-                { 69.7, 60.5 }, { 72.8, 70.0 }, { 73.5, 105.0 }, { 72.0, 145.0 },
-                { 33.0, 145.0 }, { 34.0, 55.0 }, { 35.5, 36.0 }, { 36.5, 34.0 }, { 36.8, 27.3 }, { 40.1, 26.4 },
-                { 40.9, 25.0 }, { 37.9, 23.7 }, { 36.8, 22.5 }, { 39.6, 20.1 }, { 43.5, 16.4 }, { 45.6, 13.8 },
-                { 41.1, 16.9 }, { 38.0, 15.6 }, { 41.9, 12.5 }, { 44.4, 8.9 }, { 43.3, 5.4 }, { 41.4, 2.2 },
-                { 36.1, -5.3 }, { 38.7, -9.4 }
+                { 69.7, 60.5 }, { 72.8, 70.0 }, { 73.5, 85.0 }, { 77.5, 104.0 }, { 73.5, 125.0 }, { 71.0, 150.0 }, { 68.8, 172.0 },
+                { 64.5, 172.0 }, { 60.0, 165.0 }, { 51.0, 156.7 }, { 61.5, 162.0 }, { 59.5, 143.0 }, { 54.0, 138.0 },
+                { 43.0, 132.0 }, { 38.0, 128.5 }, { 35.1, 129.0 }, { 35.0, 126.5 }, { 39.5, 124.0 }, { 37.5, 122.0 },
+                { 31.2, 121.9 }, { 23.0, 116.5 }, { 21.5, 108.5 }, { 16.0, 108.2 }, { 8.6, 105.0 }, { 13.5, 100.5 },
+                { 1.3, 103.8 }, { 6.5, 100.0 }, { 16.5, 97.6 }, { 16.0, 94.3 }, { 22.3, 91.8 }, { 21.6, 89.0 },
+                { 16.5, 82.2 }, { 13.0, 80.3 }, { 8.1, 77.5 }, { 15.4, 73.8 }, { 19.1, 72.8 }, { 21.5, 72.2 },
+                { 20.7, 70.4 }, { 23.0, 68.9 }, { 24.8, 67.0 }, { 25.4, 57.5 }, { 27.1, 56.3 }, { 30.0, 48.5 },
+                { 25.3, 51.5 }, { 25.2, 55.3 }, { 22.5, 59.8 }, { 17.0, 54.1 }, { 12.6, 43.5 }, { 21.5, 39.1 },
+                { 29.5, 34.9 }, { 28.0, 33.7 }, { 31.2, 32.5 }, { 33.9, 35.5 }, { 36.8, 35.8 }, { 36.5, 34.0 },
+                { 36.8, 27.3 }, { 40.1, 26.4 }, { 40.9, 25.0 }, { 37.9, 23.7 }, { 36.8, 22.5 }, { 39.6, 20.1 },
+                { 43.5, 16.4 }, { 45.6, 13.8 }, { 41.1, 16.9 }, { 38.0, 15.6 }, { 41.9, 12.5 }, { 44.4, 8.9 },
+                { 43.3, 5.4 }, { 41.4, 2.2 }, { 36.1, -5.3 }, { 38.7, -9.4 }
             },
-            // Great Britain
+            // 2. Africa mainland
+            new double[,]
+            {
+                { 35.8, -5.8 }, { 36.8, 3.0 }, { 37.3, 9.8 }, { 33.9, 10.8 }, { 31.2, 20.0 }, { 31.2, 32.3 },
+                { 27.5, 34.0 }, { 19.6, 37.2 }, { 15.6, 39.5 }, { 12.6, 43.3 }, { 11.8, 51.3 }, { 2.0, 45.3 },
+                { -4.0, 39.7 }, { -11.0, 40.5 }, { -19.8, 35.0 }, { -26.0, 32.6 }, { -34.0, 25.6 }, { -34.8, 20.0 },
+                { -33.9, 18.4 }, { -22.9, 14.5 }, { -12.5, 13.4 }, { -5.8, 12.2 }, { 4.0, 9.5 }, { 6.4, 3.4 },
+                { 4.8, -7.5 }, { 8.5, -13.2 }, { 14.7, -17.4 }, { 21.0, -17.0 }, { 30.4, -9.6 }, { 34.0, -6.8 }
+            },
+            // 3. North & Central America mainland
+            new double[,]
+            {
+                { 66.0, -168.0 }, { 71.3, -156.8 }, { 70.0, -130.0 }, { 68.5, -95.0 }, { 63.0, -90.0 }, { 52.0, -80.5 },
+                { 62.5, -77.5 }, { 59.0, -64.0 }, { 52.0, -55.6 }, { 46.5, -60.5 }, { 44.6, -63.6 }, { 41.7, -70.0 },
+                { 40.7, -74.0 }, { 35.2, -75.5 }, { 30.3, -81.4 }, { 25.2, -80.3 }, { 27.8, -82.8 }, { 30.0, -88.0 },
+                { 29.0, -94.8 }, { 22.0, -97.7 }, { 19.2, -96.1 }, { 21.4, -87.0 }, { 16.0, -88.5 }, { 15.0, -83.2 },
+                { 9.0, -79.5 }, { 7.5, -80.5 }, { 14.0, -91.5 }, { 16.8, -99.9 }, { 23.2, -106.4 }, { 31.5, -114.5 },
+                { 23.0, -110.0 }, { 32.5, -117.1 }, { 37.8, -122.4 }, { 48.4, -124.7 }, { 55.0, -133.0 }, { 60.5, -149.5 },
+                { 54.5, -163.0 }, { 60.0, -166.0 }
+            },
+            // 4. South America mainland
+            new double[,]
+            {
+                { 11.0, -74.8 }, { 12.2, -71.5 }, { 10.5, -62.0 }, { 5.0, -52.5 }, { 0.5, -49.0 }, { -3.7, -38.5 },
+                { -6.0, -35.0 }, { -13.0, -38.5 }, { -23.0, -43.2 }, { -33.7, -53.4 }, { -35.0, -57.0 }, { -42.5, -64.0 },
+                { -52.0, -68.5 }, { -55.0, -67.0 }, { -52.5, -75.0 }, { -42.0, -74.0 }, { -33.0, -71.6 }, { -18.5, -70.4 },
+                { -12.0, -77.1 }, { -4.5, -81.3 }, { -1.5, -80.8 }, { 5.0, -77.5 }, { 8.5, -77.3 }
+            },
+            // 5. Australia mainland
+            new double[,]
+            {
+                { -12.4, 130.8 }, { -12.2, 136.8 }, { -17.0, 139.0 }, { -10.8, 142.5 }, { -19.3, 146.8 }, { -27.5, 153.5 },
+                { -33.9, 151.3 }, { -37.5, 150.0 }, { -38.5, 144.8 }, { -35.0, 138.5 }, { -32.0, 133.0 }, { -33.9, 121.9 },
+                { -34.4, 115.1 }, { -32.0, 115.8 }, { -22.0, 114.1 }, { -18.0, 122.2 }
+            },
+            // 6. Greenland
+            new double[,]
+            {
+                { 60.0, -44.0 }, { 65.5, -37.5 }, { 72.0, -22.0 }, { 81.5, -18.0 }, { 82.8, -35.0 }, { 78.0, -68.0 },
+                { 73.0, -56.0 }, { 64.2, -51.7 }
+            },
+            // 7. Great Britain
             new double[,]
             {
                 { 50.1, -5.5 }, { 51.4, -3.2 }, { 52.8, -4.1 }, { 54.5, -3.5 }, { 56.0, -4.8 }, { 58.6, -3.1 },
                 { 57.6, -1.8 }, { 56.0, -2.7 }, { 54.5, -0.8 }, { 52.7, 1.7 }, { 51.1, 1.4 }, { 50.6, -1.8 }
             },
-            // Ireland
+            // 8. Ireland
             new double[,]
             {
                 { 51.6, -9.5 }, { 53.2, -9.8 }, { 55.2, -7.4 }, { 54.6, -5.6 }, { 52.2, -6.4 }
             },
-            // Zealand (Denmark island)
+            // 9. Iceland
+            new double[,]
+            {
+                { 63.4, -19.0 }, { 64.2, -22.5 }, { 66.2, -23.0 }, { 66.3, -15.0 }, { 64.5, -14.0 }
+            },
+            // 10. Japan (main islands chain)
+            new double[,]
+            {
+                { 31.4, 130.5 }, { 33.8, 130.2 }, { 35.5, 135.5 }, { 38.5, 139.5 }, { 43.4, 141.3 }, { 45.4, 141.9 },
+                { 43.2, 145.6 }, { 41.3, 141.4 }, { 38.3, 141.5 }, { 35.6, 140.8 }, { 34.4, 136.9 }, { 32.8, 132.8 }
+            },
+            // 11. Madagascar
+            new double[,]
+            {
+                { -12.0, 49.3 }, { -15.5, 50.4 }, { -24.5, 47.2 }, { -25.5, 45.2 }, { -20.3, 44.3 }, { -15.7, 46.3 }
+            },
+            // 12. Sri Lanka
+            new double[,]
+            {
+                { 9.7, 80.1 }, { 8.0, 81.6 }, { 6.0, 80.5 }, { 7.2, 79.8 }
+            },
+            // 13. Sumatra
+            new double[,]
+            {
+                { 5.5, 95.3 }, { 3.5, 99.0 }, { -1.0, 104.2 }, { -5.9, 105.9 }, { -5.5, 104.5 }, { 1.5, 98.0 }
+            },
+            // 14. Java
+            new double[,]
+            {
+                { -6.0, 105.9 }, { -6.9, 112.8 }, { -8.5, 114.4 }, { -8.2, 111.0 }, { -7.0, 106.5 }
+            },
+            // 15. Borneo
+            new double[,]
+            {
+                { 6.9, 117.0 }, { 5.2, 119.0 }, { -3.5, 116.2 }, { -3.4, 111.0 }, { 1.5, 109.2 }, { 4.2, 113.8 }
+            },
+            // 16. Papua New Guinea
+            new double[,]
+            {
+                { -1.5, 131.0 }, { -2.5, 141.0 }, { -6.5, 147.5 }, { -10.5, 150.5 }, { -8.5, 143.0 }, { -4.5, 135.5 }
+            },
+            // 17. New Zealand
+            new double[,]
+            {
+                { -34.5, 172.7 }, { -37.7, 178.5 }, { -41.3, 175.2 }, { -46.5, 168.0 }, { -43.0, 170.5 }, { -38.5, 174.5 }
+            },
+            // 18. Taiwan & Philippines Luzon
+            new double[,]
+            {
+                { 25.3, 121.6 }, { 22.0, 120.8 }, { 23.0, 120.1 }, { 24.8, 121.0 }
+            },
+            new double[,]
+            {
+                { 18.5, 121.2 }, { 14.0, 123.8 }, { 12.8, 123.5 }, { 14.6, 120.4 }, { 17.5, 120.4 }
+            },
+            // 19. Cuba
+            new double[,]
+            {
+                { 21.8, -84.9 }, { 23.2, -81.0 }, { 20.2, -74.2 }, { 19.9, -77.5 }, { 21.5, -82.0 }
+            },
+            // 20. Zealand & Gotland (European islands)
             new double[,]
             {
                 { 55.1, 11.4 }, { 56.0, 12.6 }, { 55.5, 12.4 }, { 55.0, 12.1 }
             },
-            // Gotland
             new double[,]
             {
                 { 57.0, 18.2 }, { 57.9, 19.0 }, { 57.4, 18.8 }
@@ -3933,7 +4062,25 @@ namespace UnityMeshVPNApp
             { "Tampere", "Тампере" },
             { "Kista", "Стокгольм" },
             { "Solna", "Стокгольм" },
-            { "Bromma", "Стокгольм" }
+            { "Bromma", "Стокгольм" },
+            { "Bangalore", "Бангалор" },
+            { "Bengaluru", "Бангалор" },
+            { "Mumbai", "Мумбаи" },
+            { "Delhi", "Дели" },
+            { "New Delhi", "Дели" },
+            { "Chennai", "Ченнаи" },
+            { "Hyderabad", "Хайдарабад" },
+            { "Seoul", "Сеул" },
+            { "Hong Kong", "Гонконг" },
+            { "Bangkok", "Бангкок" },
+            { "Dubai", "Дубай" },
+            { "Sydney", "Сидней" },
+            { "Toronto", "Торонто" },
+            { "São Paulo", "Сан-Паулу" },
+            { "Sao Paulo", "Сан-Паулу" },
+            { "Kyiv", "Киев" },
+            { "Kiev", "Киев" },
+            { "Lagos", "Лагос" }
         };
 
         private static string CleanRussianCityName(string rawCity, string rawRegion)
@@ -4043,6 +4190,14 @@ namespace UnityMeshVPNApp
             if (l.Contains("норвег") || l.Contains("norway") || l.Contains("oslo") || l.Contains("осло") || l.Contains("🇳🇴")) { city = "Осло"; lat = 59.9139; lon = 10.7522; return true; }
             if (l.Contains("дани") || l.Contains("denmark") || l.Contains("copenhagen") || l.Contains("копенгаген") || l.Contains("🇩🇰")) { city = "Копенгаген"; lat = 55.6761; lon = 12.5683; return true; }
             if (l.Contains("ирланд") || l.Contains("ireland") || l.Contains("dublin") || l.Contains("дублин") || l.Contains("🇮🇪")) { city = "Дублин"; lat = 53.3498; lon = -6.2603; return true; }
+            if (l.Contains("инди") || l.Contains("india") || l.Contains("bangalore") || l.Contains("bengaluru") || l.Contains("бангалор") || l.Contains("mumbai") || l.Contains("мумбаи") || l.Contains("🇮🇳")) { city = "Бангалор"; lat = 12.9716; lon = 77.5946; return true; }
+            if (l.Contains("нигер") || l.Contains("nigeria") || l.Contains("lagos") || l.Contains("лагос") || l.Contains("🇳🇬")) { city = "Лагос"; lat = 6.5244; lon = 3.3792; return true; }
+            if (l.Contains("украин") || l.Contains("ukraine") || l.Contains("kyiv") || l.Contains("kiev") || l.Contains("киев") || l.Contains("🇺🇦")) { city = "Киев"; lat = 50.4501; lon = 30.5234; return true; }
+            if (l.Contains("оаэ") || l.Contains("эмират") || l.Contains("dubai") || l.Contains("дубай") || l.Contains("uae") || l.Contains("🇦🇪")) { city = "Дубай"; lat = 25.2048; lon = 55.2708; return true; }
+            if (l.Contains("коре") || l.Contains("korea") || l.Contains("seoul") || l.Contains("сеул") || l.Contains("🇰🇷")) { city = "Сеул"; lat = 37.5665; lon = 126.9780; return true; }
+            if (l.Contains("гонконг") || l.Contains("hong kong") || l.Contains("🇭🇰")) { city = "Гонконг"; lat = 22.3193; lon = 114.1694; return true; }
+            if (l.Contains("австрал") || l.Contains("australia") || l.Contains("sydney") || l.Contains("сидней") || l.Contains("🇦🇺")) { city = "Сидней"; lat = -33.8688; lon = 151.2093; return true; }
+            if (l.Contains("канад") || l.Contains("canada") || l.Contains("toronto") || l.Contains("торонто") || l.Contains("🇨🇦")) { city = "Торонто"; lat = 43.6532; lon = -79.3832; return true; }
             return false;
         }
 
@@ -5004,6 +5159,22 @@ namespace UnityMeshVPNApp
             }
         }
 
+        public void SetPreviewRouteGeo(double origLat, double origLon, string origCity, double destLat, double destLon, string destCity)
+        {
+            _originLat = origLat;
+            _originLon = origLon;
+            _originCity = origCity ?? "";
+            _destLat = destLat;
+            _destLon = destLon;
+            _destCity = destCity ?? "";
+            _hasOriginGeo = true;
+            _mapVisualMode = "on";
+            _mapCameraZoom = 1.0;
+            _mapArcProgress = 1.0;
+            _mapWorldGeomDirty = true;
+            RenderRouteMap();
+        }
+
         private void EnsureMapWorldGeometry(double w, double h)
         {
             if (!_mapWorldGeomDirty && Math.Abs(_ovW - w) < 0.5 && Math.Abs(_ovH - h) < 0.5)
@@ -5018,20 +5189,46 @@ namespace UnityMeshVPNApp
                 _mapWorldLayer.Width = w;
                 _mapWorldLayer.Height = h;
             }
-            double ovMinLon = 3.0;
-            double ovMaxLon = 55.0;
-            double ovMinLat = 40.5;
-            double ovMaxLat = 67.5;
+            bool isEuropeView = (_originLon >= -12.0 && _originLon <= 58.0 && _originLat >= 35.0 && _originLat <= 71.0 &&
+                                 _destLon >= -12.0 && _destLon <= 58.0 && _destLat >= 35.0 && _destLat <= 71.0);
+            double ovMinLon;
+            double ovMaxLon;
+            double ovMinLat;
+            double ovMaxLat;
+            if (isEuropeView)
+            {
+                ovMinLon = 3.0;
+                ovMaxLon = 55.0;
+                ovMinLat = 40.5;
+                ovMaxLat = 67.5;
 
-            double loLon = Math.Min(_originLon, _destLon) - 8.0;
-            double hiLon = Math.Max(_originLon, _destLon) + 8.0;
-            double loLat = Math.Min(_originLat, _destLat) - 5.5;
-            double hiLat = Math.Max(_originLat, _destLat) + 5.5;
+                double loLon = Math.Min(_originLon, _destLon) - 8.0;
+                double hiLon = Math.Max(_originLon, _destLon) + 8.0;
+                double loLat = Math.Min(_originLat, _destLat) - 5.5;
+                double hiLat = Math.Max(_originLat, _destLat) + 5.5;
 
-            if (loLon < ovMinLon) ovMinLon = Math.Max(-18.0, loLon);
-            if (hiLon > ovMaxLon) ovMaxLon = Math.Min(150.0, hiLon);
-            if (loLat < ovMinLat) ovMinLat = Math.Max(-55.0, loLat);
-            if (hiLat > ovMaxLat) ovMaxLat = Math.Min(78.0, hiLat);
+                if (loLon < ovMinLon) ovMinLon = Math.Max(-18.0, loLon);
+                if (hiLon > ovMaxLon) ovMaxLon = Math.Min(75.0, hiLon);
+                if (loLat < ovMinLat) ovMinLat = Math.Max(30.0, loLat);
+                if (hiLat > ovMaxLat) ovMaxLat = Math.Min(75.0, hiLat);
+            }
+            else
+            {
+                double rawMinLon = Math.Min(_originLon, _destLon);
+                double rawMaxLon = Math.Max(_originLon, _destLon);
+                double rawMinLat = Math.Min(_originLat, _destLat);
+                double rawMaxLat = Math.Max(_originLat, _destLat);
+                double lonSpan = Math.Max(22.0, rawMaxLon - rawMinLon);
+                double latSpan = Math.Max(14.0, rawMaxLat - rawMinLat);
+                double lonPad = Math.Max(14.0, lonSpan * 0.28);
+                double latPadBot = Math.Max(12.0, latSpan * 0.34);
+                double latPadTop = Math.Max(10.0, latSpan * 0.28);
+
+                ovMinLon = Math.Max(-176.0, rawMinLon - lonPad);
+                ovMaxLon = Math.Min(176.0, rawMaxLon + lonPad);
+                ovMinLat = Math.Max(-58.0, rawMinLat - latPadBot);
+                ovMaxLat = Math.Min(78.0, rawMaxLat + latPadTop);
+            }
 
             double ovMinMercY = MercatorY(ovMinLat);
             double ovMaxMercY = MercatorY(ovMaxLat);
@@ -5046,17 +5243,20 @@ namespace UnityMeshVPNApp
 
             if (_mapGridPath != null)
             {
+                double gridLonSpan = ovMaxLon - ovMinLon;
+                double lonStep = (gridLonSpan > 110.0) ? 20.0 : ((gridLonSpan > 55.0) ? 10.0 : 5.0);
+                double latStep = (gridLonSpan > 110.0) ? 15.0 : ((gridLonSpan > 55.0) ? 10.0 : 2.5);
                 StreamGeometry gridGeom = new StreamGeometry();
                 using (StreamGeometryContext ctx = gridGeom.Open())
                 {
-                    for (double gLon = -20.0; gLon <= 150.0; gLon += 5.0)
+                    for (double gLon = -180.0; gLon <= 180.0; gLon += lonStep)
                     {
                         if (gLon <= ovMinLon || gLon >= ovMaxLon) continue;
                         double gx = ((gLon - ovMinLon) / (ovMaxLon - ovMinLon)) * w;
                         ctx.BeginFigure(new System.Windows.Point(gx, 0), false, false);
                         ctx.LineTo(new System.Windows.Point(gx, h), true, false);
                     }
-                    for (double gLat = 20.0; gLat <= 75.0; gLat += 2.5)
+                    for (double gLat = -60.0; gLat <= 75.0; gLat += latStep)
                     {
                         double gm = MercatorY(gLat);
                         if (gm <= ovMinMercY || gm >= ovMaxMercY) continue;
