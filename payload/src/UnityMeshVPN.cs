@@ -2148,6 +2148,7 @@ namespace UnityMeshVPNApp
         private WpfPath _mapSeaCutoutPath;
         private WpfPath _mapArcGlowPath;
         private WpfPath _mapArcPath;
+        private Ellipse _mapOriginHalo;
         private Ellipse _mapOriginDot;
         private Ellipse _mapDestHalo;
         private Ellipse _mapDestDot;
@@ -2174,6 +2175,18 @@ namespace UnityMeshVPNApp
         private volatile bool _geoInFlight;
         private long _lastGeoSuccessTicks;
         private string _mapVisualMode = "off";
+        private double _mapCameraZoom;
+        private double _mapArcProgress;
+        private double _mapAnimFromZoom;
+        private double _mapAnimToZoom;
+        private double _mapAnimFromArc;
+        private double _mapAnimToArc;
+        private long _mapAnimStartTicks;
+        private double _mapAnimDurationMs = 760.0;
+        private bool _mapAnimExpanding = true;
+        private bool _mapTargetShowRoute;
+        private bool _mapInitialSynced;
+        private DispatcherTimer _mapAnimTimer;
 
         private Grid _tabGrid;
         private Border _tabIndicator;
@@ -2469,13 +2482,16 @@ namespace UnityMeshVPNApp
 
         private static readonly double[][,] _seaCutoutRings = new double[][,]
         {
-            // Black Sea + Sea of Azov (Taganrog Bay sits right below Rostov-on-Don 47.22N, 39.71E)
+            // Black Sea + Sea of Azov (detailed Crimea, Azov, Taganrog Bay below Rostov-on-Don 47.22N, 39.71E)
             new double[,]
             {
-                { 41.15, 29.05 }, { 42.5, 27.5 }, { 44.1, 28.7 }, { 46.2, 30.7 }, { 46.1, 33.4 },
-                { 45.3, 32.5 }, { 44.4, 33.7 }, { 45.2, 36.5 },
-                { 45.4, 36.7 }, { 46.1, 35.2 }, { 46.7, 36.8 }, { 47.18, 39.15 }, { 46.8, 38.2 }, { 45.3, 37.0 },
-                { 44.7, 37.8 }, { 43.6, 39.7 }, { 41.6, 41.6 }, { 41.0, 39.7 }, { 41.3, 36.3 }, { 41.9, 34.0 }
+                { 41.15, 29.05 }, { 42.1, 27.9 }, { 43.2, 27.95 }, { 44.2, 28.65 }, { 45.2, 29.7 },
+                { 46.45, 30.75 }, { 46.6, 32.3 }, { 46.1, 33.4 }, { 45.4, 32.5 }, { 44.5, 33.5 },
+                { 44.4, 34.15 }, { 45.0, 35.4 }, { 45.2, 36.45 }, { 45.42, 36.68 },
+                { 45.7, 35.0 }, { 46.2, 35.1 }, { 46.75, 36.8 }, { 47.08, 37.55 }, { 47.18, 39.25 },
+                { 46.9, 38.9 }, { 46.7, 38.25 }, { 45.9, 38.0 }, { 45.35, 37.05 },
+                { 44.9, 37.3 }, { 44.65, 37.8 }, { 44.1, 39.05 }, { 43.58, 39.72 }, { 42.9, 41.0 },
+                { 41.65, 41.63 }, { 41.02, 39.72 }, { 41.32, 36.33 }, { 42.02, 35.15 }, { 41.9, 33.9 }, { 41.2, 31.4 }
             },
             // Caspian Sea
             new double[,]
@@ -2772,32 +2788,122 @@ namespace UnityMeshVPNApp
             return new System.Windows.Point(x, y);
         }
 
-        private void RenderRouteMap()
+        private static double Clamp01(double v)
         {
-            if (_mapCanvas == null) return;
-            double w = _mapCanvas.ActualWidth;
-            double h = _mapCanvas.ActualHeight;
-            if (w < 60.0) w = 394.0;
-            if (h < 60.0) h = 180.0;
+            return (v < 0.0) ? 0.0 : ((v > 1.0) ? 1.0 : v);
+        }
 
-            double minLon = 3.0;
-            double maxLon = 55.0;
-            double minLat = 40.5;
-            double maxLat = 67.5;
+        private static double Lerp(double a, double b, double t)
+        {
+            return a + (b - a) * t;
+        }
 
-            double loLon = Math.Min(_originLon, _destLon) - 8.0;
-            double hiLon = Math.Max(_originLon, _destLon) + 8.0;
-            double loLat = Math.Min(_originLat, _destLat) - 5.5;
-            double hiLat = Math.Max(_originLat, _destLat) + 5.5;
+        private static double EaseOutCubic(double t)
+        {
+            double u = 1.0 - Clamp01(t);
+            return 1.0 - u * u * u;
+        }
 
-            if (loLon < minLon) minLon = Math.Max(-18.0, loLon);
-            if (hiLon > maxLon) maxLon = Math.Min(150.0, hiLon);
-            if (loLat < minLat) minLat = Math.Max(-55.0, loLat);
-            if (hiLat > maxLat) maxLat = Math.Min(78.0, hiLat);
+        private static double EaseInOutCubic(double t)
+        {
+            t = Clamp01(t);
+            return (t < 0.5) ? (4.0 * t * t * t) : (1.0 - Math.Pow(-2.0 * t + 2.0, 3.0) / 2.0);
+        }
 
-            // Match Mercator aspect ratio without distortion
-            double minMercY = MercatorY(minLat);
-            double maxMercY = MercatorY(maxLat);
+        private void StopMapAnimTimer(bool snapToTarget)
+        {
+            if (_mapAnimTimer != null)
+            {
+                _mapAnimTimer.Stop();
+            }
+            if (snapToTarget)
+            {
+                _mapCameraZoom = _mapTargetShowRoute ? 1.0 : 0.0;
+                _mapArcProgress = _mapTargetShowRoute ? 1.0 : 0.0;
+                RenderRouteMap();
+            }
+        }
+
+        private void StartMapCameraTransition(bool showRoute, bool animate)
+        {
+            _mapTargetShowRoute = showRoute;
+            double targetZoom = showRoute ? 1.0 : 0.0;
+            double targetArc = showRoute ? 1.0 : 0.0;
+
+            if (!_mapInitialSynced || !animate || !IsWindowActivelyShown())
+            {
+                if (_mapAnimTimer != null) _mapAnimTimer.Stop();
+                _mapCameraZoom = targetZoom;
+                _mapArcProgress = targetArc;
+                _mapInitialSynced = true;
+                RenderRouteMap();
+                return;
+            }
+
+            if (Math.Abs(_mapCameraZoom - targetZoom) < 0.001 && Math.Abs(_mapArcProgress - targetArc) < 0.001)
+            {
+                if (_mapAnimTimer != null) _mapAnimTimer.Stop();
+                _mapCameraZoom = targetZoom;
+                _mapArcProgress = targetArc;
+                RenderRouteMap();
+                return;
+            }
+
+            _mapAnimFromZoom = _mapCameraZoom;
+            _mapAnimToZoom = targetZoom;
+            _mapAnimFromArc = _mapArcProgress;
+            _mapAnimToArc = targetArc;
+            _mapAnimExpanding = showRoute;
+            _mapAnimDurationMs = showRoute ? 820.0 : 720.0;
+            _mapAnimStartTicks = DateTime.UtcNow.Ticks;
+
+            if (_mapAnimTimer == null)
+            {
+                _mapAnimTimer = new DispatcherTimer();
+                _mapAnimTimer.Interval = TimeSpan.FromMilliseconds(16);
+                _mapAnimTimer.Tick += MapAnimTimer_Tick;
+            }
+            _mapAnimTimer.Start();
+            RenderRouteMap();
+        }
+
+        private void MapAnimTimer_Tick(object sender, EventArgs e)
+        {
+            if (_allowClose || !IsWindowActivelyShown())
+            {
+                StopMapAnimTimer(true);
+                return;
+            }
+
+            double elapsedMs = (DateTime.UtcNow.Ticks - _mapAnimStartTicks) / 10000.0;
+            double t = Clamp01(elapsedMs / Math.Max(1.0, _mapAnimDurationMs));
+
+            if (_mapAnimExpanding)
+            {
+                double ez = EaseInOutCubic(Clamp01(t / 0.72));
+                double ea = EaseOutCubic(Clamp01((t - 0.24) / 0.76));
+                _mapCameraZoom = Lerp(_mapAnimFromZoom, _mapAnimToZoom, ez);
+                _mapArcProgress = Lerp(_mapAnimFromArc, _mapAnimToArc, ea);
+            }
+            else
+            {
+                double ea = EaseInOutCubic(Clamp01(t / 0.42));
+                double ez = EaseInOutCubic(Clamp01((t - 0.16) / 0.84));
+                _mapArcProgress = Lerp(_mapAnimFromArc, _mapAnimToArc, ea);
+                _mapCameraZoom = Lerp(_mapAnimFromZoom, _mapAnimToZoom, ez);
+            }
+
+            if (t >= 1.0)
+            {
+                _mapAnimTimer.Stop();
+                _mapCameraZoom = _mapAnimToZoom;
+                _mapArcProgress = _mapAnimToArc;
+            }
+            RenderRouteMap();
+        }
+
+        private static void FitMercatorBoundsAspect(ref double minLon, ref double maxLon, ref double minMercY, ref double maxMercY, double w, double h)
+        {
             double lonSpan = maxLon - minLon;
             double mercSpan = maxMercY - minMercY;
             double targetRatio = w / Math.Max(1.0, h);
@@ -2816,20 +2922,69 @@ namespace UnityMeshVPNApp
                 minMercY = cMerc - desiredMercSpan * 0.5;
                 maxMercY = cMerc + desiredMercSpan * 0.5;
             }
+        }
+
+        private void RenderRouteMap()
+        {
+            if (_mapCanvas == null) return;
+            double w = _mapCanvas.ActualWidth;
+            double h = _mapCanvas.ActualHeight;
+            if (w < 60.0) w = 394.0;
+            if (h < 60.0) h = 170.0;
+
+            // Overview camera (zoom = 1.0): origin -> VPN destination region
+            double ovMinLon = 3.0;
+            double ovMaxLon = 55.0;
+            double ovMinLat = 40.5;
+            double ovMaxLat = 67.5;
+
+            double loLon = Math.Min(_originLon, _destLon) - 8.0;
+            double hiLon = Math.Max(_originLon, _destLon) + 8.0;
+            double loLat = Math.Min(_originLat, _destLat) - 5.5;
+            double hiLat = Math.Max(_originLat, _destLat) + 5.5;
+
+            if (loLon < ovMinLon) ovMinLon = Math.Max(-18.0, loLon);
+            if (hiLon > ovMaxLon) ovMaxLon = Math.Min(150.0, hiLon);
+            if (loLat < ovMinLat) ovMinLat = Math.Max(-55.0, loLat);
+            if (hiLat > ovMaxLat) ovMaxLat = Math.Min(78.0, hiLat);
+
+            double ovMinMercY = MercatorY(ovMinLat);
+            double ovMaxMercY = MercatorY(ovMaxLat);
+            FitMercatorBoundsAspect(ref ovMinLon, ref ovMaxLon, ref ovMinMercY, ref ovMaxMercY, w, h);
+
+            // Zoomed-in camera (zoom = 0.0): centered around user's real non-VPN city
+            double zmLonSpan = 16.0;
+            double zmMinLon = _originLon - zmLonSpan * 0.5;
+            double zmMaxLon = _originLon + zmLonSpan * 0.5;
+            double origMerc = MercatorY(_originLat);
+            double zmMercSpan = ((zmLonSpan * Math.PI / 180.0) * h) / Math.Max(1.0, w);
+            // Offset center slightly down so the city marker clears both top overlay & bottom power disc
+            double zmCenterMerc = origMerc - zmMercSpan * 0.06;
+            double zmMinMercY = zmCenterMerc - zmMercSpan * 0.5;
+            double zmMaxMercY = zmCenterMerc + zmMercSpan * 0.5;
+
+            double z = Clamp01(_mapCameraZoom);
+            double minLon = Lerp(zmMinLon, ovMinLon, z);
+            double maxLon = Lerp(zmMaxLon, ovMaxLon, z);
+            double minMercY = Lerp(zmMinMercY, ovMinMercY, z);
+            double maxMercY = Lerp(zmMaxMercY, ovMaxMercY, z);
 
             if (_mapGridPath != null)
             {
+                bool tightGrid = ((maxLon - minLon) < 28.0);
+                double lonStep = tightGrid ? 5.0 : 10.0;
+                double latStep = tightGrid ? 2.5 : 5.0;
                 StreamGeometry gridGeom = new StreamGeometry();
                 using (StreamGeometryContext ctx = gridGeom.Open())
                 {
-                    for (int gLon = -20; gLon <= 150; gLon += 10)
+                    for (double gLon = -20.0; gLon <= 150.0; gLon += lonStep)
                     {
                         if (gLon <= minLon || gLon >= maxLon) continue;
                         double gx = ((gLon - minLon) / (maxLon - minLon)) * w;
                         ctx.BeginFigure(new System.Windows.Point(gx, 0), false, false);
                         ctx.LineTo(new System.Windows.Point(gx, h), true, false);
                     }
-                    for (int gLat = 20; gLat <= 75; gLat += 5)
+                    for (double gLat = 20.0; gLat <= 75.0; gLat += latStep)
                     {
                         double gm = MercatorY(gLat);
                         if (gm <= minMercY || gm >= maxMercY) continue;
@@ -2886,10 +3041,6 @@ namespace UnityMeshVPNApp
 
             System.Windows.Point pOrig = ProjectGeoPoint(_originLat, _originLon, minLon, maxLon, minMercY, maxMercY, w, h);
             System.Windows.Point pDest = ProjectGeoPoint(_destLat, _destLon, minLon, maxLon, minMercY, maxMercY, w, h);
-            pOrig.X = Math.Max(16.0, Math.Min(w - 16.0, pOrig.X));
-            pOrig.Y = Math.Max(28.0, Math.Min(h - 22.0, pOrig.Y));
-            pDest.X = Math.Max(16.0, Math.Min(w - 16.0, pDest.X));
-            pDest.Y = Math.Max(28.0, Math.Min(h - 22.0, pDest.Y));
 
             double dx = pDest.X - pOrig.X;
             double dy = pDest.Y - pOrig.Y;
@@ -2913,57 +3064,88 @@ namespace UnityMeshVPNApp
                 (pOrig.Y + pDest.Y) * 0.5 + ny * lift);
             ctrl.Y = Math.Max(8.0, ctrl.Y);
 
-            PathGeometry arcGeom = new PathGeometry();
-            PathFigure arcFig = new PathFigure();
-            arcFig.StartPoint = pOrig;
-            arcFig.IsClosed = false;
-            arcFig.Segments.Add(new QuadraticBezierSegment(ctrl, pDest, true));
-            arcGeom.Figures.Add(arcFig);
-            arcGeom.Freeze();
-
-            if (_mapArcGlowPath != null) _mapArcGlowPath.Data = arcGeom;
-            if (_mapArcPath != null) _mapArcPath.Data = arcGeom;
-
             bool isOn = (_mapVisualMode == "on");
             bool isTrans = (_mapVisualMode == "transition" || _mapVisualMode == "starting");
+            double arcU = Clamp01(_mapArcProgress);
 
-            if (_mapArcPath != null)
+            if (arcU > 0.005)
             {
-                _mapArcPath.Stroke = BrushFromHex(isOn ? "#7C9E89" : (isTrans ? "#C2A679" : "#444952"));
-                _mapArcPath.StrokeThickness = isOn ? 1.85 : 1.35;
-                if (isOn)
+                // Exact De Casteljau split for progressive Bezier drawing [0..arcU]
+                System.Windows.Point q0 = new System.Windows.Point(Lerp(pOrig.X, ctrl.X, arcU), Lerp(pOrig.Y, ctrl.Y, arcU));
+                System.Windows.Point q1 = new System.Windows.Point(Lerp(ctrl.X, pDest.X, arcU), Lerp(ctrl.Y, pDest.Y, arcU));
+                System.Windows.Point pCur = new System.Windows.Point(Lerp(q0.X, q1.X, arcU), Lerp(q0.Y, q1.Y, arcU));
+
+                PathGeometry arcGeom = new PathGeometry();
+                PathFigure arcFig = new PathFigure();
+                arcFig.StartPoint = pOrig;
+                arcFig.IsClosed = false;
+                arcFig.Segments.Add(new QuadraticBezierSegment(q0, pCur, true));
+                arcGeom.Figures.Add(arcFig);
+                arcGeom.Freeze();
+
+                if (_mapArcPath != null)
                 {
-                    _mapArcPath.StrokeDashArray = null;
+                    _mapArcPath.Data = arcGeom;
+                    _mapArcPath.Visibility = Visibility.Visible;
+                    _mapArcPath.Stroke = BrushFromHex(isOn ? "#7C9E89" : (isTrans ? "#C2A679" : "#444952"));
+                    _mapArcPath.StrokeThickness = isOn ? 1.85 : 1.45;
+                    if (isOn)
+                    {
+                        _mapArcPath.StrokeDashArray = null;
+                    }
+                    else
+                    {
+                        DoubleCollection dashes = new DoubleCollection();
+                        dashes.Add(4.0);
+                        dashes.Add(3.0);
+                        dashes.Freeze();
+                        _mapArcPath.StrokeDashArray = dashes;
+                    }
                 }
-                else
+                if (_mapArcGlowPath != null)
                 {
-                    DoubleCollection dashes = new DoubleCollection();
-                    dashes.Add(isTrans ? 4.0 : 3.0);
-                    dashes.Add(isTrans ? 3.0 : 4.0);
-                    dashes.Freeze();
-                    _mapArcPath.StrokeDashArray = dashes;
+                    _mapArcGlowPath.Data = arcGeom;
+                    _mapArcGlowPath.Visibility = isOn ? Visibility.Visible : Visibility.Collapsed;
+                    _mapArcGlowPath.Opacity = arcU;
                 }
             }
-            if (_mapArcGlowPath != null)
+            else
             {
-                _mapArcGlowPath.Visibility = isOn ? Visibility.Visible : Visibility.Collapsed;
+                if (_mapArcPath != null) _mapArcPath.Visibility = Visibility.Collapsed;
+                if (_mapArcGlowPath != null) _mapArcGlowPath.Visibility = Visibility.Collapsed;
             }
 
+            if (_mapOriginHalo != null)
+            {
+                double haloAlpha = Clamp01(1.0 - z * 1.45);
+                _mapOriginHalo.Fill = BrushFromHex("#24DEDAD2");
+                _mapOriginHalo.Opacity = haloAlpha;
+                Canvas.SetLeft(_mapOriginHalo, pOrig.X - 8.5);
+                Canvas.SetTop(_mapOriginHalo, pOrig.Y - 8.5);
+            }
             if (_mapOriginDot != null)
             {
-                _mapOriginDot.Fill = BrushFromHex(isOn ? "#DEDAD2" : "#8E9299");
+                _mapOriginDot.Fill = BrushFromHex(isOn ? "#DEDAD2" : "#B8B4AC");
                 Canvas.SetLeft(_mapOriginDot, pOrig.X - 3.2);
                 Canvas.SetTop(_mapOriginDot, pOrig.Y - 3.2);
             }
+
+            double destFade = Clamp01((z - 0.35) / 0.55);
+            double destHaloAlpha = isOn
+                ? Clamp01((arcU - 0.72) / 0.28)
+                : (isTrans ? Clamp01((arcU - 0.50) / 0.50) : 0.0);
+
             if (_mapDestHalo != null)
             {
                 _mapDestHalo.Fill = BrushFromHex(isOn ? "#307C9E89" : (isTrans ? "#28C2A679" : "#00000000"));
+                _mapDestHalo.Opacity = destHaloAlpha * destFade;
                 Canvas.SetLeft(_mapDestHalo, pDest.X - 8.5);
                 Canvas.SetTop(_mapDestHalo, pDest.Y - 8.5);
             }
             if (_mapDestDot != null)
             {
                 _mapDestDot.Fill = BrushFromHex(isOn ? "#A8C4B2" : (isTrans ? "#D8C3A0" : "#6E7278"));
+                _mapDestDot.Opacity = destFade;
                 Canvas.SetLeft(_mapDestDot, pDest.X - 3.6);
                 Canvas.SetTop(_mapDestDot, pDest.Y - 3.6);
             }
@@ -2971,15 +3153,14 @@ namespace UnityMeshVPNApp
             if (_mapOriginLabel != null)
             {
                 _mapOriginLabel.Text = _originCity;
-                _mapOriginLabel.Foreground = BrushFromHex(isOn ? "#C8C4BC" : "#8E9299");
+                _mapOriginLabel.Foreground = BrushFromHex(isOn ? "#C8C4BC" : "#DEDAD2");
                 _mapOriginLabel.Measure(new System.Windows.Size(double.PositiveInfinity, double.PositiveInfinity));
                 double lw = _mapOriginLabel.DesiredSize.Width;
-                double ox = pOrig.X + 7.0;
-                if (ox + lw > w - 10.0) ox = pOrig.X - lw - 7.0;
+                double ox = pOrig.X + 8.0;
+                if (ox + lw > w - 10.0) ox = pOrig.X - lw - 8.0;
                 ox = Math.Max(8.0, Math.Min(w - lw - 8.0, ox));
                 double oy = pOrig.Y - 7.0;
-                // Avoid overlapping bottom-center circular power button seam
-                if (oy > h - 38.0 && ox < (w * 0.5 + 42.0) && (ox + lw) > (w * 0.5 - 42.0))
+                if (oy > h - 38.0 && ox < (w * 0.5 + 44.0) && (ox + lw) > (w * 0.5 - 44.0))
                 {
                     oy = h - 42.0;
                 }
@@ -2992,6 +3173,7 @@ namespace UnityMeshVPNApp
             {
                 _mapDestLabel.Text = _destCity;
                 _mapDestLabel.Foreground = BrushFromHex(isOn ? "#DEDAD2" : "#9AA0A8");
+                _mapDestLabel.Opacity = destFade;
                 _mapDestLabel.Measure(new System.Windows.Size(double.PositiveInfinity, double.PositiveInfinity));
                 double dw = _mapDestLabel.DesiredSize.Width;
                 double lx = (pDest.X > w * 0.62) ? (pDest.X - dw - 8.0) : (pDest.X + 9.0);
@@ -3003,7 +3185,8 @@ namespace UnityMeshVPNApp
 
             if (_mapRouteHeader != null)
             {
-                _mapRouteHeader.Text = _originCity + " \u2192 " + _destCity;
+                bool showRouteTitle = _mapTargetShowRoute || (z > 0.45);
+                _mapRouteHeader.Text = showRouteTitle ? (_originCity + " \u2192 " + _destCity) : _originCity;
             }
             if (_mapOriginIpText != null)
             {
@@ -3515,6 +3698,12 @@ namespace UnityMeshVPNApp
             _mapDestHalo.Fill = BrushFromHex("#00000000");
             _mapDestHalo.IsHitTestVisible = false;
 
+            _mapOriginHalo = new Ellipse();
+            _mapOriginHalo.Width = 17;
+            _mapOriginHalo.Height = 17;
+            _mapOriginHalo.Fill = BrushFromHex("#24DEDAD2");
+            _mapOriginHalo.IsHitTestVisible = false;
+
             _mapOriginDot = new Ellipse();
             _mapOriginDot.Width = 6.4;
             _mapOriginDot.Height = 6.4;
@@ -3546,6 +3735,7 @@ namespace UnityMeshVPNApp
             _mapCanvas.Children.Add(_mapSeaCutoutPath);
             _mapCanvas.Children.Add(_mapArcGlowPath);
             _mapCanvas.Children.Add(_mapArcPath);
+            _mapCanvas.Children.Add(_mapOriginHalo);
             _mapCanvas.Children.Add(_mapDestHalo);
             _mapCanvas.Children.Add(_mapOriginDot);
             _mapCanvas.Children.Add(_mapDestDot);
@@ -4449,7 +4639,7 @@ namespace UnityMeshVPNApp
         private void SetHeroVisualTheme(string mode, string powerTip, string shieldHex, string iconStrokeHex,
             string dotHex, string ringBgHex, string ringBdHex)
         {
-            _mapVisualMode = mode;
+            _mapVisualMode = (mode == "transition_on" || mode == "transition_off") ? "transition" : mode;
             if (_powerButton != null) _powerButton.ToolTip = powerTip;
             if (_titleShield != null) _titleShield.Fill = BrushFromHex(shieldHex);
 
@@ -4469,7 +4659,8 @@ namespace UnityMeshVPNApp
                 SetBrushColorImmediate(_powerIconBrush, iconStrokeHex);
             }
 
-            RenderRouteMap();
+            bool showRoute = (mode == "on" || mode == "starting" || mode == "transition_on");
+            StartMapCameraTransition(showRoute, animate);
         }
 
         private void SetHeroDotPulse(bool active)
@@ -5885,6 +6076,10 @@ namespace UnityMeshVPNApp
         {
             UpdatePollCadence(this.IsVisible);
             SetHeroDotPulse(_actionInFlight);
+            if (!this.IsVisible)
+            {
+                StopMapAnimTimer(true);
+            }
         }
 
         private void MainWindow_Closing(object sender, System.ComponentModel.CancelEventArgs e)
@@ -5896,6 +6091,7 @@ namespace UnityMeshVPNApp
                 this.Hide();
                 UpdatePollCadence(false);
                 SetHeroDotPulse(false);
+                StopMapAnimTimer(true);
             }
             else if (!_allowClose && !_minimizeToTray)
             {
@@ -5916,6 +6112,7 @@ namespace UnityMeshVPNApp
         private void CleanupTray()
         {
             _allowClose = true;
+            if (_mapAnimTimer != null) _mapAnimTimer.Stop();
             if (_hotkeyHwnd != IntPtr.Zero)
             {
                 try { if (_hotkeyRegistered) UnregisterHotKey(_hotkeyHwnd, HOTKEY_TOGGLE_ID); } catch { }
@@ -6824,7 +7021,7 @@ namespace UnityMeshVPNApp
             return string.Format("{0:D2}:{1:D2}:{2:D2}", ts.Hours, ts.Minutes, ts.Seconds);
         }
 
-        private void SetTransitioningState(string title, string sub)
+        private void SetTransitioningState(string title, string sub, bool showRoute)
         {
             _actionInFlight = true;
             _lastHeroVisualState = "transition";
@@ -6837,7 +7034,7 @@ namespace UnityMeshVPNApp
             _rescanBrowsersBtn.IsEnabled = false;
             _addAppBtn.IsEnabled = false;
 
-            SetHeroVisualTheme("transition", title, "#C2A679", "#D8C3A0",
+            SetHeroVisualTheme(showRoute ? "transition_on" : "transition_off", title, "#C2A679", "#D8C3A0",
                 "#C2A679", "#26211A", "#C2A679");
             SetHeroDotPulse(true);
 
@@ -6864,7 +7061,10 @@ namespace UnityMeshVPNApp
         private void RunActionPost(string path, string jsonBody, string title, string sub)
         {
             if (_actionInFlight) return;
-            SetTransitioningState(title, sub);
+            bool showRoute = (path == "/vpn/on" || path == "/vpn/reconnect")
+                ? true
+                : ((path == "/vpn/off") ? false : (_lastStatus != null && _lastStatus.VpnEnabled));
+            SetTransitioningState(title, sub, showRoute);
             Task.Factory.StartNew(delegate()
             {
                 return CallDaemonApi("POST", path, jsonBody, 55000);
