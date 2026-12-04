@@ -2278,7 +2278,9 @@ namespace UnityMeshVPNApp
 
         private Border _rootCard;
         private TranslateTransform _rootTranslate;
-        private WpfPath _titleShield;
+        private System.Windows.Shapes.Line _titleMeshActiveSpoke;
+        private Ellipse _titleMeshCenterNode;
+        private Ellipse _titleMeshTopNode;
 
         private Canvas _mapCanvas;
         private Canvas _mapWorldLayer;
@@ -3650,7 +3652,27 @@ namespace UnityMeshVPNApp
             {
                 if (File.Exists(AppIcoPath))
                 {
-                    this.Icon = System.Windows.Media.Imaging.BitmapFrame.Create(new Uri(AppIcoPath, UriKind.Absolute));
+                    byte[] icoBytes = File.ReadAllBytes(AppIcoPath);
+                    using (MemoryStream ms = new MemoryStream(icoBytes))
+                    {
+                        this.Icon = System.Windows.Media.Imaging.BitmapFrame.Create(
+                            ms,
+                            System.Windows.Media.Imaging.BitmapCreateOptions.None,
+                            System.Windows.Media.Imaging.BitmapCacheOption.OnLoad);
+                    }
+                }
+                else
+                {
+                    using (System.Drawing.Icon exeIco = System.Drawing.Icon.ExtractAssociatedIcon(System.Reflection.Assembly.GetExecutingAssembly().Location))
+                    {
+                        if (exeIco != null)
+                        {
+                            this.Icon = Imaging.CreateBitmapSourceFromHIcon(
+                                exeIco.Handle,
+                                Int32Rect.Empty,
+                                System.Windows.Media.Imaging.BitmapSizeOptions.FromEmptyOptions());
+                        }
+                    }
                 }
             }
             catch { }
@@ -3794,13 +3816,94 @@ namespace UnityMeshVPNApp
             titleLeft.Orientation = WpfOrientation.Horizontal;
             titleLeft.VerticalAlignment = VerticalAlignment.Center;
 
-            _titleShield = new WpfPath();
-            _titleShield.Data = Geometry.Parse("M 9,1 L 16,4 L 16,9.5 C 16,13.8 13,16.8 9,18 C 5,16.8 2,13.8 2,9.5 L 2,4 Z");
-            _titleShield.Fill = BrushFromHex("#5E626A");
-            _titleShield.Width = 14;
-            _titleShield.Height = 15;
-            _titleShield.Stretch = Stretch.Uniform;
-            _titleShield.Margin = new Thickness(0, 0, 7, 0);
+            Viewbox titleMark = new Viewbox();
+            titleMark.Width = 16;
+            titleMark.Height = 16;
+            titleMark.Stretch = Stretch.Uniform;
+            titleMark.VerticalAlignment = VerticalAlignment.Center;
+            titleMark.Margin = new Thickness(0, 0, 7, 0);
+
+            Canvas titleMeshCanvas = new Canvas();
+            titleMeshCanvas.Width = 80;
+            titleMeshCanvas.Height = 80;
+
+            WpfBrush meshFrameBrush = BrushFromHex("#8E9299");
+            WpfBrush meshNodeBrush = BrushFromHex("#DEDAD2");
+            WpfBrush meshInitActiveBrush = BrushFromHex("#5E626A");
+
+            Polygon titleHex = new Polygon();
+            titleHex.Points = new PointCollection(new System.Windows.Point[]
+            {
+                new System.Windows.Point(40, 12),
+                new System.Windows.Point(64, 26),
+                new System.Windows.Point(64, 54),
+                new System.Windows.Point(40, 68),
+                new System.Windows.Point(16, 54),
+                new System.Windows.Point(16, 26)
+            });
+            titleHex.Stroke = meshFrameBrush;
+            titleHex.StrokeThickness = 5.4;
+            titleHex.StrokeLineJoin = PenLineJoin.Round;
+            titleHex.Fill = WpfBrushes.Transparent;
+            titleMeshCanvas.Children.Add(titleHex);
+
+            System.Windows.Shapes.Line spokeLeft = new System.Windows.Shapes.Line();
+            spokeLeft.X1 = 16; spokeLeft.Y1 = 26; spokeLeft.X2 = 40; spokeLeft.Y2 = 40;
+            spokeLeft.Stroke = meshFrameBrush; spokeLeft.StrokeThickness = 5.2;
+            spokeLeft.StrokeStartLineCap = PenLineCap.Round; spokeLeft.StrokeEndLineCap = PenLineCap.Round;
+            titleMeshCanvas.Children.Add(spokeLeft);
+
+            System.Windows.Shapes.Line spokeBottom = new System.Windows.Shapes.Line();
+            spokeBottom.X1 = 40; spokeBottom.Y1 = 68; spokeBottom.X2 = 40; spokeBottom.Y2 = 40;
+            spokeBottom.Stroke = meshFrameBrush; spokeBottom.StrokeThickness = 5.2;
+            spokeBottom.StrokeStartLineCap = PenLineCap.Round; spokeBottom.StrokeEndLineCap = PenLineCap.Round;
+            titleMeshCanvas.Children.Add(spokeBottom);
+
+            double[][] outerPts = new double[][]
+            {
+                new double[] { 40, 12 },
+                new double[] { 16, 26 },
+                new double[] { 16, 54 },
+                new double[] { 40, 68 },
+                new double[] { 64, 54 }
+            };
+            foreach (double[] pt in outerPts)
+            {
+                Ellipse node = new Ellipse();
+                node.Width = 9;
+                node.Height = 9;
+                node.Fill = meshNodeBrush;
+                Canvas.SetLeft(node, pt[0] - 4.5);
+                Canvas.SetTop(node, pt[1] - 4.5);
+                titleMeshCanvas.Children.Add(node);
+            }
+
+            _titleMeshActiveSpoke = new System.Windows.Shapes.Line();
+            _titleMeshActiveSpoke.X1 = 40; _titleMeshActiveSpoke.Y1 = 40;
+            _titleMeshActiveSpoke.X2 = 64; _titleMeshActiveSpoke.Y2 = 26;
+            _titleMeshActiveSpoke.Stroke = meshInitActiveBrush;
+            _titleMeshActiveSpoke.StrokeThickness = 6.8;
+            _titleMeshActiveSpoke.StrokeStartLineCap = PenLineCap.Round;
+            _titleMeshActiveSpoke.StrokeEndLineCap = PenLineCap.Round;
+            titleMeshCanvas.Children.Add(_titleMeshActiveSpoke);
+
+            _titleMeshCenterNode = new Ellipse();
+            _titleMeshCenterNode.Width = 13;
+            _titleMeshCenterNode.Height = 13;
+            _titleMeshCenterNode.Fill = meshInitActiveBrush;
+            Canvas.SetLeft(_titleMeshCenterNode, 40 - 6.5);
+            Canvas.SetTop(_titleMeshCenterNode, 40 - 6.5);
+            titleMeshCanvas.Children.Add(_titleMeshCenterNode);
+
+            _titleMeshTopNode = new Ellipse();
+            _titleMeshTopNode.Width = 15;
+            _titleMeshTopNode.Height = 15;
+            _titleMeshTopNode.Fill = meshInitActiveBrush;
+            Canvas.SetLeft(_titleMeshTopNode, 64 - 7.5);
+            Canvas.SetTop(_titleMeshTopNode, 26 - 7.5);
+            titleMeshCanvas.Children.Add(_titleMeshTopNode);
+
+            titleMark.Child = titleMeshCanvas;
 
             TextBlock titleText = new TextBlock();
             titleText.Text = "UnityMesh";
@@ -3809,7 +3912,7 @@ namespace UnityMeshVPNApp
             titleText.FontWeight = FontWeights.SemiBold;
             titleText.VerticalAlignment = VerticalAlignment.Center;
 
-            titleLeft.Children.Add(_titleShield);
+            titleLeft.Children.Add(titleMark);
             titleLeft.Children.Add(titleText);
 
             _verBadge = new Border();
@@ -5006,7 +5109,11 @@ namespace UnityMeshVPNApp
             string prevMode = _mapVisualMode;
             _mapVisualMode = (mode == "transition_on" || mode == "transition_off") ? "transition" : mode;
             if (_powerButton != null) _powerButton.ToolTip = powerTip;
-            if (_titleShield != null) _titleShield.Fill = BrushFromHex(shieldHex);
+            WpfBrush activeMeshBrush = BrushFromHex(shieldHex);
+            WpfBrush topMeshBrush = BrushFromHex(iconStrokeHex);
+            if (_titleMeshActiveSpoke != null) _titleMeshActiveSpoke.Stroke = activeMeshBrush;
+            if (_titleMeshCenterNode != null) _titleMeshCenterNode.Fill = activeMeshBrush;
+            if (_titleMeshTopNode != null) _titleMeshTopNode.Fill = topMeshBrush;
 
             bool animate = IsWindowActivelyShown();
             if (animate)
@@ -6152,46 +6259,82 @@ namespace UnityMeshVPNApp
             catch { }
         }
 
-        private System.Drawing.Icon BuildShieldTrayIcon(System.Drawing.Color shieldColor, out IntPtr hIcon)
+        private static void AddRoundedRectPath(System.Drawing.Drawing2D.GraphicsPath path, float x, float y, float w, float h, float r)
+        {
+            float d = r * 2f;
+            path.AddArc(x, y, d, d, 180f, 90f);
+            path.AddArc(x + w - d, y, d, d, 270f, 90f);
+            path.AddArc(x + w - d, y + h - d, d, d, 0f, 90f);
+            path.AddArc(x, y + h - d, d, d, 90f, 90f);
+            path.CloseFigure();
+        }
+
+        private System.Drawing.Icon BuildHexMeshTrayIcon(System.Drawing.Color accentColor, System.Drawing.Color nodeBrightColor,
+            System.Drawing.Color frameColor, bool showHalo, out IntPtr hIcon)
         {
             using (Bitmap bmp = new Bitmap(32, 32, System.Drawing.Imaging.PixelFormat.Format32bppArgb))
             using (Graphics g = Graphics.FromImage(bmp))
             {
                 g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+                g.PixelOffsetMode = System.Drawing.Drawing2D.PixelOffsetMode.HighQuality;
                 g.Clear(System.Drawing.Color.Transparent);
 
                 using (System.Drawing.SolidBrush bg = new System.Drawing.SolidBrush(System.Drawing.Color.FromArgb(255, 24, 26, 29)))
-                using (System.Drawing.Drawing2D.GraphicsPath path = new System.Drawing.Drawing2D.GraphicsPath())
+                using (System.Drawing.Pen bdPen = new System.Drawing.Pen(System.Drawing.Color.FromArgb(255, 52, 58, 67), 1.1f))
+                using (System.Drawing.Drawing2D.GraphicsPath squircle = new System.Drawing.Drawing2D.GraphicsPath())
                 {
-                    path.AddEllipse(1, 1, 30, 30);
-                    g.FillPath(bg, path);
+                    AddRoundedRectPath(squircle, 1f, 1f, 29f, 29f, 6.8f);
+                    g.FillPath(bg, squircle);
+                    g.DrawPath(bdPen, squircle);
                 }
 
-                using (System.Drawing.Drawing2D.GraphicsPath shield = new System.Drawing.Drawing2D.GraphicsPath())
-                {
-                    shield.AddBezier(16f, 5f, 20f, 6f, 25f, 8f, 25f, 8f);
-                    shield.AddBezier(25f, 8f, 25f, 19f, 20f, 24f, 16f, 27f);
-                    shield.AddBezier(16f, 27f, 12f, 24f, 7f, 19f, 7f, 8f);
-                    shield.AddBezier(7f, 8f, 7f, 8f, 12f, 6f, 16f, 5f);
-                    shield.CloseFigure();
+                System.Drawing.PointF c = new System.Drawing.PointF(15.5f, 15.5f);
+                System.Drawing.PointF pTop = new System.Drawing.PointF(15.5f, 5.5f);
+                System.Drawing.PointF pTopRight = new System.Drawing.PointF(24.2f, 10.5f);
+                System.Drawing.PointF pBotRight = new System.Drawing.PointF(24.2f, 20.5f);
+                System.Drawing.PointF pBot = new System.Drawing.PointF(15.5f, 25.5f);
+                System.Drawing.PointF pBotLeft = new System.Drawing.PointF(6.8f, 20.5f);
+                System.Drawing.PointF pTopLeft = new System.Drawing.PointF(6.8f, 10.5f);
 
-                    using (System.Drawing.SolidBrush sb = new System.Drawing.SolidBrush(shieldColor))
+                using (System.Drawing.Pen fp = new System.Drawing.Pen(frameColor, 1.7f))
+                {
+                    fp.StartCap = System.Drawing.Drawing2D.LineCap.Round;
+                    fp.EndCap = System.Drawing.Drawing2D.LineCap.Round;
+                    fp.LineJoin = System.Drawing.Drawing2D.LineJoin.Round;
+                    g.DrawPolygon(fp, new System.Drawing.PointF[] { pTop, pTopRight, pBotRight, pBot, pBotLeft, pTopLeft });
+                    g.DrawLine(fp, pTopLeft, c);
+                    g.DrawLine(fp, pBot, c);
+                }
+
+                using (System.Drawing.SolidBrush fb = new System.Drawing.SolidBrush(frameColor))
+                {
+                    System.Drawing.PointF[] outerNodes = new System.Drawing.PointF[] { pTop, pTopLeft, pBotLeft, pBot, pBotRight };
+                    foreach (System.Drawing.PointF np in outerNodes)
                     {
-                        g.FillPath(sb, shield);
+                        g.FillEllipse(fb, np.X - 1.45f, np.Y - 1.45f, 2.9f, 2.9f);
                     }
                 }
 
-                using (System.Drawing.Pen wp = new System.Drawing.Pen(System.Drawing.Color.White, 2.3f))
+                using (System.Drawing.Pen ap = new System.Drawing.Pen(accentColor, 2.3f))
                 {
-                    wp.StartCap = System.Drawing.Drawing2D.LineCap.Round;
-                    wp.EndCap = System.Drawing.Drawing2D.LineCap.Round;
-                    wp.LineJoin = System.Drawing.Drawing2D.LineJoin.Round;
-                    g.DrawLines(wp, new System.Drawing.PointF[]
+                    ap.StartCap = System.Drawing.Drawing2D.LineCap.Round;
+                    ap.EndCap = System.Drawing.Drawing2D.LineCap.Round;
+                    g.DrawLine(ap, c, pTopRight);
+                }
+
+                if (showHalo)
+                {
+                    using (System.Drawing.SolidBrush hb = new System.Drawing.SolidBrush(System.Drawing.Color.FromArgb(72, accentColor)))
                     {
-                        new System.Drawing.PointF(11.5f, 15.8f),
-                        new System.Drawing.PointF(14.8f, 19.2f),
-                        new System.Drawing.PointF(20.8f, 12.8f)
-                    });
+                        g.FillEllipse(hb, pTopRight.X - 3.9f, pTopRight.Y - 3.9f, 7.8f, 7.8f);
+                    }
+                }
+
+                using (System.Drawing.SolidBrush cb = new System.Drawing.SolidBrush(accentColor))
+                using (System.Drawing.SolidBrush tb = new System.Drawing.SolidBrush(nodeBrightColor))
+                {
+                    g.FillEllipse(cb, c.X - 2.0f, c.Y - 2.0f, 4.0f, 4.0f);
+                    g.FillEllipse(tb, pTopRight.X - 2.4f, pTopRight.Y - 2.4f, 4.8f, 4.8f);
                 }
 
                 hIcon = bmp.GetHicon();
@@ -6201,9 +6344,26 @@ namespace UnityMeshVPNApp
 
         private void InitTrayIcon()
         {
-            _icoOn = BuildShieldTrayIcon(System.Drawing.Color.FromArgb(255, 124, 158, 137), out _hIcoOn);
-            _icoOff = BuildShieldTrayIcon(System.Drawing.Color.FromArgb(255, 110, 114, 120), out _hIcoOff);
-            _icoWarn = BuildShieldTrayIcon(System.Drawing.Color.FromArgb(255, 194, 166, 121), out _hIcoWarn);
+            System.Drawing.Color frameActive = System.Drawing.Color.FromArgb(255, 222, 218, 210);
+            System.Drawing.Color frameMuted = System.Drawing.Color.FromArgb(255, 148, 154, 162);
+            _icoOn = BuildHexMeshTrayIcon(
+                System.Drawing.Color.FromArgb(255, 124, 158, 137),
+                System.Drawing.Color.FromArgb(255, 168, 196, 178),
+                frameActive,
+                true,
+                out _hIcoOn);
+            _icoOff = BuildHexMeshTrayIcon(
+                System.Drawing.Color.FromArgb(255, 108, 114, 122),
+                System.Drawing.Color.FromArgb(255, 132, 138, 146),
+                frameMuted,
+                false,
+                out _hIcoOff);
+            _icoWarn = BuildHexMeshTrayIcon(
+                System.Drawing.Color.FromArgb(255, 194, 166, 121),
+                System.Drawing.Color.FromArgb(255, 224, 200, 158),
+                frameActive,
+                true,
+                out _hIcoWarn);
 
             MatteTrayMenuRenderer trayRenderer = new MatteTrayMenuRenderer();
             System.Drawing.Color trayBg = System.Drawing.Color.FromArgb(24, 26, 29);
