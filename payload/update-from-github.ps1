@@ -10,17 +10,26 @@ if ($Silent) { $NoPause = $true }
 
 function Write-UpdProgress([int]$pct, [string]$msg) {
     if (-not $Silent) { return }
-    try { Write-Output ("UM_PROGRESS|" + $pct + "|" + ($msg -replace '[\r\n|]', ' ')) } catch {}
+    try {
+        [Console]::Out.WriteLine(("UM_PROGRESS|" + $pct + "|" + ($msg -replace '[\r\n|]', ' ')))
+        [Console]::Out.Flush()
+    } catch {}
 }
 
 function Write-UpdDone([string]$ver) {
     if (-not $Silent) { return }
-    try { Write-Output ("UM_DONE|" + $ver) } catch {}
+    try {
+        [Console]::Out.WriteLine(("UM_DONE|" + $ver))
+        [Console]::Out.Flush()
+    } catch {}
 }
 
 function Write-UpdError([string]$msg) {
     if (-not $Silent) { return }
-    try { Write-Output ("UM_ERROR|" + ($msg -replace '[\r\n|]', ' ')) } catch {}
+    try {
+        [Console]::Out.WriteLine(("UM_ERROR|" + ($msg -replace '[\r\n|]', ' ')))
+        [Console]::Out.Flush()
+    } catch {}
 }
 
 $ErrorActionPreference = 'Continue'
@@ -249,7 +258,7 @@ function Get-BranchCommitSha([string]$token) {
     return $ghBranch
 }
 
-function Download-GitBlobsBatch([array]$items, [string]$token, [string]$rawRef = "") {
+function Download-GitBlobsBatch([array]$items, [string]$token, [string]$rawRef = "", [long]$expectedBytes = 0) {
     if (-not $items -or $items.Count -eq 0) { return $true }
     if ($items.Count -gt 30) { return $false }
 
@@ -321,9 +330,41 @@ function Download-GitBlobsBatch([array]$items, [string]$token, [string]$rawRef =
                 $psi.RedirectStandardError = $true
                 $psi.CreateNoWindow = $true
                 $p = [System.Diagnostics.Process]::Start($psi)
-                $null = $p.StandardError.ReadToEnd()
-                $p.WaitForExit()
+                $errTask = $p.StandardError.ReadToEndAsync()
+                $totalExpected = $expectedBytes
+                if ($totalExpected -le 0) {
+                    foreach ($pm in $partMap) {
+                        try { $totalExpected += [long]$pm.Item.Size } catch {}
+                    }
+                }
+                $lastPctSent = -1
+                while (-not $p.WaitForExit(140)) {
+                    if ($totalExpected -gt 0) {
+                        [long]$curBytes = 0
+                        foreach ($pm in $partMap) {
+                            try {
+                                if ([System.IO.File]::Exists($pm.PartPath)) {
+                                    $curBytes += (New-Object System.IO.FileInfo($pm.PartPath)).Length
+                                }
+                            } catch {}
+                        }
+                        if ($curBytes -gt 0) {
+                            $frac = [Math]::Min(1.0, ([double]$curBytes) / ([double]$totalExpected))
+                            $pctNow = 40 + [int][Math]::Round($frac * 38.0)
+                            if ($pctNow -gt $lastPctSent) {
+                                $lastPctSent = $pctNow
+                                $curKb = [Math]::Max(1, [int][Math]::Floor($curBytes / 1024.0))
+                                $totKb = [Math]::Max(1, [int][Math]::Ceiling($totalExpected / 1024.0))
+                                if ($curKb -gt $totKb) { $curKb = $totKb }
+                                Write-UpdProgress $pctNow ("Загрузка обновления (" + $curKb + " / " + $totKb + " КБ)...")
+                            }
+                        }
+                    }
+                }
+                try { $null = $errTask.GetAwaiter().GetResult() } catch {}
                 try { if ([System.IO.File]::Exists($cfgPath)) { [System.IO.File]::Delete($cfgPath) } } catch {}
+
+                Write-UpdProgress 82 "Проверка целостности файлов..."
 
                 $allOk = ($p.ExitCode -eq 0)
                 if ($allOk) {
@@ -364,6 +405,7 @@ function Invoke-IncrementalUpdate([string]$token) {
     Write-UpdProgress 15 "Проверка файлов на GitHub..."
     $tree = Get-GitHubRepoTree $token
     if (-not $tree -or $tree.Count -eq 0) { return "FALLBACK" }
+    Write-UpdProgress 28 "Сравнение локальных файлов..."
 
     $cachedShas = @{}
     $cfgShasPath = Join-Path $baseDir "config-shas.json"
@@ -493,7 +535,7 @@ function Sync-VersionedAppIconShortcuts([string]$basePath) {
     }
 
     $kb = [Math]::Max(1, [int][Math]::Ceiling($totalBytes / 1024.0))
-    Write-UpdProgress 35 ("Загрузка " + $changed.Count + " файл(ов), ~" + $kb + " КБ...")
+    Write-UpdProgress 38 ("Загрузка " + $changed.Count + " файл(ов), ~" + $kb + " КБ...")
     Write-Host ""
     Write-Host ("[1/2] Инкрементальное обновление: " + $changed.Count + " файл(ов), ~" + $kb + " КБ...") -ForegroundColor Cyan
 
@@ -531,20 +573,21 @@ function Sync-VersionedAppIconShortcuts([string]$basePath) {
         }
     }
 
-    if (-not (Download-GitBlobsBatch $dlQueue.ToArray() $token)) {
+    if (-not (Download-GitBlobsBatch $dlQueue.ToArray() $token "" $totalBytes)) {
         Remove-Item -LiteralPath $workDir -Recurse -Force -ErrorAction SilentlyContinue
         return "FALLBACK"
     }
     Get-ChildItem -LiteralPath $stageDir -Recurse -File -ErrorAction SilentlyContinue | Unblock-File -ErrorAction SilentlyContinue
 
     if (-not $needsAdmin) {
-        Write-UpdProgress 80 "Применение без перезапуска VPN..."
+        Write-UpdProgress 92 "Применение обновления и перезапуск..."
         Write-Host "[2/2] Быстрое применение без перезапуска VPN..." -ForegroundColor Cyan
+        Start-Sleep -Milliseconds 340
         $guiWasRunning = $false
         if (Get-Process -Name "UnityMeshVPN" -ErrorAction SilentlyContinue) {
             $guiWasRunning = $true
             Get-Process -Name "UnityMeshVPN" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
-            for ($w = 0; $w -lt 15; $w++) {
+            for ($w = 0; $w -lt 30; $w++) {
                 if (-not (Get-Process -Name "UnityMeshVPN" -ErrorAction SilentlyContinue)) { break }
                 Start-Sleep -Milliseconds 100
             }

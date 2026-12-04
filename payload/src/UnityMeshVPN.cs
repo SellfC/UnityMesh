@@ -2426,7 +2426,53 @@ namespace UnityMeshVPNApp
         private long _powerDetentStartStamp;
         private bool _mapRenderingHooked;
 
+        private bool _tabSlideActive;
+        private long _tabSlideStartStamp;
+        private double _tabSlideDurationMs = 330.0;
+        private int _tabSlideFromIdx = -1;
+        private int _tabSlideToIdx;
+        private double _tabSlideDir = 1.0;
+        private bool _tabPillSpringActive;
+        private double _tabPillX;
+        private double _tabPillVel;
+        private double _tabPillTargetX;
+        private bool _tabTextBlendActive;
+        private long _tabTextBlendStartStamp;
+        private long _uiAnimLastStamp;
+        private double _tabColWidth = 120.0;
+
+        private Grid _popoverLayer;
+        private Border _popoverBackdrop;
+        private Canvas _popoverCanvas;
+        private Border _popoverCard;
+        private ScaleTransform _popoverScale;
+        private TranslateTransform _popoverTranslate;
+        private Grid _popoverContentGrid;
+        private Border _popoverHoverPill;
+        private TranslateTransform _popoverPillTranslate;
+        private StackPanel _popoverItemsHost;
+        private bool _popoverVisible;
+        private bool _popoverAnimatingOpen;
+        private bool _popoverAnimActive;
+        private long _popoverAnimStartStamp;
+        private bool _popoverOpensUpward;
+        private bool _popoverHoverPillSpringActive;
+        private bool _popoverHoverPillVisible;
+        private double _popoverPillY;
+        private double _popoverPillVel;
+        private double _popoverPillTargetY;
+        private double _popoverPillOpacity;
+
+        private Border _updateProgFill;
+        private ScaleTransform _updateProgFillScale;
+        private TextBlock _updateProgressPctText;
+        private TranslateTransform _updateCardTranslate;
+        private bool _updateProgAnimActive;
+        private double _updateProgCurrent;
+        private double _updateProgTarget;
+
         private Grid _tabGrid;
+        private Grid _tabPillHost;
         private Border _tabIndicator;
         private TranslateTransform _tabIndicatorTranslate;
         private ScaleTransform _tabIndicatorScale;
@@ -2467,7 +2513,7 @@ namespace UnityMeshVPNApp
         private WpfButton _startSvcBtn;
         private Border _updateProgressCard;
         private TextBlock _updateProgressText;
-        private System.Windows.Controls.ProgressBar _updateProgressBar;
+        private Grid _rootGrid;
 
         private Border _gamesBadge;
         private TextBlock _gamesBadgeText;
@@ -3319,7 +3365,12 @@ namespace UnityMeshVPNApp
         {
             return _mapAnimActive || _mapRippleActive || _mapColorBlendActive ||
                    _mapConnectingPulseActive || _powerOrbitActive || (_powerOrbitOpacity > 0.005) ||
-                   _powerPulseActive || _powerDetentActive;
+                   _powerPulseActive || _powerDetentActive ||
+                   _tabSlideActive || _tabPillSpringActive || _tabTextBlendActive ||
+                   _popoverAnimActive || _popoverHoverPillSpringActive ||
+                   (_popoverHoverPillVisible && _popoverPillOpacity < 0.99) ||
+                   (!_popoverHoverPillVisible && _popoverPillOpacity > 0.01) ||
+                   _updateProgAnimActive;
         }
 
         private void HookMapRendering(bool enable)
@@ -3336,6 +3387,25 @@ namespace UnityMeshVPNApp
             }
         }
 
+        private static void ClearPanelGpuCache(UIElement el)
+        {
+            if (el != null && el.CacheMode != null)
+            {
+                el.CacheMode = null;
+            }
+        }
+
+        private static void EnsurePanelGpuCache(UIElement el)
+        {
+            if (el != null && el.CacheMode == null)
+            {
+                BitmapCache bc = new BitmapCache();
+                bc.RenderAtScale = 1.5;
+                bc.SnapsToDevicePixels = false;
+                el.CacheMode = bc;
+            }
+        }
+
         private void StopMapAnimTimer(bool snapToTarget)
         {
             _mapAnimActive = false;
@@ -3347,6 +3417,12 @@ namespace UnityMeshVPNApp
             _powerOrbitOpacity = 0.0;
             _powerPulseActive = false;
             _powerDetentActive = false;
+            _tabSlideActive = false;
+            _tabPillSpringActive = false;
+            _tabTextBlendActive = false;
+            _popoverAnimActive = false;
+            _popoverHoverPillSpringActive = false;
+            _updateProgAnimActive = false;
             HookMapRendering(false);
             if (_powerOrbitCanvas != null) _powerOrbitCanvas.Opacity = 0.0;
             if (_powerPulseRing != null) _powerPulseRing.Opacity = 0.0;
@@ -3358,6 +3434,31 @@ namespace UnityMeshVPNApp
                 _mapRippleProgress = 1.0;
                 _mapColorCurrent = _mapColorTo;
                 RenderRouteMap();
+
+                UIElement[] panels = new UIElement[] { _tabHomePanel, _tabAppsPanel, _tabSettingsPanel };
+                TranslateTransform[] txList = new TranslateTransform[] { _tabHomeTranslate, _tabAppsTranslate, _tabSettingsTranslate };
+                ScaleTransform[] scList = new ScaleTransform[] { _tabHomeScale, _tabAppsScale, _tabSettingsScale };
+                for (int k = 0; k < 3; k++)
+                {
+                    ClearPanelGpuCache(panels[k]);
+                    ResetTabPanelTransform(panels[k], txList[k], scList[k]);
+                    if (panels[k] != null)
+                    {
+                        panels[k].Visibility = (k == _activeTabIndex) ? Visibility.Visible : Visibility.Collapsed;
+                    }
+                }
+                _tabPillX = _tabPillTargetX;
+                _tabPillVel = 0.0;
+                if (_tabIndicatorTranslate != null) _tabIndicatorTranslate.X = _tabPillX;
+                if (_tabIndicatorScale != null) _tabIndicatorScale.ScaleX = 1.0;
+                if (_tabHomeTextBrush != null) _tabHomeTextBrush.Color = ColorFromHex((_activeTabIndex == 0) ? "#DEDAD2" : "#6E7278");
+                if (_tabAppsTextBrush != null) _tabAppsTextBrush.Color = ColorFromHex((_activeTabIndex == 1) ? "#DEDAD2" : "#6E7278");
+                if (_tabSettingsTextBrush != null) _tabSettingsTextBrush.Color = ColorFromHex((_activeTabIndex == 2) ? "#DEDAD2" : "#6E7278");
+
+                if (_popoverVisible && _popoverLayer != null)
+                {
+                    ClosePopover(false);
+                }
             }
         }
 
@@ -3612,7 +3713,218 @@ namespace UnityMeshVPNApp
                 }
             }
 
-            RenderRouteMap();
+            if (_mapAnimActive || _mapRippleActive || _mapColorBlendActive || _mapConnectingPulseActive || _powerOrbitActive || _powerOrbitOpacity > 0.005)
+            {
+                RenderRouteMap();
+            }
+
+            double uiDt = Math.Min(0.032, Math.Max(0.001, (nowStamp - _uiAnimLastStamp) / freq));
+            _uiAnimLastStamp = nowStamp;
+
+            if (_tabSlideActive)
+            {
+                double tElapsed = ((nowStamp - _tabSlideStartStamp) * 1000.0) / freq;
+                double tt = Clamp01(tElapsed / Math.Max(1.0, _tabSlideDurationMs));
+                double eq = EaseOutQuint(tt);
+                double fadeOut = 1.0 - EaseOutCubic(Clamp01(tt / 0.46));
+                double fadeIn = EaseOutCubic(Clamp01((tt - 0.08) / 0.72));
+
+                UIElement[] panels = new UIElement[] { _tabHomePanel, _tabAppsPanel, _tabSettingsPanel };
+                TranslateTransform[] txList = new TranslateTransform[] { _tabHomeTranslate, _tabAppsTranslate, _tabSettingsTranslate };
+                ScaleTransform[] scList = new ScaleTransform[] { _tabHomeScale, _tabAppsScale, _tabSettingsScale };
+
+                if (_tabSlideFromIdx >= 0 && _tabSlideFromIdx <= 2 && _tabSlideFromIdx != _tabSlideToIdx)
+                {
+                    UIElement outP = panels[_tabSlideFromIdx];
+                    TranslateTransform outTx = txList[_tabSlideFromIdx];
+                    ScaleTransform outSc = scList[_tabSlideFromIdx];
+                    if (outP != null) outP.Opacity = fadeOut;
+                    if (outTx != null) outTx.X = Lerp(0.0, -56.0 * _tabSlideDir, eq);
+                    if (outSc != null) { double s = Lerp(1.0, 0.986, eq); outSc.ScaleX = s; outSc.ScaleY = s; }
+                }
+
+                if (_tabSlideToIdx >= 0 && _tabSlideToIdx <= 2)
+                {
+                    UIElement inP = panels[_tabSlideToIdx];
+                    TranslateTransform inTx = txList[_tabSlideToIdx];
+                    ScaleTransform inSc = scList[_tabSlideToIdx];
+                    if (inP != null) inP.Opacity = fadeIn;
+                    if (inTx != null) inTx.X = Lerp(52.0 * _tabSlideDir, 0.0, eq);
+                    if (inSc != null) { double s = Lerp(0.986, 1.0, eq); inSc.ScaleX = s; inSc.ScaleY = s; }
+
+                    if (_tabSlideToIdx == 1 && _appsListStack != null)
+                    {
+                        int rCount = 0;
+                        for (int ci = 0; ci < _appsListStack.Children.Count && rCount < 8; ci++)
+                        {
+                            Border rWrap = _appsListStack.Children[ci] as Border;
+                            if (rWrap == null || rWrap.Height == 1.0) continue;
+                            TranslateTransform rtx = rWrap.RenderTransform as TranslateTransform;
+                            double rowStart = rCount * 0.045;
+                            double rt = Clamp01((tt - rowStart) / Math.Max(0.25, 0.85 - rowStart));
+                            double req = EaseOutQuint(rt);
+                            rWrap.Opacity = Lerp(0.20, 1.0, req);
+                            if (rtx != null) rtx.Y = Lerp(10.0, 0.0, req);
+                            rCount++;
+                        }
+                    }
+                }
+
+                if (tt >= 1.0)
+                {
+                    _tabSlideActive = false;
+                    if (_tabSlideFromIdx >= 0 && _tabSlideFromIdx <= 2 && _tabSlideFromIdx != _tabSlideToIdx && panels[_tabSlideFromIdx] != null)
+                    {
+                        ClearPanelGpuCache(panels[_tabSlideFromIdx]);
+                        ResetTabPanelTransform(panels[_tabSlideFromIdx], txList[_tabSlideFromIdx], scList[_tabSlideFromIdx]);
+                        panels[_tabSlideFromIdx].Visibility = Visibility.Collapsed;
+                    }
+                    if (_tabSlideToIdx >= 0 && _tabSlideToIdx <= 2)
+                    {
+                        ClearPanelGpuCache(panels[_tabSlideToIdx]);
+                        ResetTabPanelTransform(panels[_tabSlideToIdx], txList[_tabSlideToIdx], scList[_tabSlideToIdx]);
+                        if (_tabSlideToIdx == 1 && _appsListStack != null)
+                        {
+                            for (int ci = 0; ci < _appsListStack.Children.Count; ci++)
+                            {
+                                Border rWrap = _appsListStack.Children[ci] as Border;
+                                if (rWrap == null || rWrap.Height == 1.0) continue;
+                                rWrap.Opacity = 1.0;
+                                TranslateTransform rtx = rWrap.RenderTransform as TranslateTransform;
+                                if (rtx != null) rtx.Y = 0.0;
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (_tabPillSpringActive && _tabIndicatorTranslate != null)
+            {
+                double remDt = uiDt;
+                while (remDt > 0.0001)
+                {
+                    double stepDt = Math.Min(0.012, remDt);
+                    double force = 470.0 * (_tabPillTargetX - _tabPillX) - 34.0 * _tabPillVel;
+                    _tabPillVel += force * stepDt;
+                    _tabPillX += _tabPillVel * stepDt;
+                    remDt -= stepDt;
+                }
+                _tabIndicatorTranslate.X = _tabPillX;
+                if (_tabIndicatorScale != null)
+                {
+                    double stretch = 1.0 + Math.Min(0.085, Math.Abs(_tabPillVel) * 0.00018);
+                    _tabIndicatorScale.ScaleX = stretch;
+                }
+                if (Math.Abs(_tabPillTargetX - _tabPillX) < 0.12 && Math.Abs(_tabPillVel) < 1.2)
+                {
+                    _tabPillX = _tabPillTargetX;
+                    _tabPillVel = 0.0;
+                    _tabIndicatorTranslate.X = _tabPillTargetX;
+                    if (_tabIndicatorScale != null) _tabIndicatorScale.ScaleX = 1.0;
+                    _tabPillSpringActive = false;
+                }
+            }
+
+            if (_tabTextBlendActive)
+            {
+                double bElapsed = ((nowStamp - _tabTextBlendStartStamp) * 1000.0) / freq;
+                double bt = Clamp01(bElapsed / 240.0);
+                double be = EaseOutCubic(bt);
+                WpfColor activeC = ColorFromHex("#DEDAD2");
+                WpfColor inactiveC = ColorFromHex("#6E7278");
+                if (_tabHomeTextBrush != null) _tabHomeTextBrush.Color = LerpColor(inactiveC, activeC, (_activeTabIndex == 0) ? be : (1.0 - be));
+                if (_tabAppsTextBrush != null) _tabAppsTextBrush.Color = LerpColor(inactiveC, activeC, (_activeTabIndex == 1) ? be : (1.0 - be));
+                if (_tabSettingsTextBrush != null) _tabSettingsTextBrush.Color = LerpColor(inactiveC, activeC, (_activeTabIndex == 2) ? be : (1.0 - be));
+                if (bt >= 1.0)
+                {
+                    if (_tabHomeTextBrush != null) _tabHomeTextBrush.Color = (_activeTabIndex == 0) ? activeC : inactiveC;
+                    if (_tabAppsTextBrush != null) _tabAppsTextBrush.Color = (_activeTabIndex == 1) ? activeC : inactiveC;
+                    if (_tabSettingsTextBrush != null) _tabSettingsTextBrush.Color = (_activeTabIndex == 2) ? activeC : inactiveC;
+                    _tabTextBlendActive = false;
+                }
+            }
+
+            if (_popoverAnimActive && _popoverLayer != null && _popoverCard != null)
+            {
+                double pElapsed = ((nowStamp - _popoverAnimStartStamp) * 1000.0) / freq;
+                double durMs = _popoverAnimatingOpen ? 270.0 : 175.0;
+                double pt = Clamp01(pElapsed / durMs);
+                double pe = _popoverAnimatingOpen ? EaseOutQuint(pt) : EaseOutCubic(pt);
+                double slideOffset = _popoverOpensUpward ? 12.0 : -12.0;
+
+                if (_popoverAnimatingOpen)
+                {
+                    if (_popoverBackdrop != null) _popoverBackdrop.Opacity = EaseOutCubic(Clamp01(pt / 0.72));
+                    _popoverCard.Opacity = EaseOutCubic(Clamp01(pt / 0.65));
+                    if (_popoverScale != null) { double s = Lerp(0.93, 1.0, pe); _popoverScale.ScaleX = s; _popoverScale.ScaleY = s; }
+                    if (_popoverTranslate != null) _popoverTranslate.Y = Lerp(slideOffset, 0.0, pe);
+                }
+                else
+                {
+                    if (_popoverBackdrop != null) _popoverBackdrop.Opacity = 1.0 - pe;
+                    _popoverCard.Opacity = 1.0 - pe;
+                    if (_popoverScale != null) { double s = Lerp(1.0, 0.94, pe); _popoverScale.ScaleX = s; _popoverScale.ScaleY = s; }
+                    if (_popoverTranslate != null) _popoverTranslate.Y = Lerp(0.0, slideOffset * 0.65, pe);
+                }
+
+                if (pt >= 1.0)
+                {
+                    _popoverAnimActive = false;
+                    ClearPanelGpuCache(_popoverCard);
+                    if (!_popoverAnimatingOpen)
+                    {
+                        _popoverLayer.Visibility = Visibility.Collapsed;
+                        _popoverVisible = false;
+                        if (_popoverItemsHost != null) _popoverItemsHost.Children.Clear();
+                    }
+                }
+            }
+
+            if (_popoverVisible && (_popoverHoverPillSpringActive ||
+                (_popoverHoverPillVisible && _popoverPillOpacity < 0.99) ||
+                (!_popoverHoverPillVisible && _popoverPillOpacity > 0.01)))
+            {
+                double targetOp = _popoverHoverPillVisible ? 1.0 : 0.0;
+                double opStep = Math.Min(1.0, uiDt * 14.0);
+                _popoverPillOpacity = Lerp(_popoverPillOpacity, targetOp, opStep);
+                if (Math.Abs(_popoverPillOpacity - targetOp) < 0.01) _popoverPillOpacity = targetOp;
+
+                double remDt = uiDt;
+                while (remDt > 0.0001)
+                {
+                    double stepDt = Math.Min(0.012, remDt);
+                    double force = 560.0 * (_popoverPillTargetY - _popoverPillY) - 36.0 * _popoverPillVel;
+                    _popoverPillVel += force * stepDt;
+                    _popoverPillY += _popoverPillVel * stepDt;
+                    remDt -= stepDt;
+                }
+                if (_popoverHoverPill != null) _popoverHoverPill.Opacity = _popoverPillOpacity;
+                if (_popoverPillTranslate != null) _popoverPillTranslate.Y = _popoverPillY;
+                if (Math.Abs(_popoverPillTargetY - _popoverPillY) < 0.12 && Math.Abs(_popoverPillVel) < 1.5)
+                {
+                    _popoverPillY = _popoverPillTargetY;
+                    _popoverPillVel = 0.0;
+                    if (_popoverPillTranslate != null) _popoverPillTranslate.Y = _popoverPillTargetY;
+                    _popoverHoverPillSpringActive = false;
+                }
+            }
+
+            if (_updateProgAnimActive && _updateProgFillScale != null)
+            {
+                double diff = _updateProgTarget - _updateProgCurrent;
+                double step = Math.Min(1.0, uiDt * 10.5);
+                _updateProgCurrent += diff * step;
+                if (Math.Abs(diff) < 0.15)
+                {
+                    _updateProgCurrent = _updateProgTarget;
+                    _updateProgAnimActive = false;
+                }
+                _updateProgFillScale.ScaleX = Clamp01(_updateProgCurrent / 100.0);
+                if (_updateProgressPctText != null)
+                {
+                    _updateProgressPctText.Text = Math.Round(_updateProgCurrent) + "%";
+                }
+            }
 
             if (!AnyVisualAnimRunning())
             {
@@ -4262,17 +4574,17 @@ namespace UnityMeshVPNApp
                 "</Border>" +
                 "<ControlTemplate.Triggers>" +
                 "<Trigger Property=\"IsMouseOver\" Value=\"True\">" +
-                "<Trigger.EnterActions><BeginStoryboard><Storyboard><DoubleAnimation Storyboard.TargetName=\"hoverMask\" Storyboard.TargetProperty=\"Opacity\" To=\"1\" Duration=\"0:0:0.13\"/></Storyboard></BeginStoryboard></Trigger.EnterActions>" +
-                "<Trigger.ExitActions><BeginStoryboard><Storyboard><DoubleAnimation Storyboard.TargetName=\"hoverMask\" Storyboard.TargetProperty=\"Opacity\" To=\"0\" Duration=\"0:0:0.14\"/></Storyboard></BeginStoryboard></Trigger.ExitActions>" +
+                "<Trigger.EnterActions><BeginStoryboard><Storyboard><DoubleAnimation Storyboard.TargetName=\"hoverMask\" Storyboard.TargetProperty=\"Opacity\" To=\"1\" Duration=\"0:0:0.14\"><DoubleAnimation.EasingFunction><QuinticEase EasingMode=\"EaseOut\"/></DoubleAnimation.EasingFunction></DoubleAnimation></Storyboard></BeginStoryboard></Trigger.EnterActions>" +
+                "<Trigger.ExitActions><BeginStoryboard><Storyboard><DoubleAnimation Storyboard.TargetName=\"hoverMask\" Storyboard.TargetProperty=\"Opacity\" To=\"0\" Duration=\"0:0:0.16\"><DoubleAnimation.EasingFunction><QuinticEase EasingMode=\"EaseOut\"/></DoubleAnimation.EasingFunction></DoubleAnimation></Storyboard></BeginStoryboard></Trigger.ExitActions>" +
                 "</Trigger>" +
                 "<Trigger Property=\"IsPressed\" Value=\"True\">" +
                 "<Trigger.EnterActions><BeginStoryboard><Storyboard>" +
-                "<DoubleAnimation Storyboard.TargetName=\"bdScale\" Storyboard.TargetProperty=\"ScaleX\" To=\"0.975\" Duration=\"0:0:0.08\"/>" +
-                "<DoubleAnimation Storyboard.TargetName=\"bdScale\" Storyboard.TargetProperty=\"ScaleY\" To=\"0.975\" Duration=\"0:0:0.08\"/>" +
+                "<DoubleAnimation Storyboard.TargetName=\"bdScale\" Storyboard.TargetProperty=\"ScaleX\" To=\"0.972\" Duration=\"0:0:0.09\"><DoubleAnimation.EasingFunction><QuinticEase EasingMode=\"EaseOut\"/></DoubleAnimation.EasingFunction></DoubleAnimation>" +
+                "<DoubleAnimation Storyboard.TargetName=\"bdScale\" Storyboard.TargetProperty=\"ScaleY\" To=\"0.972\" Duration=\"0:0:0.09\"><DoubleAnimation.EasingFunction><QuinticEase EasingMode=\"EaseOut\"/></DoubleAnimation.EasingFunction></DoubleAnimation>" +
                 "</Storyboard></BeginStoryboard></Trigger.EnterActions>" +
                 "<Trigger.ExitActions><BeginStoryboard><Storyboard>" +
-                "<DoubleAnimation Storyboard.TargetName=\"bdScale\" Storyboard.TargetProperty=\"ScaleX\" To=\"1.0\" Duration=\"0:0:0.14\"/>" +
-                "<DoubleAnimation Storyboard.TargetName=\"bdScale\" Storyboard.TargetProperty=\"ScaleY\" To=\"1.0\" Duration=\"0:0:0.14\"/>" +
+                "<DoubleAnimation Storyboard.TargetName=\"bdScale\" Storyboard.TargetProperty=\"ScaleX\" To=\"1.0\" Duration=\"0:0:0.18\"><DoubleAnimation.EasingFunction><QuinticEase EasingMode=\"EaseOut\"/></DoubleAnimation.EasingFunction></DoubleAnimation>" +
+                "<DoubleAnimation Storyboard.TargetName=\"bdScale\" Storyboard.TargetProperty=\"ScaleY\" To=\"1.0\" Duration=\"0:0:0.18\"><DoubleAnimation.EasingFunction><QuinticEase EasingMode=\"EaseOut\"/></DoubleAnimation.EasingFunction></DoubleAnimation>" +
                 "</Storyboard></BeginStoryboard></Trigger.ExitActions>" +
                 "</Trigger>" +
                 "<Trigger Property=\"IsEnabled\" Value=\"False\"><Setter TargetName=\"bd\" Property=\"Opacity\" Value=\"0.45\"/></Trigger>" +
@@ -4374,20 +4686,20 @@ namespace UnityMeshVPNApp
                 "<ControlTemplate.Triggers>" +
                 "<Trigger Property=\"IsChecked\" Value=\"True\">" +
                 "<Trigger.EnterActions><BeginStoryboard><Storyboard>" +
-                "<DoubleAnimation Storyboard.TargetName=\"activeFill\" Storyboard.TargetProperty=\"Opacity\" To=\"1\" Duration=\"0:0:0.20\" DecelerationRatio=\"0.75\"/>" +
-                "<DoubleAnimation Storyboard.TargetName=\"thumbTx\" Storyboard.TargetProperty=\"X\" To=\"18\" Duration=\"0:0:0.24\" DecelerationRatio=\"0.82\"/>" +
+                "<DoubleAnimation Storyboard.TargetName=\"activeFill\" Storyboard.TargetProperty=\"Opacity\" To=\"1\" Duration=\"0:0:0.20\"><DoubleAnimation.EasingFunction><QuinticEase EasingMode=\"EaseOut\"/></DoubleAnimation.EasingFunction></DoubleAnimation>" +
+                "<DoubleAnimation Storyboard.TargetName=\"thumbTx\" Storyboard.TargetProperty=\"X\" To=\"18\" Duration=\"0:0:0.25\"><DoubleAnimation.EasingFunction><QuinticEase EasingMode=\"EaseOut\"/></DoubleAnimation.EasingFunction></DoubleAnimation>" +
                 "</Storyboard></BeginStoryboard></Trigger.EnterActions>" +
                 "<Trigger.ExitActions><BeginStoryboard><Storyboard>" +
-                "<DoubleAnimation Storyboard.TargetName=\"activeFill\" Storyboard.TargetProperty=\"Opacity\" To=\"0\" Duration=\"0:0:0.18\" DecelerationRatio=\"0.75\"/>" +
-                "<DoubleAnimation Storyboard.TargetName=\"thumbTx\" Storyboard.TargetProperty=\"X\" To=\"0\" Duration=\"0:0:0.24\" DecelerationRatio=\"0.82\"/>" +
+                "<DoubleAnimation Storyboard.TargetName=\"activeFill\" Storyboard.TargetProperty=\"Opacity\" To=\"0\" Duration=\"0:0:0.18\"><DoubleAnimation.EasingFunction><QuinticEase EasingMode=\"EaseOut\"/></DoubleAnimation.EasingFunction></DoubleAnimation>" +
+                "<DoubleAnimation Storyboard.TargetName=\"thumbTx\" Storyboard.TargetProperty=\"X\" To=\"0\" Duration=\"0:0:0.25\"><DoubleAnimation.EasingFunction><QuinticEase EasingMode=\"EaseOut\"/></DoubleAnimation.EasingFunction></DoubleAnimation>" +
                 "</Storyboard></BeginStoryboard></Trigger.ExitActions>" +
                 "</Trigger>" +
                 "<Trigger Property=\"IsPressed\" Value=\"True\">" +
                 "<Trigger.EnterActions><BeginStoryboard><Storyboard>" +
-                "<DoubleAnimation Storyboard.TargetName=\"thumbSc\" Storyboard.TargetProperty=\"ScaleX\" To=\"1.16\" Duration=\"0:0:0.08\"/>" +
+                "<DoubleAnimation Storyboard.TargetName=\"thumbSc\" Storyboard.TargetProperty=\"ScaleX\" To=\"1.16\" Duration=\"0:0:0.09\"><DoubleAnimation.EasingFunction><QuinticEase EasingMode=\"EaseOut\"/></DoubleAnimation.EasingFunction></DoubleAnimation>" +
                 "</Storyboard></BeginStoryboard></Trigger.EnterActions>" +
                 "<Trigger.ExitActions><BeginStoryboard><Storyboard>" +
-                "<DoubleAnimation Storyboard.TargetName=\"thumbSc\" Storyboard.TargetProperty=\"ScaleX\" To=\"1.0\" Duration=\"0:0:0.14\"/>" +
+                "<DoubleAnimation Storyboard.TargetName=\"thumbSc\" Storyboard.TargetProperty=\"ScaleX\" To=\"1.0\" Duration=\"0:0:0.18\"><DoubleAnimation.EasingFunction><QuinticEase EasingMode=\"EaseOut\"/></DoubleAnimation.EasingFunction></DoubleAnimation>" +
                 "</Storyboard></BeginStoryboard></Trigger.ExitActions>" +
                 "</Trigger>" +
                 "<Trigger Property=\"IsMouseOver\" Value=\"True\"><Setter TargetName=\"track\" Property=\"BorderBrush\" Value=\"#4B5360\"/></Trigger>" +
@@ -4415,6 +4727,7 @@ namespace UnityMeshVPNApp
             _rootCard.RenderTransform = rootTxGroup;
 
             Grid rootGrid = new Grid();
+            _rootGrid = rootGrid;
             rootGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto }); // 0: Title bar
             rootGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto }); // 1: Top banners
             rootGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) }); // 2: Tab content
@@ -4626,6 +4939,7 @@ namespace UnityMeshVPNApp
             bannerGrid.Children.Add(_startSvcBtn);
             _daemonBanner.Child = bannerGrid;
 
+            _updateCardTranslate = new TranslateTransform(0.0, 0.0);
             _updateProgressCard = new Border();
             _updateProgressCard.Background = BrushFromHex("#202327");
             _updateProgressCard.BorderBrush = BrushFromHex("#383D45");
@@ -4633,34 +4947,52 @@ namespace UnityMeshVPNApp
             _updateProgressCard.CornerRadius = new CornerRadius(10);
             _updateProgressCard.Padding = new Thickness(10, 7, 10, 7);
             _updateProgressCard.Margin = new Thickness(0, 0, 0, 7);
+            _updateProgressCard.RenderTransform = _updateCardTranslate;
             _updateProgressCard.Visibility = Visibility.Collapsed;
 
             StackPanel updProgStack = new StackPanel();
+            Grid updHeaderRow = new Grid();
+            updHeaderRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            updHeaderRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
             _updateProgressText = new TextBlock();
             _updateProgressText.Text = "Обновление...";
             _updateProgressText.Foreground = BrushFromHex("#DEDAD2");
             _updateProgressText.FontSize = 11;
             _updateProgressText.FontWeight = FontWeights.Medium;
             _updateProgressText.TextTrimming = TextTrimming.CharacterEllipsis;
-            updProgStack.Children.Add(_updateProgressText);
+            Grid.SetColumn(_updateProgressText, 0);
 
-            string progBarXaml =
-                "<ControlTemplate xmlns=\"http://schemas.microsoft.com/winfx/2006/xaml/presentation\" xmlns:x=\"http://schemas.microsoft.com/winfx/2006/xaml\" TargetType=\"ProgressBar\">" +
-                "<Border x:Name=\"PART_Track\" CornerRadius=\"2.5\" Background=\"{TemplateBinding Background}\">" +
-                "<Border x:Name=\"PART_Indicator\" CornerRadius=\"2.5\" HorizontalAlignment=\"Left\" Background=\"{TemplateBinding Foreground}\"/>" +
-                "</Border></ControlTemplate>";
+            _updateProgressPctText = new TextBlock();
+            _updateProgressPctText.Text = "0%";
+            _updateProgressPctText.Foreground = BrushFromHex("#A8C4B2");
+            _updateProgressPctText.FontSize = 10.6;
+            _updateProgressPctText.FontWeight = FontWeights.SemiBold;
+            _updateProgressPctText.Margin = new Thickness(8, 0, 0, 0);
+            Grid.SetColumn(_updateProgressPctText, 1);
 
-            _updateProgressBar = new System.Windows.Controls.ProgressBar();
-            _updateProgressBar.Template = (ControlTemplate)XamlReader.Parse(progBarXaml);
-            _updateProgressBar.Height = 4;
-            _updateProgressBar.Minimum = 0;
-            _updateProgressBar.Maximum = 100;
-            _updateProgressBar.Value = 0;
-            _updateProgressBar.Margin = new Thickness(0, 6, 0, 0);
-            _updateProgressBar.Background = BrushFromHex("#282C32");
-            _updateProgressBar.Foreground = BrushFromHex("#7C9E89");
-            _updateProgressBar.BorderThickness = new Thickness(0);
-            updProgStack.Children.Add(_updateProgressBar);
+            updHeaderRow.Children.Add(_updateProgressText);
+            updHeaderRow.Children.Add(_updateProgressPctText);
+            updProgStack.Children.Add(updHeaderRow);
+
+            Border progTrack = new Border();
+            progTrack.Height = 4.5;
+            progTrack.CornerRadius = new CornerRadius(2.25);
+            progTrack.Background = BrushFromHex("#282C32");
+            progTrack.Margin = new Thickness(0, 6, 0, 0);
+            progTrack.ClipToBounds = true;
+
+            _updateProgFillScale = new ScaleTransform(0.0, 1.0);
+            _updateProgFill = new Border();
+            _updateProgFill.Height = 4.5;
+            _updateProgFill.CornerRadius = new CornerRadius(2.25);
+            _updateProgFill.Background = BrushFromHex("#7C9E89");
+            _updateProgFill.HorizontalAlignment = WpfHorizontalAlignment.Stretch;
+            _updateProgFill.RenderTransformOrigin = new System.Windows.Point(0.0, 0.5);
+            _updateProgFill.RenderTransform = _updateProgFillScale;
+            progTrack.Child = _updateProgFill;
+
+            updProgStack.Children.Add(progTrack);
             _updateProgressCard.Child = updProgStack;
 
             StackPanel topBanners = new StackPanel();
@@ -5736,19 +6068,36 @@ namespace UnityMeshVPNApp
             TransformGroup tabIndTx = new TransformGroup();
             tabIndTx.Children.Add(_tabIndicatorScale);
             tabIndTx.Children.Add(_tabIndicatorTranslate);
+
+            _tabPillHost = new Grid();
+            _tabPillHost.Width = 116;
+            _tabPillHost.HorizontalAlignment = WpfHorizontalAlignment.Left;
+            _tabPillHost.VerticalAlignment = VerticalAlignment.Stretch;
+            _tabPillHost.IsHitTestVisible = false;
+            _tabPillHost.RenderTransformOrigin = new System.Windows.Point(0.5, 0.5);
+            _tabPillHost.RenderTransform = tabIndTx;
+
+            Border tabPillBg = new Border();
+            tabPillBg.Background = BrushFromHex("#20242B");
+            tabPillBg.BorderBrush = BrushFromHex("#303641");
+            tabPillBg.BorderThickness = new Thickness(1);
+            tabPillBg.CornerRadius = new CornerRadius(9);
+            tabPillBg.Margin = new Thickness(4, 3, 4, 2);
+
             _tabIndicator = new Border();
             _tabIndicator.Background = BrushFromHex("#7C9E89");
             _tabIndicator.Height = 2.5;
+            _tabIndicator.Width = 28;
             _tabIndicator.CornerRadius = new CornerRadius(1.25);
-            _tabIndicator.HorizontalAlignment = WpfHorizontalAlignment.Left;
-            _tabIndicator.VerticalAlignment = VerticalAlignment.Top;
-            _tabIndicator.Width = 116;
-            _tabIndicator.IsHitTestVisible = false;
-            _tabIndicator.RenderTransformOrigin = new System.Windows.Point(0.5, 0.5);
-            _tabIndicator.RenderTransform = tabIndTx;
-            Grid.SetColumn(_tabIndicator, 0);
-            Grid.SetColumnSpan(_tabIndicator, 3);
-            _tabGrid.Children.Add(_tabIndicator);
+            _tabIndicator.HorizontalAlignment = WpfHorizontalAlignment.Center;
+            _tabIndicator.VerticalAlignment = VerticalAlignment.Bottom;
+            _tabIndicator.Margin = new Thickness(0, 0, 0, 2.5);
+
+            _tabPillHost.Children.Add(tabPillBg);
+            _tabPillHost.Children.Add(_tabIndicator);
+            Grid.SetColumn(_tabPillHost, 0);
+            Grid.SetColumnSpan(_tabPillHost, 3);
+            _tabGrid.Children.Add(_tabPillHost);
 
             _tabHomeTextBrush = new SolidColorBrush(ColorFromHex("#DEDAD2"));
             _tabHomeText = new TextBlock { Text = "Туннель", FontSize = 11.4, Foreground = _tabHomeTextBrush };
@@ -5793,6 +6142,88 @@ namespace UnityMeshVPNApp
 
             SelectTab(0);
             RenderRouteMap();
+
+            // 6. In-window animated Popover host (backdrop + spring card + gliding hover pill)
+            _popoverLayer = new Grid();
+            _popoverLayer.Visibility = Visibility.Collapsed;
+            Panel.SetZIndex(_popoverLayer, 90);
+            Grid.SetRow(_popoverLayer, 0);
+            Grid.SetRowSpan(_popoverLayer, 5);
+
+            _popoverBackdrop = new Border();
+            _popoverBackdrop.Background = BrushFromHex("#660B0D10");
+            _popoverBackdrop.Opacity = 0.0;
+            _popoverBackdrop.MouseLeftButtonDown += delegate(object s, MouseButtonEventArgs e)
+            {
+                e.Handled = true;
+                ClosePopover(true);
+            };
+            _popoverLayer.Children.Add(_popoverBackdrop);
+
+            _popoverCanvas = new Canvas();
+            _popoverCanvas.Background = WpfBrushes.Transparent;
+            _popoverCanvas.MouseLeftButtonDown += delegate(object s, MouseButtonEventArgs e)
+            {
+                if (e.Source == _popoverCanvas)
+                {
+                    e.Handled = true;
+                    ClosePopover(true);
+                }
+            };
+
+            _popoverScale = new ScaleTransform(1.0, 1.0);
+            _popoverTranslate = new TranslateTransform(0.0, 0.0);
+            TransformGroup popTxGroup = new TransformGroup();
+            popTxGroup.Children.Add(_popoverScale);
+            popTxGroup.Children.Add(_popoverTranslate);
+
+            _popoverCard = new Border();
+            _popoverCard.Background = BrushFromHex("#1B1E24");
+            _popoverCard.BorderBrush = BrushFromHex("#323842");
+            _popoverCard.BorderThickness = new Thickness(1);
+            _popoverCard.CornerRadius = new CornerRadius(14);
+            _popoverCard.Padding = new Thickness(5);
+            _popoverCard.MinWidth = 248;
+            _popoverCard.MaxWidth = 332;
+            _popoverCard.SnapsToDevicePixels = true;
+            _popoverCard.RenderTransform = popTxGroup;
+
+            _popoverContentGrid = new Grid();
+            _popoverPillTranslate = new TranslateTransform(0.0, 0.0);
+            _popoverHoverPill = new Border();
+            _popoverHoverPill.CornerRadius = new CornerRadius(9);
+            _popoverHoverPill.Background = BrushFromHex("#272C36");
+            _popoverHoverPill.BorderBrush = BrushFromHex("#353C48");
+            _popoverHoverPill.BorderThickness = new Thickness(1);
+            _popoverHoverPill.HorizontalAlignment = WpfHorizontalAlignment.Stretch;
+            _popoverHoverPill.VerticalAlignment = VerticalAlignment.Top;
+            _popoverHoverPill.Height = 30;
+            _popoverHoverPill.Opacity = 0.0;
+            _popoverHoverPill.IsHitTestVisible = false;
+            _popoverHoverPill.RenderTransform = _popoverPillTranslate;
+
+            _popoverItemsHost = new StackPanel();
+            _popoverItemsHost.MouseLeave += delegate
+            {
+                _popoverHoverPillVisible = false;
+                HookMapRendering(true);
+            };
+
+            _popoverContentGrid.Children.Add(_popoverHoverPill);
+            _popoverContentGrid.Children.Add(_popoverItemsHost);
+            _popoverCard.Child = _popoverContentGrid;
+            _popoverCanvas.Children.Add(_popoverCard);
+            _popoverLayer.Children.Add(_popoverCanvas);
+            rootGrid.Children.Add(_popoverLayer);
+
+            this.PreviewKeyDown += delegate(object s, System.Windows.Input.KeyEventArgs ke)
+            {
+                if (ke.Key == Key.Escape && _popoverVisible)
+                {
+                    ke.Handled = true;
+                    ClosePopover(true);
+                }
+            };
 
             _rootCard.Child = rootGrid;
             outerMargin.Child = _rootCard;
@@ -5841,207 +6272,109 @@ namespace UnityMeshVPNApp
             _activeTabIndex = idx;
             int token = ++_tabAnimToken;
 
-            StyleTabText(_tabHomeText, _tabHomeTextBrush, idx == 0, IsWindowActivelyShown());
-            StyleTabText(_tabAppsText, _tabAppsTextBrush, idx == 1, IsWindowActivelyShown());
-            StyleTabText(_tabSettingsText, _tabSettingsTextBrush, idx == 2, IsWindowActivelyShown());
+            bool canAnim = (prevIdx != idx) && IsWindowActivelyShown();
+            if (canAnim)
+            {
+                _uiAnimLastStamp = Stopwatch.GetTimestamp();
+                _tabTextBlendStartStamp = _uiAnimLastStamp;
+                _tabTextBlendActive = true;
+                if (_tabHomeText != null) _tabHomeText.FontWeight = (idx == 0) ? FontWeights.SemiBold : FontWeights.Medium;
+                if (_tabAppsText != null) _tabAppsText.FontWeight = (idx == 1) ? FontWeights.SemiBold : FontWeights.Medium;
+                if (_tabSettingsText != null) _tabSettingsText.FontWeight = (idx == 2) ? FontWeights.SemiBold : FontWeights.Medium;
+            }
+            else
+            {
+                _tabTextBlendActive = false;
+                StyleTabText(_tabHomeText, _tabHomeTextBrush, idx == 0, false);
+                StyleTabText(_tabAppsText, _tabAppsTextBrush, idx == 1, false);
+                StyleTabText(_tabSettingsText, _tabSettingsTextBrush, idx == 2, false);
+            }
 
-            bool shouldAnimate = (prevIdx != idx) && IsWindowActivelyShown();
-            UpdateTabIndicator(idx, shouldAnimate);
+            UpdateTabIndicator(idx, canAnim);
 
             UIElement[] panels = new UIElement[] { _tabHomePanel, _tabAppsPanel, _tabSettingsPanel };
             TranslateTransform[] txList = new TranslateTransform[] { _tabHomeTranslate, _tabAppsTranslate, _tabSettingsTranslate };
             ScaleTransform[] scList = new ScaleTransform[] { _tabHomeScale, _tabAppsScale, _tabSettingsScale };
 
-            UIElement activePanel = panels[idx];
-            TranslateTransform activeTx = txList[idx];
-            ScaleTransform activeSc = scList[idx];
-            UIElement prevPanel = (prevIdx >= 0 && prevIdx <= 2 && prevIdx != idx) ? panels[prevIdx] : null;
-            TranslateTransform prevTx = (prevIdx >= 0 && prevIdx <= 2 && prevIdx != idx) ? txList[prevIdx] : null;
-            ScaleTransform prevSc = (prevIdx >= 0 && prevIdx <= 2 && prevIdx != idx) ? scList[prevIdx] : null;
-
-            for (int k = 0; k < 3; k++)
+            if (canAnim)
             {
-                if (k == idx || (shouldAnimate && k == prevIdx)) continue;
-                if (panels[k] != null)
+                int prevOut = _tabSlideActive ? _tabSlideToIdx : prevIdx;
+                for (int k = 0; k < 3; k++)
                 {
+                    if (k == idx || k == prevOut) continue;
+                    ClearPanelGpuCache(panels[k]);
                     ResetTabPanelTransform(panels[k], txList[k], scList[k]);
-                    panels[k].Visibility = Visibility.Collapsed;
+                    if (panels[k] != null) panels[k].Visibility = Visibility.Collapsed;
                 }
+
+                if (prevOut >= 0 && prevOut <= 2 && prevOut != idx && panels[prevOut] != null)
+                {
+                    Panel.SetZIndex(panels[prevOut], 1);
+                    panels[prevOut].Visibility = Visibility.Visible;
+                    panels[prevOut].IsHitTestVisible = false;
+                    EnsurePanelGpuCache(panels[prevOut]);
+                }
+
+                if (panels[idx] != null)
+                {
+                    Panel.SetZIndex(panels[idx], 2);
+                    panels[idx].Visibility = Visibility.Visible;
+                    panels[idx].IsHitTestVisible = true;
+                    EnsurePanelGpuCache(panels[idx]);
+                    panels[idx].Opacity = 0.0;
+                    double dir = (idx > prevIdx) ? 1.0 : -1.0;
+                    if (txList[idx] != null) txList[idx].X = 52.0 * dir;
+                    if (scList[idx] != null) { scList[idx].ScaleX = 0.986; scList[idx].ScaleY = 0.986; }
+                }
+
+                _tabSlideFromIdx = prevOut;
+                _tabSlideToIdx = idx;
+                _tabSlideDir = (idx > prevIdx) ? 1.0 : -1.0;
+                _tabSlideStartStamp = Stopwatch.GetTimestamp();
+                _tabSlideActive = true;
+                HookMapRendering(true);
             }
-
-            if (shouldAnimate && activePanel != null)
+            else
             {
-                double dir = (idx > prevIdx) ? 1.0 : -1.0;
-                QuinticEase ease = CreateQuinticEase();
-
-                if (prevPanel != null)
+                _tabSlideActive = false;
+                for (int k = 0; k < 3; k++)
                 {
-                    Panel.SetZIndex(prevPanel, 1);
-                    prevPanel.Visibility = Visibility.Visible;
-                    prevPanel.IsHitTestVisible = false;
-
-                    Duration outFadeDur = new Duration(TimeSpan.FromMilliseconds(155));
-                    Duration outSlideDur = new Duration(TimeSpan.FromMilliseconds(190));
-
-                    DoubleAnimation opOut = new DoubleAnimation(prevPanel.Opacity, 0.0, outFadeDur);
-                    opOut.EasingFunction = ease;
-                    UIElement capturedOutPanel = prevPanel;
-                    TranslateTransform capturedOutTx = prevTx;
-                    ScaleTransform capturedOutSc = prevSc;
-                    int capturedPrevIdx = prevIdx;
-                    int capturedToken = token;
-                    opOut.Completed += delegate
+                    ClearPanelGpuCache(panels[k]);
+                    ResetTabPanelTransform(panels[k], txList[k], scList[k]);
+                    if (panels[k] != null)
                     {
-                        if (_activeTabIndex != capturedPrevIdx && capturedOutPanel != null)
-                        {
-                            if (_tabAnimToken == capturedToken || capturedOutPanel.Visibility == Visibility.Visible)
-                            {
-                                capturedOutPanel.Visibility = Visibility.Collapsed;
-                                ResetTabPanelTransform(capturedOutPanel, capturedOutTx, capturedOutSc);
-                            }
-                        }
-                    };
-                    prevPanel.BeginAnimation(UIElement.OpacityProperty, opOut);
-
-                    if (prevTx != null)
-                    {
-                        DoubleAnimation txOut = new DoubleAnimation(prevTx.X, -20.0 * dir, outSlideDur);
-                        txOut.EasingFunction = ease;
-                        prevTx.BeginAnimation(TranslateTransform.XProperty, txOut);
-                    }
-                    if (prevSc != null)
-                    {
-                        DoubleAnimation scOutX = new DoubleAnimation(prevSc.ScaleX, 0.985, outSlideDur);
-                        DoubleAnimation scOutY = new DoubleAnimation(prevSc.ScaleY, 0.985, outSlideDur);
-                        scOutX.EasingFunction = ease;
-                        scOutY.EasingFunction = ease;
-                        prevSc.BeginAnimation(ScaleTransform.ScaleXProperty, scOutX);
-                        prevSc.BeginAnimation(ScaleTransform.ScaleYProperty, scOutY);
+                        panels[k].Visibility = (k == idx) ? Visibility.Visible : Visibility.Collapsed;
+                        if (k == idx) Panel.SetZIndex(panels[k], 2);
                     }
                 }
-
-                Panel.SetZIndex(activePanel, 2);
-                activePanel.Visibility = Visibility.Visible;
-                activePanel.IsHitTestVisible = true;
-
-                Duration inFadeDur = new Duration(TimeSpan.FromMilliseconds(220));
-                Duration inSlideDur = new Duration(TimeSpan.FromMilliseconds(285));
-
-                DoubleAnimation opIn = new DoubleAnimation(0.0, 1.0, inFadeDur);
-                opIn.EasingFunction = ease;
-                activePanel.BeginAnimation(UIElement.OpacityProperty, opIn);
-
-                if (activeTx != null)
-                {
-                    DoubleAnimation txIn = new DoubleAnimation(26.0 * dir, 0.0, inSlideDur);
-                    txIn.EasingFunction = ease;
-                    activeTx.BeginAnimation(TranslateTransform.XProperty, txIn);
-                }
-                if (activeSc != null)
-                {
-                    DoubleAnimation scInX = new DoubleAnimation(0.982, 1.0, inSlideDur);
-                    DoubleAnimation scInY = new DoubleAnimation(0.982, 1.0, inSlideDur);
-                    scInX.EasingFunction = ease;
-                    scInY.EasingFunction = ease;
-                    activeSc.BeginAnimation(ScaleTransform.ScaleXProperty, scInX);
-                    activeSc.BeginAnimation(ScaleTransform.ScaleYProperty, scInY);
-                }
-
-                if (idx == 1 && _appsListStack != null)
-                {
-                    int rowAnimCount = 0;
-                    for (int cIdx = 0; cIdx < _appsListStack.Children.Count && rowAnimCount < 8; cIdx++)
-                    {
-                        Border rowCard = _appsListStack.Children[cIdx] as Border;
-                        if (rowCard == null || rowCard.Height == 1.0) continue;
-                        TranslateTransform rtx = rowCard.RenderTransform as TranslateTransform;
-                        if (rtx == null)
-                        {
-                            rtx = new TranslateTransform(0.0, 0.0);
-                            rowCard.RenderTransform = rtx;
-                        }
-                        TimeSpan stagger = TimeSpan.FromMilliseconds(rowAnimCount * 18);
-                        DoubleAnimation rOp = new DoubleAnimation(0.25, 1.0, new Duration(TimeSpan.FromMilliseconds(220)));
-                        rOp.BeginTime = stagger;
-                        rOp.EasingFunction = ease;
-                        rowCard.BeginAnimation(UIElement.OpacityProperty, rOp);
-
-                        DoubleAnimation rTy = new DoubleAnimation(8.0, 0.0, new Duration(TimeSpan.FromMilliseconds(240)));
-                        rTy.BeginTime = stagger;
-                        rTy.EasingFunction = ease;
-                        rtx.BeginAnimation(TranslateTransform.YProperty, rTy);
-                        rowAnimCount++;
-                    }
-                }
-            }
-            else if (activePanel != null)
-            {
-                Panel.SetZIndex(activePanel, 2);
-                activePanel.Visibility = Visibility.Visible;
-                ResetTabPanelTransform(activePanel, activeTx, activeSc);
             }
         }
 
         private void UpdateTabIndicator(int idx, bool animate)
         {
-            if (_tabIndicator == null || _tabIndicatorTranslate == null || _tabGrid == null) return;
-            WpfButton targetBtn = (idx == 0) ? _tabHomeBtn : ((idx == 1) ? _tabAppsBtn : _tabSettingsBtn);
-            if (targetBtn == null) return;
-
-            double targetX = 0.0;
-            double targetW = targetBtn.ActualWidth;
-            if (targetW > 1.0 && _tabGrid.ActualWidth > 1.0)
+            if (_tabIndicatorTranslate == null || _tabGrid == null) return;
+            double colW = (_tabGrid.ActualWidth > 20.0) ? (_tabGrid.ActualWidth / 3.0) : 122.0;
+            _tabColWidth = colW;
+            if (_tabPillHost != null && Math.Abs(_tabPillHost.Width - colW) > 0.5)
             {
-                try
-                {
-                    targetX = targetBtn.TranslatePoint(new System.Windows.Point(0, 0), _tabGrid).X;
-                }
-                catch { }
+                _tabPillHost.Width = colW;
             }
-            else
-            {
-                double approxW = (_tabGrid.ActualWidth > 20) ? (_tabGrid.ActualWidth / 3.0) : 120.0;
-                targetW = approxW;
-                targetX = idx * approxW;
-            }
-            targetX += 16.0;
-            targetW = Math.Max(28.0, targetW - 32.0);
+            double targetX = idx * colW;
+            _tabPillTargetX = targetX;
 
             if (animate && IsWindowActivelyShown())
             {
-                Duration dur = new Duration(TimeSpan.FromMilliseconds(270));
-                QuinticEase ease = CreateQuinticEase();
-                double curW = double.IsNaN(_tabIndicator.Width) ? targetW : _tabIndicator.Width;
-
-                DoubleAnimation xAnim = new DoubleAnimation(targetX, dur);
-                xAnim.EasingFunction = ease;
-                _tabIndicatorTranslate.BeginAnimation(TranslateTransform.XProperty, xAnim);
-
-                DoubleAnimation wAnim = new DoubleAnimation(curW, targetW, dur);
-                wAnim.EasingFunction = ease;
-                _tabIndicator.BeginAnimation(FrameworkElement.WidthProperty, wAnim);
-
-                if (_tabIndicatorScale != null)
-                {
-                    DoubleAnimationUsingKeyFrames stretch = new DoubleAnimationUsingKeyFrames();
-                    stretch.Duration = dur;
-                    stretch.KeyFrames.Add(new EasingDoubleKeyFrame(1.0, KeyTime.FromPercent(0.0)));
-                    stretch.KeyFrames.Add(new EasingDoubleKeyFrame(1.18, KeyTime.FromPercent(0.32), ease));
-                    stretch.KeyFrames.Add(new EasingDoubleKeyFrame(1.0, KeyTime.FromPercent(1.0), ease));
-                    _tabIndicatorScale.BeginAnimation(ScaleTransform.ScaleXProperty, stretch);
-                }
+                _uiAnimLastStamp = Stopwatch.GetTimestamp();
+                _tabPillSpringActive = true;
+                HookMapRendering(true);
             }
             else
             {
-                _tabIndicatorTranslate.BeginAnimation(TranslateTransform.XProperty, null);
+                _tabPillSpringActive = false;
+                _tabPillX = targetX;
+                _tabPillVel = 0.0;
                 _tabIndicatorTranslate.X = targetX;
-                _tabIndicator.BeginAnimation(FrameworkElement.WidthProperty, null);
-                _tabIndicator.Width = targetW;
-                if (_tabIndicatorScale != null)
-                {
-                    _tabIndicatorScale.BeginAnimation(ScaleTransform.ScaleXProperty, null);
-                    _tabIndicatorScale.ScaleX = 1.0;
-                }
+                if (_tabIndicatorScale != null) _tabIndicatorScale.ScaleX = 1.0;
             }
         }
 
@@ -6268,13 +6601,205 @@ namespace UnityMeshVPNApp
             return "Авто \u25BE";
         }
 
+        private void ClosePopover(bool animate)
+        {
+            if (!_popoverVisible || _popoverLayer == null) return;
+            if (!animate || !IsWindowActivelyShown())
+            {
+                _popoverAnimActive = false;
+                _popoverHoverPillSpringActive = false;
+                _popoverHoverPillVisible = false;
+                _popoverPillOpacity = 0.0;
+                _popoverVisible = false;
+                ClearPanelGpuCache(_popoverCard);
+                _popoverLayer.Visibility = Visibility.Collapsed;
+                if (_popoverItemsHost != null) _popoverItemsHost.Children.Clear();
+                return;
+            }
+            if (_popoverAnimActive && !_popoverAnimatingOpen) return;
+            EnsurePanelGpuCache(_popoverCard);
+            _popoverAnimatingOpen = false;
+            _popoverAnimStartStamp = Stopwatch.GetTimestamp();
+            _popoverAnimActive = true;
+            _popoverHoverPillVisible = false;
+            HookMapRendering(true);
+        }
+
+        private Border CreatePopoverMenuRow(string leftMark, string text, string rightTag, string titleHex, bool isSelected, Action onClick)
+        {
+            Border row = new Border();
+            row.Background = WpfBrushes.Transparent;
+            row.CornerRadius = new CornerRadius(9);
+            row.Padding = new Thickness(9, 7, 10, 7);
+            row.Margin = new Thickness(0, 1, 0, 1);
+            row.Cursor = System.Windows.Input.Cursors.Hand;
+
+            Grid g = new Grid();
+            g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(16) });
+            g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            g.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            TextBlock markTb = new TextBlock();
+            markTb.Text = leftMark;
+            markTb.Foreground = BrushFromHex(isSelected ? "#A8C4B2" : "#7C9E89");
+            markTb.FontSize = 11.4;
+            markTb.FontWeight = FontWeights.SemiBold;
+            markTb.VerticalAlignment = VerticalAlignment.Center;
+            Grid.SetColumn(markTb, 0);
+
+            TextBlock titleTb = new TextBlock();
+            titleTb.Text = text;
+            titleTb.Foreground = BrushFromHex(titleHex);
+            titleTb.FontSize = 11.7;
+            titleTb.FontWeight = isSelected ? FontWeights.SemiBold : FontWeights.Normal;
+            titleTb.VerticalAlignment = VerticalAlignment.Center;
+            titleTb.TextTrimming = TextTrimming.CharacterEllipsis;
+            Grid.SetColumn(titleTb, 1);
+
+            g.Children.Add(markTb);
+            g.Children.Add(titleTb);
+
+            if (!string.IsNullOrEmpty(rightTag))
+            {
+                Border pill = new Border();
+                pill.Background = BrushFromHex("#22262D");
+                pill.BorderBrush = BrushFromHex("#2E343D");
+                pill.BorderThickness = new Thickness(1);
+                pill.CornerRadius = new CornerRadius(6);
+                pill.Padding = new Thickness(5.5, 1.5, 5.5, 1.5);
+                pill.Margin = new Thickness(8, 0, 0, 0);
+                pill.VerticalAlignment = VerticalAlignment.Center;
+
+                TextBlock tagTb = new TextBlock();
+                tagTb.Text = rightTag;
+                tagTb.Foreground = BrushFromHex(rightTag.IndexOf('\u2605') >= 0 ? "#D8C3A0" : "#8E9299");
+                tagTb.FontSize = 10.0;
+                tagTb.FontWeight = FontWeights.Medium;
+                pill.Child = tagTb;
+                Grid.SetColumn(pill, 2);
+                g.Children.Add(pill);
+            }
+
+            row.Child = g;
+
+            row.MouseEnter += delegate
+            {
+                if (_popoverItemsHost == null || _popoverHoverPill == null) return;
+                try
+                {
+                    System.Windows.Point pt = row.TranslatePoint(new System.Windows.Point(0, 0), _popoverItemsHost);
+                    double rowH = (row.ActualHeight > 2.0) ? row.ActualHeight : 30.0;
+                    double rowW = (_popoverItemsHost.ActualWidth > 10.0) ? _popoverItemsHost.ActualWidth : 238.0;
+                    _popoverHoverPill.Width = rowW;
+                    _popoverHoverPill.Height = rowH;
+                    if (!_popoverHoverPillVisible)
+                    {
+                        _popoverPillY = pt.Y;
+                        if (_popoverPillTranslate != null) _popoverPillTranslate.Y = pt.Y;
+                    }
+                    _popoverPillTargetY = pt.Y;
+                    _popoverHoverPillVisible = true;
+                    _popoverHoverPillSpringActive = true;
+                    _uiAnimLastStamp = Stopwatch.GetTimestamp();
+                    HookMapRendering(true);
+                }
+                catch { }
+            };
+
+            row.MouseLeftButtonDown += delegate(object s, MouseButtonEventArgs e)
+            {
+                e.Handled = true;
+                ClosePopover(true);
+                if (onClick != null) onClick();
+            };
+
+            return row;
+        }
+
+        private void ShowInWindowPopover(UIElement anchor, bool opensUpward)
+        {
+            if (_popoverLayer == null || _popoverCard == null || _popoverItemsHost == null || _rootGrid == null) return;
+
+            _popoverHoverPillVisible = false;
+            _popoverHoverPillSpringActive = false;
+            _popoverPillOpacity = 0.0;
+            if (_popoverHoverPill != null) _popoverHoverPill.Opacity = 0.0;
+
+            double hostW = (_rootGrid.ActualWidth > 100.0) ? _rootGrid.ActualWidth : 388.0;
+            double hostH = (_rootGrid.ActualHeight > 100.0) ? _rootGrid.ActualHeight : 594.0;
+            _popoverCard.Measure(new System.Windows.Size(hostW - 28.0, hostH - 80.0));
+            double popW = _popoverCard.DesiredSize.Width;
+            double popH = _popoverCard.DesiredSize.Height;
+
+            double ax = hostW * 0.5;
+            double ay = hostH * 0.5;
+            double ah = 30.0;
+            if (anchor != null)
+            {
+                try
+                {
+                    System.Windows.Point ap = anchor.TranslatePoint(new System.Windows.Point(0, 0), _rootGrid);
+                    ax = ap.X;
+                    ay = ap.Y;
+                    FrameworkElement fe = anchor as FrameworkElement;
+                    if (fe != null && fe.ActualHeight > 1.0) ah = fe.ActualHeight;
+                }
+                catch { }
+            }
+
+            double left = Math.Max(14.0, Math.Min(hostW - popW - 14.0, ax));
+            double top = opensUpward
+                ? Math.Max(40.0, ay - popH - 6.0)
+                : Math.Min(hostH - popH - 54.0, ay + ah + 6.0);
+
+            Canvas.SetLeft(_popoverCard, left);
+            Canvas.SetTop(_popoverCard, top);
+            _popoverCard.RenderTransformOrigin = new System.Windows.Point(0.5, opensUpward ? 1.0 : 0.0);
+
+            _popoverOpensUpward = opensUpward;
+            _popoverVisible = true;
+            _popoverLayer.Visibility = Visibility.Visible;
+
+            if (IsWindowActivelyShown())
+            {
+                EnsurePanelGpuCache(_popoverCard);
+                if (_popoverBackdrop != null) _popoverBackdrop.Opacity = 0.0;
+                _popoverCard.Opacity = 0.0;
+                if (_popoverScale != null) { _popoverScale.ScaleX = 0.93; _popoverScale.ScaleY = 0.93; }
+                if (_popoverTranslate != null) _popoverTranslate.Y = opensUpward ? 12.0 : -12.0;
+
+                _uiAnimLastStamp = Stopwatch.GetTimestamp();
+                _popoverAnimStartStamp = _uiAnimLastStamp;
+                _popoverAnimatingOpen = true;
+                _popoverAnimActive = true;
+                HookMapRendering(true);
+            }
+            else
+            {
+                ClearPanelGpuCache(_popoverCard);
+                if (_popoverBackdrop != null) _popoverBackdrop.Opacity = 1.0;
+                _popoverCard.Opacity = 1.0;
+                if (_popoverScale != null) { _popoverScale.ScaleX = 1.0; _popoverScale.ScaleY = 1.0; }
+                if (_popoverTranslate != null) _popoverTranslate.Y = 0.0;
+            }
+        }
+
         private void ProfileBtn_Click(object sender, RoutedEventArgs e)
         {
             if (_actionInFlight || _lastStatus == null || !_lastStatus.Online) return;
             UIElement anchor = (sender as UIElement) ?? _profileBtn;
+            OpenChannelPopover(anchor);
+        }
+
+        private void OpenChannelPopover(UIElement anchor)
+        {
+            if (_popoverItemsHost == null) return;
+            if (_popoverVisible)
+            {
+                ClosePopover(false);
+            }
+            _popoverItemsHost.Children.Clear();
             bool opensUpward = (anchor != _homeChannelBtn);
-            System.Windows.Controls.ContextMenu cm = BuildAnimatedContextMenu(opensUpward);
-            ControlTemplate miTemplate = GetAnimatedMenuItemTemplate();
 
             string curPref = string.IsNullOrEmpty(_lastStatus.PreferredProfile) ? "auto" : _lastStatus.PreferredProfile;
             string[,] opts = new string[,]
@@ -6303,51 +6828,52 @@ namespace UnityMeshVPNApp
                 string profTitle = opts[i, 1];
                 bool isSel = (curPref == profId);
                 bool isFastest = (!string.IsNullOrEmpty(bestPingId) && profId == bestPingId);
-                string pingSuffix = "";
+                string pingTag = "";
                 int pingMs;
                 if (profId != "auto" && _profilePings.TryGetValue(profId, out pingMs))
                 {
-                    pingSuffix = (pingMs > 0) ? ("  \u2022 " + pingMs + " мс" + (isFastest ? " \u2605" : "")) : "  \u2022 таймаут";
+                    pingTag = (pingMs > 0) ? (pingMs + " мс" + (isFastest ? " \u2605" : "")) : "таймаут";
                 }
-                System.Windows.Controls.MenuItem mi = new System.Windows.Controls.MenuItem();
-                if (miTemplate != null) mi.Template = miTemplate;
-                mi.Header = (isSel ? "\u2713 " : "   ") + profTitle + pingSuffix;
-                mi.Foreground = isSel ? BrushFromHex("#A8C4B2") : (isFastest ? BrushFromHex("#D8C3A0") : BrushFromHex("#DEDAD2"));
-                mi.FontWeight = (isSel || isFastest) ? FontWeights.SemiBold : FontWeights.Normal;
-                mi.FontSize = 11.8;
-                mi.Cursor = System.Windows.Input.Cursors.Hand;
-                mi.Click += delegate
-                {
-                    string payload = "{\"profile\":\"" + EscapeJson(profId) + "\"}";
-                    string actTitle = (profId == "auto") ? "Перегонка каналов..." : "Смена канала...";
-                    string actMsg = (profId == "auto") ? "Подбираем самый быстрый канал (36 КБ гонка)..." : "Применяем выбранный канал подключения...";
-                    RunActionPost("/config/profile", payload, actTitle, actMsg);
-                };
-                cm.Items.Add(mi);
+                string hex = isSel ? "#A8C4B2" : (isFastest ? "#D8C3A0" : "#DEDAD2");
+                string capturedId = profId;
+                _popoverItemsHost.Children.Add(CreatePopoverMenuRow(
+                    isSel ? "\u2713" : "",
+                    profTitle,
+                    pingTag,
+                    hex,
+                    isSel || isFastest,
+                    delegate
+                    {
+                        string payload = "{\"profile\":\"" + EscapeJson(capturedId) + "\"}";
+                        string actTitle = (capturedId == "auto") ? "Перегонка каналов..." : "Смена канала...";
+                        string actMsg = (capturedId == "auto") ? "Подбираем самый быстрый канал (36 КБ гонка)..." : "Применяем выбранный канал подключения...";
+                        RunActionPost("/config/profile", payload, actTitle, actMsg);
+                    }));
             }
 
-            System.Windows.Controls.Separator sep = new System.Windows.Controls.Separator();
+            Border sep = new Border();
+            sep.Height = 1;
+            sep.Background = BrushFromHex("#282D34");
             sep.Margin = new Thickness(6, 4, 6, 4);
-            sep.Background = BrushFromHex("#282B30");
-            cm.Items.Add(sep);
+            _popoverItemsHost.Children.Add(sep);
 
-            System.Windows.Controls.MenuItem probeMi = new System.Windows.Controls.MenuItem();
-            if (miTemplate != null) probeMi.Template = miTemplate;
-            probeMi.Header = _probingProfiles ? "   \u27F3 Проверка всех каналов..." : "   \u27F3 Проверить все каналы";
-            probeMi.Foreground = _probingProfiles ? BrushFromHex("#5E626A") : BrushFromHex("#A8C4B2");
-            probeMi.FontWeight = FontWeights.SemiBold;
-            probeMi.FontSize = 11.6;
-            probeMi.IsEnabled = !_probingProfiles;
-            probeMi.Cursor = System.Windows.Input.Cursors.Hand;
-            probeMi.Click += delegate
-            {
-                RunProfilesProbeAsync(true, anchor);
-            };
-            cm.Items.Add(probeMi);
+            Border probeRow = CreatePopoverMenuRow(
+                "\u27F3",
+                _probingProfiles ? "Проверка всех каналов..." : "Проверить все каналы",
+                "36 КБ",
+                _probingProfiles ? "#5E626A" : "#A8C4B2",
+                false,
+                delegate
+                {
+                    if (!_probingProfiles)
+                    {
+                        RunProfilesProbeAsync(true, anchor);
+                    }
+                });
+            probeRow.IsEnabled = !_probingProfiles;
+            _popoverItemsHost.Children.Add(probeRow);
 
-            cm.PlacementTarget = anchor;
-            cm.Placement = (anchor == _homeChannelBtn) ? PlacementMode.Bottom : PlacementMode.Top;
-            cm.IsOpen = true;
+            ShowInWindowPopover(anchor, opensUpward);
         }
 
         private void RunProfilesProbeAsync(bool reopenMenu, UIElement reopenAnchor)
@@ -9199,46 +9725,49 @@ namespace UnityMeshVPNApp
 
         private void CopyProxyBtn_Click(object sender, RoutedEventArgs e)
         {
-            System.Windows.Controls.ContextMenu cm = BuildAnimatedContextMenu(true);
-            ControlTemplate miTemplate = GetAnimatedMenuItemTemplate();
+            if (_popoverItemsHost == null) return;
+            if (_popoverVisible)
+            {
+                ClosePopover(false);
+            }
+            _popoverItemsHost.Children.Clear();
 
             string[,] opts = new string[,]
             {
-                { "http://127.0.0.1:10813",   "HTTP — http://127.0.0.1:10813" },
-                { "socks5://127.0.0.1:10808", "SOCKS5 — socks5://127.0.0.1:10808 (UDP)" },
-                { "127.0.0.1:10813",          "Адрес HTTP — 127.0.0.1:10813" },
-                { "127.0.0.1:10808",          "Адрес SOCKS5 — 127.0.0.1:10808" }
+                { "http://127.0.0.1:10813",   "HTTP (локальный порт)",  ":10813" },
+                { "socks5://127.0.0.1:10808", "SOCKS5 + UDP",             ":10808" },
+                { "127.0.0.1:10813",          "Адрес HTTP",               "IP:порт" },
+                { "127.0.0.1:10808",          "Адрес SOCKS5",             "IP:порт" }
             };
             for (int i = 0; i < opts.GetLength(0); i++)
             {
                 string val = opts[i, 0];
                 string title = opts[i, 1];
-                System.Windows.Controls.MenuItem mi = new System.Windows.Controls.MenuItem();
-                if (miTemplate != null) mi.Template = miTemplate;
-                mi.Header = title;
-                mi.Foreground = BrushFromHex("#DEDAD2");
-                mi.FontSize = 11.8;
-                mi.Cursor = System.Windows.Input.Cursors.Hand;
-                mi.Click += delegate
-                {
-                    try
+                string tag = opts[i, 2];
+                _popoverItemsHost.Children.Add(CreatePopoverMenuRow(
+                    "\u2398",
+                    title,
+                    tag,
+                    "#DEDAD2",
+                    false,
+                    delegate
                     {
-                        CopyTextToClipboardSafe(val);
-                        FlashButtonLabel(_copyProxyBtn, "\u2713 Скопировано", "Прокси \u25BE");
-                        _diagText.Text = "Скопировано: " + val;
-                        _diagText.Foreground = BrushFromHex("#A8C4B2");
-                    }
-                    catch (Exception ex)
-                    {
-                        _diagText.Text = "Не удалось скопировать: " + ex.Message;
-                        _diagText.Foreground = BrushFromHex("#D4A19C");
-                    }
-                };
-                cm.Items.Add(mi);
+                        try
+                        {
+                            CopyTextToClipboardSafe(val);
+                            FlashButtonLabel(_copyProxyBtn, "\u2713 Скопировано", "Прокси \u25BE");
+                            _diagText.Text = "Скопировано: " + val;
+                            _diagText.Foreground = BrushFromHex("#A8C4B2");
+                        }
+                        catch (Exception ex)
+                        {
+                            _diagText.Text = "Не удалось скопировать: " + ex.Message;
+                            _diagText.Foreground = BrushFromHex("#D4A19C");
+                        }
+                    }));
             }
-            cm.PlacementTarget = _copyProxyBtn;
-            cm.Placement = PlacementMode.Top;
-            cm.IsOpen = true;
+
+            ShowInWindowPopover(_copyProxyBtn, true);
         }
 
         private void CopyReportBtn_Click(object sender, RoutedEventArgs e)
@@ -9540,18 +10069,20 @@ namespace UnityMeshVPNApp
 
         private void AnimateUpdateProgress(double targetPct)
         {
-            if (_updateProgressBar == null) return;
             double clamped = Math.Max(0.0, Math.Min(100.0, targetPct));
+            _updateProgTarget = clamped;
             if (IsWindowActivelyShown())
             {
-                DoubleAnimation anim = new DoubleAnimation(clamped, new Duration(TimeSpan.FromMilliseconds(220)));
-                anim.EasingFunction = CreateCubicEase();
-                _updateProgressBar.BeginAnimation(System.Windows.Controls.Primitives.RangeBase.ValueProperty, anim);
+                _uiAnimLastStamp = Stopwatch.GetTimestamp();
+                _updateProgAnimActive = true;
+                HookMapRendering(true);
             }
             else
             {
-                _updateProgressBar.BeginAnimation(System.Windows.Controls.Primitives.RangeBase.ValueProperty, null);
-                _updateProgressBar.Value = clamped;
+                _updateProgAnimActive = false;
+                _updateProgCurrent = clamped;
+                if (_updateProgFillScale != null) _updateProgFillScale.ScaleX = Clamp01(clamped / 100.0);
+                if (_updateProgressPctText != null) _updateProgressPctText.Text = Math.Round(clamped) + "%";
             }
         }
 
@@ -9561,7 +10092,26 @@ namespace UnityMeshVPNApp
             _silentUpdateInFlight = true;
             _updateBtn.IsEnabled = false;
             string hdrVer = string.IsNullOrEmpty(targetVer) ? "" : (" до v" + targetVer);
-            if (_updateProgressCard != null) _updateProgressCard.Visibility = Visibility.Visible;
+            if (_updateProgressCard != null)
+            {
+                _updateProgressCard.Visibility = Visibility.Visible;
+                if (IsWindowActivelyShown())
+                {
+                    QuinticEase ease = CreateQuinticEase();
+                    DoubleAnimation opAnim = new DoubleAnimation(0.0, 1.0, new Duration(TimeSpan.FromMilliseconds(220)));
+                    opAnim.EasingFunction = ease;
+                    _updateProgressCard.BeginAnimation(UIElement.OpacityProperty, opAnim);
+                    if (_updateCardTranslate != null)
+                    {
+                        DoubleAnimation yAnim = new DoubleAnimation(-8.0, 0.0, new Duration(TimeSpan.FromMilliseconds(240)));
+                        yAnim.EasingFunction = ease;
+                        _updateCardTranslate.BeginAnimation(TranslateTransform.YProperty, yAnim);
+                    }
+                }
+            }
+            _updateProgCurrent = 0.0;
+            if (_updateProgFillScale != null) _updateProgFillScale.ScaleX = 0.0;
+            if (_updateProgressPctText != null) _updateProgressPctText.Text = "8%";
             AnimateUpdateProgress(8.0);
             if (_updateProgressText != null) _updateProgressText.Text = "Подготовка обновления" + hdrVer + "...";
             _diagText.Text = "Тихое обновление" + hdrVer + "...";
@@ -9605,6 +10155,12 @@ namespace UnityMeshVPNApp
                                     if (_updateProgressText != null) _updateProgressText.Text = msg;
                                     _diagText.Text = msg;
                                     _diagText.Foreground = BrushFromHex("#A8C4B2");
+                                    if (pct >= 92 && _rootCard != null && IsWindowActivelyShown())
+                                    {
+                                        DoubleAnimation handoffOp = new DoubleAnimation(0.68, new Duration(TimeSpan.FromMilliseconds(220)));
+                                        handoffOp.EasingFunction = CreateCubicEase();
+                                        _rootCard.BeginAnimation(UIElement.OpacityProperty, handoffOp);
+                                    }
                                 }));
                             }
                             else if (line.StartsWith("UM_ERROR|", StringComparison.Ordinal))
