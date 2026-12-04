@@ -2302,10 +2302,13 @@ namespace UnityMeshVPNApp
         private WpfPath _mapSeaCutoutPath;
         private WpfPath _mapArcGlowPath;
         private WpfPath _mapArcPath;
+        private WpfPath _mapArcHeadPath;
         private Ellipse _mapArcTipHalo;
         private Ellipse _mapArcTipDot;
         private Ellipse _mapOriginRipple;
+        private Ellipse _mapOriginRipple2;
         private Ellipse _mapDestRipple;
+        private Ellipse _mapDestRipple2;
         private Ellipse _mapOriginHalo;
         private Ellipse _mapOriginDot;
         private Ellipse _mapDestHalo;
@@ -2314,10 +2317,49 @@ namespace UnityMeshVPNApp
         private TextBlock _mapDestLabel;
         private TextBlock _mapRouteHeader;
         private TextBlock _mapOriginIpText;
+        private SolidColorBrush _mapArcBrush;
+        private SolidColorBrush _mapArcGlowBrush;
+        private SolidColorBrush _mapArcHeadBrush;
+        private SolidColorBrush _mapArcTipCoreBrush;
+        private RadialGradientBrush _mapTipGlowSage;
+        private RadialGradientBrush _mapTipGlowSand;
+        private RadialGradientBrush _mapTipGlowAsh;
+        private TranslateTransform _txArcTipHalo;
+        private ScaleTransform _scArcTipHalo;
+        private TranslateTransform _txArcTipDot;
+        private ScaleTransform _scArcTipDot;
+        private TranslateTransform _txOriginRipple1;
+        private ScaleTransform _scOriginRipple1;
+        private TranslateTransform _txOriginRipple2;
+        private ScaleTransform _scOriginRipple2;
+        private TranslateTransform _txDestRipple1;
+        private ScaleTransform _scDestRipple1;
+        private TranslateTransform _txDestRipple2;
+        private ScaleTransform _scDestRipple2;
+        private TranslateTransform _txOriginHalo;
+        private ScaleTransform _scOriginHalo;
+        private TranslateTransform _txOriginDot;
+        private TranslateTransform _txDestHalo;
+        private ScaleTransform _scDestHalo;
+        private TranslateTransform _txDestDot;
+        private ScaleTransform _scDestDot;
+        private TranslateTransform _txOriginLabel;
+        private TranslateTransform _txDestLabel;
+        private string _cachedOriginLabelText = "";
+        private double _cachedOriginLabelW = 72.0;
+        private string _cachedDestLabelText = "";
+        private double _cachedDestLabelW = 60.0;
         private Border _powerRingBorder;
         private SolidColorBrush _powerRingBgBrush;
         private SolidColorBrush _powerRingBorderBrush;
         private SolidColorBrush _powerIconBrush;
+        private Canvas _powerOrbitCanvas;
+        private RotateTransform _powerOrbitRotate;
+        private SolidColorBrush _powerOrbitBrush;
+        private Ellipse _powerPulseRing;
+        private ScaleTransform _powerPulseScale;
+        private SolidColorBrush _powerPulseBrush;
+        private ScaleTransform _powerBtnScale;
         private WpfButton _homeChannelBtn;
         private TextBlock _homeChannelBtnText;
 
@@ -2349,7 +2391,7 @@ namespace UnityMeshVPNApp
         private double _mapAnimFromArc;
         private double _mapAnimToArc;
         private long _mapAnimStartStamp;
-        private double _mapAnimDurationMs = 960.0;
+        private double _mapAnimDurationMs = 1060.0;
         private bool _mapAnimExpanding = true;
         private bool _mapTargetShowRoute;
         private bool _mapInitialSynced;
@@ -2358,7 +2400,25 @@ namespace UnityMeshVPNApp
         private bool _mapRippleOnDest = true;
         private double _mapRippleProgress = 1.0;
         private long _mapRippleStartStamp;
-        private double _mapRippleDurationMs = 560.0;
+        private double _mapRippleDurationMs = 740.0;
+        private bool _mapColorBlendActive;
+        private WpfColor _mapColorCurrent = ColorFromHex("#78808A");
+        private WpfColor _mapColorFrom = ColorFromHex("#78808A");
+        private WpfColor _mapColorTo = ColorFromHex("#78808A");
+        private long _mapColorBlendStartStamp;
+        private double _mapColorBlendDurationMs = 420.0;
+        private bool _mapConnectingPulseActive;
+        private long _mapPulseStartStamp;
+        private double _mapPulseHeadU = -1.0;
+        private bool _powerOrbitActive;
+        private double _powerOrbitOpacity;
+        private double _powerOrbitAngle;
+        private long _powerOrbitLastStamp;
+        private bool _powerPulseActive;
+        private long _powerPulseStartStamp;
+        private double _powerPulseDurationMs = 560.0;
+        private bool _powerDetentActive;
+        private long _powerDetentStartStamp;
         private bool _mapRenderingHooked;
 
         private Grid _tabGrid;
@@ -2999,6 +3059,71 @@ namespace UnityMeshVPNApp
             return 1.0 - u * u * u * u * u;
         }
 
+        private static double EaseInOutQuint(double t)
+        {
+            t = Clamp01(t);
+            if (t < 0.5) return 16.0 * t * t * t * t * t;
+            double u = -2.0 * t + 2.0;
+            return 1.0 - (u * u * u * u * u) * 0.5;
+        }
+
+        private static WpfColor LerpColor(WpfColor a, WpfColor b, double t)
+        {
+            double u = Clamp01(t);
+            return WpfColor.FromArgb(
+                (byte)Math.Round(a.A + (b.A - a.A) * u),
+                (byte)Math.Round(a.R + (b.R - a.R) * u),
+                (byte)Math.Round(a.G + (b.G - a.G) * u),
+                (byte)Math.Round(a.B + (b.B - a.B) * u));
+        }
+
+        private static System.Windows.Point EvalQuadBezier(System.Windows.Point p0, System.Windows.Point ctrl, System.Windows.Point p1, double u)
+        {
+            double inv = 1.0 - u;
+            return new System.Windows.Point(
+                inv * inv * p0.X + 2.0 * inv * u * ctrl.X + u * u * p1.X,
+                inv * inv * p0.Y + 2.0 * inv * u * ctrl.Y + u * u * p1.Y);
+        }
+
+        private static Geometry BuildQuadSubArcGeometry(System.Windows.Point p0, System.Windows.Point ctrl, System.Windows.Point p1,
+            double u0, double u1, out System.Windows.Point endPt)
+        {
+            double a0x = p0.X + (ctrl.X - p0.X) * u1;
+            double a0y = p0.Y + (ctrl.Y - p0.Y) * u1;
+            double a1x = ctrl.X + (p1.X - ctrl.X) * u1;
+            double a1y = ctrl.Y + (p1.Y - ctrl.Y) * u1;
+            endPt = new System.Windows.Point(a0x + (a1x - a0x) * u1, a0y + (a1y - a0y) * u1);
+
+            System.Windows.Point segStart = p0;
+            System.Windows.Point segCtrl = new System.Windows.Point(a0x, a0y);
+            if (u0 > 0.001 && u1 > u0)
+            {
+                double v = u0 / u1;
+                double q0x = p0.X + (a0x - p0.X) * v;
+                double q0y = p0.Y + (a0y - p0.Y) * v;
+                double q1x = a0x + (endPt.X - a0x) * v;
+                double q1y = a0y + (endPt.Y - a0y) * v;
+                segStart = new System.Windows.Point(q0x + (q1x - q0x) * v, q0y + (q1y - q0y) * v);
+                segCtrl = new System.Windows.Point(q1x, q1y);
+            }
+
+            PathGeometry g = new PathGeometry();
+            PathFigure f = new PathFigure();
+            f.StartPoint = segStart;
+            f.IsClosed = false;
+            f.Segments.Add(new QuadraticBezierSegment(segCtrl, endPt, true));
+            g.Figures.Add(f);
+            g.Freeze();
+            return g;
+        }
+
+        private bool AnyVisualAnimRunning()
+        {
+            return _mapAnimActive || _mapRippleActive || _mapColorBlendActive ||
+                   _mapConnectingPulseActive || _powerOrbitActive || (_powerOrbitOpacity > 0.005) ||
+                   _powerPulseActive || _powerDetentActive;
+        }
+
         private void HookMapRendering(bool enable)
         {
             if (enable && !_mapRenderingHooked)
@@ -3017,13 +3142,81 @@ namespace UnityMeshVPNApp
         {
             _mapAnimActive = false;
             _mapRippleActive = false;
+            _mapColorBlendActive = false;
+            _mapConnectingPulseActive = false;
+            _mapPulseHeadU = -1.0;
+            _powerOrbitActive = false;
+            _powerOrbitOpacity = 0.0;
+            _powerPulseActive = false;
+            _powerDetentActive = false;
             HookMapRendering(false);
+            if (_powerOrbitCanvas != null) _powerOrbitCanvas.Opacity = 0.0;
+            if (_powerPulseRing != null) _powerPulseRing.Opacity = 0.0;
+            if (_powerBtnScale != null) { _powerBtnScale.ScaleX = 1.0; _powerBtnScale.ScaleY = 1.0; }
             if (snapToTarget)
             {
                 _mapCameraZoom = _mapTargetShowRoute ? 1.0 : 0.0;
                 _mapArcProgress = _mapTargetShowRoute ? 1.0 : 0.0;
                 _mapRippleProgress = 1.0;
+                _mapColorCurrent = _mapColorTo;
                 RenderRouteMap();
+            }
+        }
+
+        private void StartArcColorTransition(string targetHex, bool animate)
+        {
+            WpfColor target = ColorFromHex(targetHex);
+            if (!animate || !IsWindowActivelyShown())
+            {
+                _mapColorFrom = target;
+                _mapColorTo = target;
+                _mapColorCurrent = target;
+                _mapColorBlendActive = false;
+                return;
+            }
+            if (_mapColorTo == target && !_mapColorBlendActive) return;
+            _mapColorFrom = _mapColorCurrent;
+            _mapColorTo = target;
+            _mapColorBlendStartStamp = Stopwatch.GetTimestamp();
+            _mapColorBlendActive = true;
+            HookMapRendering(true);
+        }
+
+        private void TriggerPowerPulse(string hex, bool withDetent)
+        {
+            if (_allowClose || !IsWindowActivelyShown()) return;
+            if (_powerPulseBrush != null) _powerPulseBrush.Color = ColorFromHex(hex);
+            _powerPulseActive = true;
+            _powerPulseStartStamp = Stopwatch.GetTimestamp();
+            if (withDetent)
+            {
+                _powerDetentActive = true;
+                _powerDetentStartStamp = _powerPulseStartStamp;
+            }
+            HookMapRendering(true);
+        }
+
+        private void SetPowerOrbitActive(bool active, string hex, bool animate)
+        {
+            if (!string.IsNullOrEmpty(hex) && _powerOrbitBrush != null)
+            {
+                _powerOrbitBrush.Color = ColorFromHex(hex);
+            }
+            _powerOrbitActive = active && animate && IsWindowActivelyShown();
+            if (_powerOrbitActive)
+            {
+                _powerOrbitLastStamp = Stopwatch.GetTimestamp();
+                HookMapRendering(true);
+            }
+            else if (!animate)
+            {
+                _powerOrbitOpacity = 0.0;
+                if (_powerOrbitCanvas != null) _powerOrbitCanvas.Opacity = 0.0;
+            }
+            else if (_powerOrbitOpacity > 0.005)
+            {
+                _powerOrbitLastStamp = Stopwatch.GetTimestamp();
+                HookMapRendering(true);
             }
         }
 
@@ -3048,10 +3241,10 @@ namespace UnityMeshVPNApp
                 _mapAnimActive = false;
                 _mapRippleActive = false;
                 _mapRippleProgress = 1.0;
-                HookMapRendering(false);
                 _mapCameraZoom = targetZoom;
                 _mapArcProgress = targetArc;
                 _mapInitialSynced = true;
+                if (!AnyVisualAnimRunning()) HookMapRendering(false);
                 RenderRouteMap();
                 return;
             }
@@ -3071,7 +3264,7 @@ namespace UnityMeshVPNApp
                 {
                     TriggerMapRipple(true);
                 }
-                else if (!_mapRippleActive)
+                else if (!AnyVisualAnimRunning())
                 {
                     HookMapRendering(false);
                 }
@@ -3084,7 +3277,7 @@ namespace UnityMeshVPNApp
             _mapAnimFromArc = _mapArcProgress;
             _mapAnimToArc = targetArc;
             _mapAnimExpanding = showRoute;
-            _mapAnimDurationMs = showRoute ? 900.0 : 780.0;
+            _mapAnimDurationMs = showRoute ? 1060.0 : 960.0;
             _mapAnimStartStamp = Stopwatch.GetTimestamp();
             _mapAnimActive = true;
             _mapRippleActive = false;
@@ -3102,31 +3295,31 @@ namespace UnityMeshVPNApp
             }
 
             long nowStamp = Stopwatch.GetTimestamp();
-            double freq = (double)Stopwatch.Frequency;
+            double freq = Math.Max(1.0, (double)Stopwatch.Frequency);
 
             if (_mapAnimActive)
             {
-                double elapsedMs = ((nowStamp - _mapAnimStartStamp) * 1000.0) / Math.Max(1.0, freq);
+                double elapsedMs = ((nowStamp - _mapAnimStartStamp) * 1000.0) / freq;
                 double t = Clamp01(elapsedMs / Math.Max(1.0, _mapAnimDurationMs));
 
                 if (_mapAnimExpanding)
                 {
-                    double ez = EaseInOutQuart(Clamp01(t / 0.65));
-                    double ea = EaseOutCubic(Clamp01((t - 0.14) / 0.68));
+                    double ez = EaseInOutQuint(Clamp01(t / 0.80));
+                    double ea = EaseInOutCubic(Clamp01((t - 0.10) / 0.78));
                     _mapCameraZoom = Lerp(_mapAnimFromZoom, _mapAnimToZoom, ez);
                     _mapArcProgress = Lerp(_mapAnimFromArc, _mapAnimToArc, ea);
-                    if (_mapArcProgress >= 0.96 && !_mapRippleActive && _mapAnimToArc > 0.5)
+                    if (_mapArcProgress >= 0.96 && !_mapRippleActive && _mapAnimToArc > 0.5 && _mapVisualMode == "on")
                     {
                         TriggerMapRipple(true);
                     }
                 }
                 else
                 {
-                    double ea = EaseInOutCubic(Clamp01(t / 0.42));
-                    double ez = EaseInOutQuart(Clamp01((t - 0.14) / 0.84));
+                    double ea = EaseInOutCubic(Clamp01(t / 0.56));
+                    double ez = EaseInOutQuint(Clamp01((t - 0.06) / 0.90));
                     _mapArcProgress = Lerp(_mapAnimFromArc, _mapAnimToArc, ea);
                     _mapCameraZoom = Lerp(_mapAnimFromZoom, _mapAnimToZoom, ez);
-                    if (t >= 0.85 && !_mapRippleActive && _mapAnimToZoom < 0.5)
+                    if (t >= 0.76 && !_mapRippleActive && _mapAnimToZoom < 0.5)
                     {
                         TriggerMapRipple(false);
                     }
@@ -3142,7 +3335,7 @@ namespace UnityMeshVPNApp
 
             if (_mapRippleActive)
             {
-                double rElapsedMs = ((nowStamp - _mapRippleStartStamp) * 1000.0) / Math.Max(1.0, freq);
+                double rElapsedMs = ((nowStamp - _mapRippleStartStamp) * 1000.0) / freq;
                 double rt = Clamp01(rElapsedMs / Math.Max(1.0, _mapRippleDurationMs));
                 _mapRippleProgress = rt;
                 if (rt >= 1.0)
@@ -3151,9 +3344,79 @@ namespace UnityMeshVPNApp
                 }
             }
 
+            if (_mapColorBlendActive)
+            {
+                double cElapsedMs = ((nowStamp - _mapColorBlendStartStamp) * 1000.0) / freq;
+                double ct = Clamp01(cElapsedMs / Math.Max(1.0, _mapColorBlendDurationMs));
+                _mapColorCurrent = LerpColor(_mapColorFrom, _mapColorTo, EaseOutCubic(ct));
+                if (ct >= 1.0)
+                {
+                    _mapColorCurrent = _mapColorTo;
+                    _mapColorBlendActive = false;
+                }
+            }
+
+            if (_mapConnectingPulseActive && !_mapAnimActive && _mapArcProgress > 0.95)
+            {
+                double pElapsedMs = ((nowStamp - _mapPulseStartStamp) * 1000.0) / freq;
+                double phase = (pElapsedMs % 1350.0) / 1350.0;
+                _mapPulseHeadU = EaseInOutCubic(phase);
+            }
+            else
+            {
+                _mapPulseHeadU = -1.0;
+            }
+
+            if (_powerOrbitActive || _powerOrbitOpacity > 0.005)
+            {
+                double dtSec = Math.Min(0.05, Math.Max(0.0, (nowStamp - _powerOrbitLastStamp) / freq));
+                _powerOrbitLastStamp = nowStamp;
+                _powerOrbitAngle = (_powerOrbitAngle + dtSec * 175.0) % 360.0;
+                double targetOp = _powerOrbitActive ? 0.90 : 0.0;
+                double step = Math.Min(1.0, dtSec * 7.5);
+                _powerOrbitOpacity = Lerp(_powerOrbitOpacity, targetOp, step);
+                if (!_powerOrbitActive && _powerOrbitOpacity < 0.01)
+                {
+                    _powerOrbitOpacity = 0.0;
+                }
+                if (_powerOrbitRotate != null) _powerOrbitRotate.Angle = _powerOrbitAngle;
+                if (_powerOrbitCanvas != null) _powerOrbitCanvas.Opacity = _powerOrbitOpacity;
+            }
+
+            if (_powerPulseActive && _powerPulseRing != null && _powerPulseScale != null)
+            {
+                double pElapsed = ((nowStamp - _powerPulseStartStamp) * 1000.0) / freq;
+                double pt = Clamp01(pElapsed / Math.Max(1.0, _powerPulseDurationMs));
+                double pe = EaseOutQuint(pt);
+                double pScale = Lerp(1.0, 1.66, pe);
+                _powerPulseScale.ScaleX = pScale;
+                _powerPulseScale.ScaleY = pScale;
+                _powerPulseRing.Opacity = 0.62 * (1.0 - pt) * (1.0 - pt);
+                if (pt >= 1.0)
+                {
+                    _powerPulseActive = false;
+                    _powerPulseRing.Opacity = 0.0;
+                }
+            }
+
+            if (_powerDetentActive && _powerBtnScale != null)
+            {
+                double dElapsed = ((nowStamp - _powerDetentStartStamp) * 1000.0) / freq;
+                double dt = Clamp01(dElapsed / 340.0);
+                double bump = 1.0 + 0.055 * Math.Sin(dt * Math.PI) * (1.0 - 0.35 * dt);
+                _powerBtnScale.ScaleX = bump;
+                _powerBtnScale.ScaleY = bump;
+                if (dt >= 1.0)
+                {
+                    _powerDetentActive = false;
+                    _powerBtnScale.ScaleX = 1.0;
+                    _powerBtnScale.ScaleY = 1.0;
+                }
+            }
+
             RenderRouteMap();
 
-            if (!_mapAnimActive && !_mapRippleActive)
+            if (!AnyVisualAnimRunning())
             {
                 HookMapRendering(false);
             }
@@ -3190,6 +3453,11 @@ namespace UnityMeshVPNApp
 
             _ovW = w;
             _ovH = h;
+            if (_mapWorldLayer != null)
+            {
+                _mapWorldLayer.Width = w;
+                _mapWorldLayer.Height = h;
+            }
             double ovMinLon = 3.0;
             double ovMaxLon = 55.0;
             double ovMinLat = 40.5;
@@ -3319,9 +3587,6 @@ namespace UnityMeshVPNApp
                 _mapWorldTranslate.X = tx;
                 _mapWorldTranslate.Y = ty;
             }
-            if (_mapLandPath != null) _mapLandPath.StrokeThickness = 0.85 / scale;
-            if (_mapSeaCutoutPath != null) _mapSeaCutoutPath.StrokeThickness = 0.85 / scale;
-            if (_mapGridPath != null) _mapGridPath.StrokeThickness = 0.55 / scale;
 
             System.Windows.Point pOrig = new System.Windows.Point(_worldOrigPt.X * scale + tx, _worldOrigPt.Y * scale + ty);
             System.Windows.Point pDest = new System.Windows.Point(_worldDestPt.X * scale + tx, _worldDestPt.Y * scale + ty);
@@ -3352,171 +3617,242 @@ namespace UnityMeshVPNApp
             bool isTrans = (_mapVisualMode == "transition" || _mapVisualMode == "starting");
             double arcU = Clamp01(_mapArcProgress);
 
+            if (_mapArcBrush != null) _mapArcBrush.Color = _mapColorCurrent;
+            if (_mapArcGlowBrush != null) _mapArcGlowBrush.Color = WpfColor.FromArgb(42, _mapColorCurrent.R, _mapColorCurrent.G, _mapColorCurrent.B);
+            WpfColor headCol = LerpColor(_mapColorCurrent, ColorFromHex("#EFECE4"), isOn ? 0.52 : 0.40);
+            if (_mapArcHeadBrush != null) _mapArcHeadBrush.Color = headCol;
+
             if (arcU > 0.005)
             {
-                System.Windows.Point q0 = new System.Windows.Point(Lerp(pOrig.X, ctrl.X, arcU), Lerp(pOrig.Y, ctrl.Y, arcU));
-                System.Windows.Point q1 = new System.Windows.Point(Lerp(ctrl.X, pDest.X, arcU), Lerp(ctrl.Y, pDest.Y, arcU));
-                System.Windows.Point pCur = new System.Windows.Point(Lerp(q0.X, q1.X, arcU), Lerp(q0.Y, q1.Y, arcU));
-
-                PathGeometry arcGeom = new PathGeometry();
-                PathFigure arcFig = new PathFigure();
-                arcFig.StartPoint = pOrig;
-                arcFig.IsClosed = false;
-                arcFig.Segments.Add(new QuadraticBezierSegment(q0, pCur, true));
-                arcGeom.Figures.Add(arcFig);
-                arcGeom.Freeze();
+                System.Windows.Point pCur;
+                Geometry arcGeom = BuildQuadSubArcGeometry(pOrig, ctrl, pDest, 0.0, arcU, out pCur);
 
                 if (_mapArcPath != null)
                 {
                     _mapArcPath.Data = arcGeom;
                     _mapArcPath.Visibility = Visibility.Visible;
-                    _mapArcPath.Stroke = BrushFromHex(isOn ? "#7C9E89" : (isTrans ? "#C2A679" : "#444952"));
-                    _mapArcPath.StrokeThickness = isOn ? 1.85 : 1.45;
-                    if (isOn)
-                    {
-                        _mapArcPath.StrokeDashArray = null;
-                    }
-                    else
-                    {
-                        DoubleCollection dashes = new DoubleCollection();
-                        dashes.Add(4.0);
-                        dashes.Add(3.0);
-                        dashes.Freeze();
-                        _mapArcPath.StrokeDashArray = dashes;
-                    }
+                    _mapArcPath.StrokeThickness = isOn ? 1.85 : 1.50;
+                    _mapArcPath.StrokeDashArray = null;
+                    _mapArcPath.Opacity = isOn ? 1.0 : (isTrans ? 0.90 : 0.72);
                 }
                 if (_mapArcGlowPath != null)
                 {
                     _mapArcGlowPath.Data = arcGeom;
-                    _mapArcGlowPath.Visibility = isOn ? Visibility.Visible : Visibility.Collapsed;
-                    _mapArcGlowPath.Opacity = arcU;
+                    _mapArcGlowPath.Visibility = Visibility.Visible;
+                    _mapArcGlowPath.Opacity = arcU * (isOn ? 1.0 : 0.65);
                 }
 
-                double tipAlpha = Clamp01(Math.Min(arcU / 0.12, (1.0 - arcU) / 0.14));
-                if (_mapArcTipHalo != null)
+                bool travelingPulse = (_mapPulseHeadU >= 0.0);
+                double cometU1 = travelingPulse ? Clamp01(_mapPulseHeadU) : arcU;
+                double cometSpan = travelingPulse ? 0.22 : 0.16;
+                double cometU0 = Math.Max(0.0, cometU1 - cometSpan);
+                double tipAlpha = travelingPulse
+                    ? Clamp01(Math.Min(cometU1 / 0.12, (1.0 - cometU1) / 0.14))
+                    : Clamp01(Math.Min(arcU / 0.10, (1.0 - arcU) / 0.12));
+
+                if (cometU1 > 0.02 && tipAlpha > 0.01)
                 {
-                    _mapArcTipHalo.Fill = BrushFromHex(isOn ? "#38A8C4B2" : "#34D8C3A0");
-                    _mapArcTipHalo.Opacity = tipAlpha;
-                    Canvas.SetLeft(_mapArcTipHalo, pCur.X - 7.0);
-                    Canvas.SetTop(_mapArcTipHalo, pCur.Y - 7.0);
+                    System.Windows.Point cometTip;
+                    Geometry headGeom = BuildQuadSubArcGeometry(pOrig, ctrl, pDest, cometU0, cometU1, out cometTip);
+                    if (_mapArcHeadPath != null)
+                    {
+                        _mapArcHeadPath.Data = headGeom;
+                        _mapArcHeadPath.Visibility = Visibility.Visible;
+                        _mapArcHeadPath.Opacity = tipAlpha * (travelingPulse ? 0.85 : 0.95);
+                    }
+                    if (_mapArcTipHalo != null && _txArcTipHalo != null && _scArcTipHalo != null)
+                    {
+                        _mapArcTipHalo.Fill = isOn ? (WpfBrush)_mapTipGlowSage : (isTrans ? (WpfBrush)_mapTipGlowSand : (WpfBrush)_mapTipGlowAsh);
+                        _mapArcTipHalo.Opacity = tipAlpha;
+                        double haloSc = 0.85 + 0.25 * tipAlpha;
+                        _scArcTipHalo.ScaleX = haloSc;
+                        _scArcTipHalo.ScaleY = haloSc;
+                        _txArcTipHalo.X = cometTip.X - 11.0;
+                        _txArcTipHalo.Y = cometTip.Y - 11.0;
+                    }
+                    if (_mapArcTipDot != null && _txArcTipDot != null && _scArcTipDot != null)
+                    {
+                        if (_mapArcTipCoreBrush != null) _mapArcTipCoreBrush.Color = headCol;
+                        _mapArcTipDot.Opacity = tipAlpha;
+                        double dotSc = 0.85 + 0.25 * tipAlpha;
+                        _scArcTipDot.ScaleX = dotSc;
+                        _scArcTipDot.ScaleY = dotSc;
+                        _txArcTipDot.X = cometTip.X - 2.6;
+                        _txArcTipDot.Y = cometTip.Y - 2.6;
+                    }
                 }
-                if (_mapArcTipDot != null)
+                else
                 {
-                    _mapArcTipDot.Fill = BrushFromHex(isOn ? "#DEDAD2" : "#E6D5B8");
-                    _mapArcTipDot.Opacity = tipAlpha;
-                    Canvas.SetLeft(_mapArcTipDot, pCur.X - 2.5);
-                    Canvas.SetTop(_mapArcTipDot, pCur.Y - 2.5);
+                    if (_mapArcHeadPath != null) _mapArcHeadPath.Visibility = Visibility.Collapsed;
+                    if (_mapArcTipHalo != null) _mapArcTipHalo.Opacity = 0.0;
+                    if (_mapArcTipDot != null) _mapArcTipDot.Opacity = 0.0;
                 }
             }
             else
             {
                 if (_mapArcPath != null) _mapArcPath.Visibility = Visibility.Collapsed;
                 if (_mapArcGlowPath != null) _mapArcGlowPath.Visibility = Visibility.Collapsed;
+                if (_mapArcHeadPath != null) _mapArcHeadPath.Visibility = Visibility.Collapsed;
                 if (_mapArcTipHalo != null) _mapArcTipHalo.Opacity = 0.0;
                 if (_mapArcTipDot != null) _mapArcTipDot.Opacity = 0.0;
             }
 
-            if (_mapOriginHalo != null)
+            if (_mapOriginHalo != null && _txOriginHalo != null && _scOriginHalo != null)
             {
                 double haloAlpha = Clamp01(1.0 - z * 1.45);
-                _mapOriginHalo.Fill = BrushFromHex("#24DEDAD2");
+                double origSc = 0.82 + 0.26 * (1.0 - z);
                 _mapOriginHalo.Opacity = haloAlpha;
-                Canvas.SetLeft(_mapOriginHalo, pOrig.X - 8.5);
-                Canvas.SetTop(_mapOriginHalo, pOrig.Y - 8.5);
+                _scOriginHalo.ScaleX = origSc;
+                _scOriginHalo.ScaleY = origSc;
+                _txOriginHalo.X = pOrig.X - 8.5;
+                _txOriginHalo.Y = pOrig.Y - 8.5;
             }
-            if (_mapOriginDot != null)
+            if (_mapOriginDot != null && _txOriginDot != null)
             {
                 _mapOriginDot.Fill = BrushFromHex(isOn ? "#DEDAD2" : "#B8B4AC");
-                Canvas.SetLeft(_mapOriginDot, pOrig.X - 3.2);
-                Canvas.SetTop(_mapOriginDot, pOrig.Y - 3.2);
+                _txOriginDot.X = pOrig.X - 3.2;
+                _txOriginDot.Y = pOrig.Y - 3.2;
             }
 
-            double destFade = Clamp01((z - 0.35) / 0.55);
+            double destFade = Clamp01((z - 0.74) / 0.24);
             double destHaloAlpha = isOn
                 ? Clamp01((arcU - 0.72) / 0.28)
                 : (isTrans ? Clamp01((arcU - 0.50) / 0.50) : 0.0);
 
-            if (_mapDestHalo != null)
+            if (_mapDestHalo != null && _txDestHalo != null && _scDestHalo != null)
             {
-                _mapDestHalo.Fill = BrushFromHex(isOn ? "#307C9E89" : (isTrans ? "#28C2A679" : "#00000000"));
+                _mapDestHalo.Fill = BrushFromHex(isOn ? "#347C9E89" : (isTrans ? "#2EC2A679" : "#00000000"));
                 _mapDestHalo.Opacity = destHaloAlpha * destFade;
-                Canvas.SetLeft(_mapDestHalo, pDest.X - 8.5);
-                Canvas.SetTop(_mapDestHalo, pDest.Y - 8.5);
+                double dSc = 0.72 + 0.34 * destHaloAlpha;
+                _scDestHalo.ScaleX = dSc;
+                _scDestHalo.ScaleY = dSc;
+                _txDestHalo.X = pDest.X - 8.5;
+                _txDestHalo.Y = pDest.Y - 8.5;
             }
-            if (_mapDestDot != null)
+            if (_mapDestDot != null && _txDestDot != null && _scDestDot != null)
             {
                 _mapDestDot.Fill = BrushFromHex(isOn ? "#A8C4B2" : (isTrans ? "#D8C3A0" : "#6E7278"));
                 _mapDestDot.Opacity = destFade;
-                Canvas.SetLeft(_mapDestDot, pDest.X - 3.6);
-                Canvas.SetTop(_mapDestDot, pDest.Y - 3.6);
+                double dotPop = 1.0 + (_mapRippleActive && _mapRippleOnDest ? 0.22 * Math.Sin(Clamp01(_mapRippleProgress * 1.8) * Math.PI) : 0.0);
+                _scDestDot.ScaleX = dotPop;
+                _scDestDot.ScaleY = dotPop;
+                _txDestDot.X = pDest.X - 3.6;
+                _txDestDot.Y = pDest.Y - 3.6;
             }
 
-            if (_mapDestRipple != null)
+            if (_mapDestRipple != null && _txDestRipple1 != null && _scDestRipple1 != null)
             {
                 if (_mapRippleActive && _mapRippleOnDest)
                 {
-                    double rp = EaseOutQuint(_mapRippleProgress);
-                    double dia = Lerp(8.0, 28.0, rp);
-                    _mapDestRipple.Width = dia;
-                    _mapDestRipple.Height = dia;
-                    _mapDestRipple.Opacity = 0.58 * (1.0 - _mapRippleProgress) * destFade;
-                    Canvas.SetLeft(_mapDestRipple, pDest.X - dia * 0.5);
-                    Canvas.SetTop(_mapDestRipple, pDest.Y - dia * 0.5);
+                    double rp1 = EaseOutQuint(_mapRippleProgress);
+                    double s1 = Lerp(0.24, 1.05, rp1);
+                    _scDestRipple1.ScaleX = s1;
+                    _scDestRipple1.ScaleY = s1;
+                    _mapDestRipple.Opacity = 0.62 * (1.0 - _mapRippleProgress) * destFade;
+                    _txDestRipple1.X = pDest.X - 16.0;
+                    _txDestRipple1.Y = pDest.Y - 16.0;
                 }
                 else
                 {
                     _mapDestRipple.Opacity = 0.0;
                 }
             }
-            if (_mapOriginRipple != null)
+            if (_mapDestRipple2 != null && _txDestRipple2 != null && _scDestRipple2 != null)
+            {
+                if (_mapRippleActive && _mapRippleOnDest && _mapRippleProgress > 0.18)
+                {
+                    double t2 = Clamp01((_mapRippleProgress - 0.18) / 0.82);
+                    double rp2 = EaseOutQuint(t2);
+                    double s2 = Lerp(0.24, 0.90, rp2);
+                    _scDestRipple2.ScaleX = s2;
+                    _scDestRipple2.ScaleY = s2;
+                    _mapDestRipple2.Opacity = 0.38 * (1.0 - t2) * destFade;
+                    _txDestRipple2.X = pDest.X - 16.0;
+                    _txDestRipple2.Y = pDest.Y - 16.0;
+                }
+                else
+                {
+                    _mapDestRipple2.Opacity = 0.0;
+                }
+            }
+
+            if (_mapOriginRipple != null && _txOriginRipple1 != null && _scOriginRipple1 != null)
             {
                 if (_mapRippleActive && !_mapRippleOnDest)
                 {
-                    double rp = EaseOutQuint(_mapRippleProgress);
-                    double dia = Lerp(7.0, 24.0, rp);
-                    _mapOriginRipple.Width = dia;
-                    _mapOriginRipple.Height = dia;
-                    _mapOriginRipple.Opacity = 0.45 * (1.0 - _mapRippleProgress);
-                    Canvas.SetLeft(_mapOriginRipple, pOrig.X - dia * 0.5);
-                    Canvas.SetTop(_mapOriginRipple, pOrig.Y - dia * 0.5);
+                    double rp1 = EaseOutQuint(_mapRippleProgress);
+                    double s1 = Lerp(0.22, 0.92, rp1);
+                    _scOriginRipple1.ScaleX = s1;
+                    _scOriginRipple1.ScaleY = s1;
+                    _mapOriginRipple.Opacity = 0.48 * (1.0 - _mapRippleProgress);
+                    _txOriginRipple1.X = pOrig.X - 16.0;
+                    _txOriginRipple1.Y = pOrig.Y - 16.0;
                 }
                 else
                 {
                     _mapOriginRipple.Opacity = 0.0;
                 }
             }
-
-            if (_mapOriginLabel != null)
+            if (_mapOriginRipple2 != null && _txOriginRipple2 != null && _scOriginRipple2 != null)
             {
-                _mapOriginLabel.Text = _originCity;
+                if (_mapRippleActive && !_mapRippleOnDest && _mapRippleProgress > 0.18)
+                {
+                    double t2 = Clamp01((_mapRippleProgress - 0.18) / 0.82);
+                    double rp2 = EaseOutQuint(t2);
+                    double s2 = Lerp(0.22, 0.76, rp2);
+                    _scOriginRipple2.ScaleX = s2;
+                    _scOriginRipple2.ScaleY = s2;
+                    _mapOriginRipple2.Opacity = 0.30 * (1.0 - t2);
+                    _txOriginRipple2.X = pOrig.X - 16.0;
+                    _txOriginRipple2.Y = pOrig.Y - 16.0;
+                }
+                else
+                {
+                    _mapOriginRipple2.Opacity = 0.0;
+                }
+            }
+
+            if (_mapOriginLabel != null && _txOriginLabel != null)
+            {
+                if (_cachedOriginLabelText != _originCity)
+                {
+                    _cachedOriginLabelText = _originCity;
+                    _mapOriginLabel.Text = _originCity;
+                    _mapOriginLabel.Measure(new System.Windows.Size(double.PositiveInfinity, double.PositiveInfinity));
+                    _cachedOriginLabelW = _mapOriginLabel.DesiredSize.Width;
+                }
                 _mapOriginLabel.Foreground = BrushFromHex(isOn ? "#C8C4BC" : "#DEDAD2");
-                _mapOriginLabel.Measure(new System.Windows.Size(double.PositiveInfinity, double.PositiveInfinity));
-                double lw = _mapOriginLabel.DesiredSize.Width;
-                double ox = pOrig.X + 8.0;
-                if (ox + lw > w - 10.0) ox = pOrig.X - lw - 8.0;
-                ox = Math.Max(8.0, Math.Min(w - lw - 8.0, ox));
+                double lw = _cachedOriginLabelW;
+                double ox = pOrig.X + 9.0;
+                if (ox + lw > w - 28.0) ox = pOrig.X - lw - 9.0;
+                ox = Math.Max(14.0, Math.Min(w - lw - 20.0, ox));
                 double oy = pOrig.Y - 7.0;
                 if (oy > h - 38.0 && ox < (w * 0.5 + 44.0) && (ox + lw) > (w * 0.5 - 44.0))
                 {
                     oy = h - 42.0;
                 }
                 oy = Math.Max(34.0, Math.Min(h - 20.0, oy));
-                Canvas.SetLeft(_mapOriginLabel, ox);
-                Canvas.SetTop(_mapOriginLabel, oy);
+                _txOriginLabel.X = ox;
+                _txOriginLabel.Y = oy;
             }
 
-            if (_mapDestLabel != null)
+            if (_mapDestLabel != null && _txDestLabel != null)
             {
-                _mapDestLabel.Text = _destCity;
+                if (_cachedDestLabelText != _destCity)
+                {
+                    _cachedDestLabelText = _destCity;
+                    _mapDestLabel.Text = _destCity;
+                    _mapDestLabel.Measure(new System.Windows.Size(double.PositiveInfinity, double.PositiveInfinity));
+                    _cachedDestLabelW = _mapDestLabel.DesiredSize.Width;
+                }
                 _mapDestLabel.Foreground = BrushFromHex(isOn ? "#DEDAD2" : "#9AA0A8");
                 _mapDestLabel.Opacity = destFade;
-                _mapDestLabel.Measure(new System.Windows.Size(double.PositiveInfinity, double.PositiveInfinity));
-                double dw = _mapDestLabel.DesiredSize.Width;
-                double lx = (pDest.X > w * 0.62) ? (pDest.X - dw - 8.0) : (pDest.X + 9.0);
-                lx = Math.Max(8.0, Math.Min(w - dw - 8.0, lx));
-                double ly = Math.Max(28.0, Math.Min(h - 44.0, pDest.Y - 8.0));
-                Canvas.SetLeft(_mapDestLabel, lx);
-                Canvas.SetTop(_mapDestLabel, ly);
+                double dw = _cachedDestLabelW;
+                double lx = ((pDest.X + 12.0 + dw) > (w - 20.0)) ? (pDest.X - dw - 10.0) : (pDest.X + 12.0);
+                lx = Math.Max(14.0, Math.Min(w - dw - 20.0, lx));
+                double ly = Math.Max(28.0, Math.Min(h - 44.0, pDest.Y - 12.0));
+                _txDestLabel.X = lx;
+                _txDestLabel.Y = ly;
             }
 
             if (_mapRouteHeader != null)
@@ -4075,9 +4411,11 @@ namespace UnityMeshVPNApp
             homeGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto }); // Cartographic Hero Map + Power Button
             homeGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) }); // Flat Architectural Telemetry & Controls
 
+            homeGrid.ClipToBounds = false;
             Grid mapHeroWrap = new Grid();
             mapHeroWrap.Height = 198;
             mapHeroWrap.VerticalAlignment = VerticalAlignment.Top;
+            mapHeroWrap.ClipToBounds = false;
 
             Border mapBg = new Border();
             mapBg.Height = 170;
@@ -4104,23 +4442,27 @@ namespace UnityMeshVPNApp
             _mapWorldLayer = new Canvas();
             _mapWorldLayer.IsHitTestVisible = false;
             _mapWorldLayer.RenderTransform = worldTxGroup;
+            BitmapCache worldCache = new BitmapCache();
+            worldCache.RenderAtScale = 2.5;
+            worldCache.SnapsToDevicePixels = false;
+            _mapWorldLayer.CacheMode = worldCache;
 
             _mapGridPath = new WpfPath();
             _mapGridPath.Stroke = BrushFromHex("#1A1D22");
-            _mapGridPath.StrokeThickness = 0.55;
+            _mapGridPath.StrokeThickness = 0.48;
             _mapGridPath.IsHitTestVisible = false;
 
             _mapLandPath = new WpfPath();
             _mapLandPath.Fill = BrushFromHex("#1F2329");
             _mapLandPath.Stroke = BrushFromHex("#2D323B");
-            _mapLandPath.StrokeThickness = 0.85;
+            _mapLandPath.StrokeThickness = 0.72;
             _mapLandPath.StrokeLineJoin = PenLineJoin.Round;
             _mapLandPath.IsHitTestVisible = false;
 
             _mapSeaCutoutPath = new WpfPath();
             _mapSeaCutoutPath.Fill = BrushFromHex("#141619");
             _mapSeaCutoutPath.Stroke = BrushFromHex("#2D323B");
-            _mapSeaCutoutPath.StrokeThickness = 0.85;
+            _mapSeaCutoutPath.StrokeThickness = 0.72;
             _mapSeaCutoutPath.StrokeLineJoin = PenLineJoin.Round;
             _mapSeaCutoutPath.IsHitTestVisible = false;
 
@@ -4128,72 +4470,171 @@ namespace UnityMeshVPNApp
             _mapWorldLayer.Children.Add(_mapLandPath);
             _mapWorldLayer.Children.Add(_mapSeaCutoutPath);
 
+            _mapArcGlowBrush = new SolidColorBrush(ColorFromHex("#2A78808A"));
+            _mapArcBrush = new SolidColorBrush(ColorFromHex("#78808A"));
+            _mapArcHeadBrush = new SolidColorBrush(ColorFromHex("#C2C6CE"));
+            _mapArcTipCoreBrush = new SolidColorBrush(ColorFromHex("#DEDAD2"));
+
+            _mapTipGlowSage = CreateSoftGlowBrush("#A8C4B2");
+            _mapTipGlowSand = CreateSoftGlowBrush("#D8C3A0");
+            _mapTipGlowAsh = CreateSoftGlowBrush("#B8BCC4");
+
             _mapArcGlowPath = new WpfPath();
-            _mapArcGlowPath.Stroke = BrushFromHex("#287C9E89");
-            _mapArcGlowPath.StrokeThickness = 5.0;
+            _mapArcGlowPath.Stroke = _mapArcGlowBrush;
+            _mapArcGlowPath.StrokeThickness = 5.4;
             _mapArcGlowPath.StrokeStartLineCap = PenLineCap.Round;
             _mapArcGlowPath.StrokeEndLineCap = PenLineCap.Round;
             _mapArcGlowPath.Visibility = Visibility.Collapsed;
             _mapArcGlowPath.IsHitTestVisible = false;
 
             _mapArcPath = new WpfPath();
-            _mapArcPath.Stroke = BrushFromHex("#444952");
-            _mapArcPath.StrokeThickness = 1.35;
+            _mapArcPath.Stroke = _mapArcBrush;
+            _mapArcPath.StrokeThickness = 1.65;
             _mapArcPath.StrokeStartLineCap = PenLineCap.Round;
             _mapArcPath.StrokeEndLineCap = PenLineCap.Round;
             _mapArcPath.IsHitTestVisible = false;
 
+            _mapArcHeadPath = new WpfPath();
+            _mapArcHeadPath.Stroke = _mapArcHeadBrush;
+            _mapArcHeadPath.StrokeThickness = 2.4;
+            _mapArcHeadPath.StrokeStartLineCap = PenLineCap.Round;
+            _mapArcHeadPath.StrokeEndLineCap = PenLineCap.Round;
+            _mapArcHeadPath.Visibility = Visibility.Collapsed;
+            _mapArcHeadPath.IsHitTestVisible = false;
+
             _mapArcTipHalo = new Ellipse();
-            _mapArcTipHalo.Width = 14;
-            _mapArcTipHalo.Height = 14;
+            _mapArcTipHalo.Width = 22;
+            _mapArcTipHalo.Height = 22;
             _mapArcTipHalo.Opacity = 0.0;
             _mapArcTipHalo.IsHitTestVisible = false;
+            _mapArcTipHalo.RenderTransformOrigin = new System.Windows.Point(0.5, 0.5);
+            _scArcTipHalo = new ScaleTransform(1.0, 1.0);
+            _txArcTipHalo = new TranslateTransform(0.0, 0.0);
+            TransformGroup tgTipHalo = new TransformGroup();
+            tgTipHalo.Children.Add(_scArcTipHalo);
+            tgTipHalo.Children.Add(_txArcTipHalo);
+            _mapArcTipHalo.RenderTransform = tgTipHalo;
 
             _mapArcTipDot = new Ellipse();
-            _mapArcTipDot.Width = 5;
-            _mapArcTipDot.Height = 5;
+            _mapArcTipDot.Width = 5.2;
+            _mapArcTipDot.Height = 5.2;
+            _mapArcTipDot.Fill = _mapArcTipCoreBrush;
             _mapArcTipDot.Opacity = 0.0;
             _mapArcTipDot.IsHitTestVisible = false;
+            _mapArcTipDot.RenderTransformOrigin = new System.Windows.Point(0.5, 0.5);
+            _scArcTipDot = new ScaleTransform(1.0, 1.0);
+            _txArcTipDot = new TranslateTransform(0.0, 0.0);
+            TransformGroup tgTipDot = new TransformGroup();
+            tgTipDot.Children.Add(_scArcTipDot);
+            tgTipDot.Children.Add(_txArcTipDot);
+            _mapArcTipDot.RenderTransform = tgTipDot;
 
             _mapOriginRipple = new Ellipse();
-            _mapOriginRipple.Width = 16;
-            _mapOriginRipple.Height = 16;
+            _mapOriginRipple.Width = 32;
+            _mapOriginRipple.Height = 32;
             _mapOriginRipple.Stroke = BrushFromHex("#DEDAD2");
             _mapOriginRipple.StrokeThickness = 1.25;
             _mapOriginRipple.Opacity = 0.0;
             _mapOriginRipple.IsHitTestVisible = false;
+            _mapOriginRipple.RenderTransformOrigin = new System.Windows.Point(0.5, 0.5);
+            _scOriginRipple1 = new ScaleTransform(1.0, 1.0);
+            _txOriginRipple1 = new TranslateTransform(0.0, 0.0);
+            TransformGroup tgOr1 = new TransformGroup();
+            tgOr1.Children.Add(_scOriginRipple1);
+            tgOr1.Children.Add(_txOriginRipple1);
+            _mapOriginRipple.RenderTransform = tgOr1;
+
+            _mapOriginRipple2 = new Ellipse();
+            _mapOriginRipple2.Width = 32;
+            _mapOriginRipple2.Height = 32;
+            _mapOriginRipple2.Stroke = BrushFromHex("#B8B4AC");
+            _mapOriginRipple2.StrokeThickness = 1.0;
+            _mapOriginRipple2.Opacity = 0.0;
+            _mapOriginRipple2.IsHitTestVisible = false;
+            _mapOriginRipple2.RenderTransformOrigin = new System.Windows.Point(0.5, 0.5);
+            _scOriginRipple2 = new ScaleTransform(1.0, 1.0);
+            _txOriginRipple2 = new TranslateTransform(0.0, 0.0);
+            TransformGroup tgOr2 = new TransformGroup();
+            tgOr2.Children.Add(_scOriginRipple2);
+            tgOr2.Children.Add(_txOriginRipple2);
+            _mapOriginRipple2.RenderTransform = tgOr2;
 
             _mapDestRipple = new Ellipse();
-            _mapDestRipple.Width = 18;
-            _mapDestRipple.Height = 18;
+            _mapDestRipple.Width = 32;
+            _mapDestRipple.Height = 32;
             _mapDestRipple.Stroke = BrushFromHex("#7C9E89");
-            _mapDestRipple.StrokeThickness = 1.4;
+            _mapDestRipple.StrokeThickness = 1.35;
             _mapDestRipple.Opacity = 0.0;
             _mapDestRipple.IsHitTestVisible = false;
+            _mapDestRipple.RenderTransformOrigin = new System.Windows.Point(0.5, 0.5);
+            _scDestRipple1 = new ScaleTransform(1.0, 1.0);
+            _txDestRipple1 = new TranslateTransform(0.0, 0.0);
+            TransformGroup tgDr1 = new TransformGroup();
+            tgDr1.Children.Add(_scDestRipple1);
+            tgDr1.Children.Add(_txDestRipple1);
+            _mapDestRipple.RenderTransform = tgDr1;
+
+            _mapDestRipple2 = new Ellipse();
+            _mapDestRipple2.Width = 32;
+            _mapDestRipple2.Height = 32;
+            _mapDestRipple2.Stroke = BrushFromHex("#A8C4B2");
+            _mapDestRipple2.StrokeThickness = 1.05;
+            _mapDestRipple2.Opacity = 0.0;
+            _mapDestRipple2.IsHitTestVisible = false;
+            _mapDestRipple2.RenderTransformOrigin = new System.Windows.Point(0.5, 0.5);
+            _scDestRipple2 = new ScaleTransform(1.0, 1.0);
+            _txDestRipple2 = new TranslateTransform(0.0, 0.0);
+            TransformGroup tgDr2 = new TransformGroup();
+            tgDr2.Children.Add(_scDestRipple2);
+            tgDr2.Children.Add(_txDestRipple2);
+            _mapDestRipple2.RenderTransform = tgDr2;
 
             _mapDestHalo = new Ellipse();
             _mapDestHalo.Width = 17;
             _mapDestHalo.Height = 17;
             _mapDestHalo.Fill = BrushFromHex("#00000000");
             _mapDestHalo.IsHitTestVisible = false;
+            _mapDestHalo.RenderTransformOrigin = new System.Windows.Point(0.5, 0.5);
+            _scDestHalo = new ScaleTransform(1.0, 1.0);
+            _txDestHalo = new TranslateTransform(0.0, 0.0);
+            TransformGroup tgDh = new TransformGroup();
+            tgDh.Children.Add(_scDestHalo);
+            tgDh.Children.Add(_txDestHalo);
+            _mapDestHalo.RenderTransform = tgDh;
 
             _mapOriginHalo = new Ellipse();
             _mapOriginHalo.Width = 17;
             _mapOriginHalo.Height = 17;
             _mapOriginHalo.Fill = BrushFromHex("#24DEDAD2");
             _mapOriginHalo.IsHitTestVisible = false;
+            _mapOriginHalo.RenderTransformOrigin = new System.Windows.Point(0.5, 0.5);
+            _scOriginHalo = new ScaleTransform(1.0, 1.0);
+            _txOriginHalo = new TranslateTransform(0.0, 0.0);
+            TransformGroup tgOh = new TransformGroup();
+            tgOh.Children.Add(_scOriginHalo);
+            tgOh.Children.Add(_txOriginHalo);
+            _mapOriginHalo.RenderTransform = tgOh;
 
             _mapOriginDot = new Ellipse();
             _mapOriginDot.Width = 6.4;
             _mapOriginDot.Height = 6.4;
             _mapOriginDot.Fill = BrushFromHex("#8E9299");
             _mapOriginDot.IsHitTestVisible = false;
+            _txOriginDot = new TranslateTransform(0.0, 0.0);
+            _mapOriginDot.RenderTransform = _txOriginDot;
 
             _mapDestDot = new Ellipse();
             _mapDestDot.Width = 7.2;
             _mapDestDot.Height = 7.2;
             _mapDestDot.Fill = BrushFromHex("#6E7278");
             _mapDestDot.IsHitTestVisible = false;
+            _mapDestDot.RenderTransformOrigin = new System.Windows.Point(0.5, 0.5);
+            _scDestDot = new ScaleTransform(1.0, 1.0);
+            _txDestDot = new TranslateTransform(0.0, 0.0);
+            TransformGroup tgDd = new TransformGroup();
+            tgDd.Children.Add(_scDestDot);
+            tgDd.Children.Add(_txDestDot);
+            _mapDestDot.RenderTransform = tgDd;
 
             _mapOriginLabel = new TextBlock();
             _mapOriginLabel.Text = "Определяем...";
@@ -4201,6 +4642,8 @@ namespace UnityMeshVPNApp
             _mapOriginLabel.FontSize = 9.8;
             _mapOriginLabel.FontWeight = FontWeights.Medium;
             _mapOriginLabel.IsHitTestVisible = false;
+            _txOriginLabel = new TranslateTransform(0.0, 0.0);
+            _mapOriginLabel.RenderTransform = _txOriginLabel;
 
             _mapDestLabel = new TextBlock();
             _mapDestLabel.Text = "Хельсинки";
@@ -4208,14 +4651,19 @@ namespace UnityMeshVPNApp
             _mapDestLabel.FontSize = 10.0;
             _mapDestLabel.FontWeight = FontWeights.SemiBold;
             _mapDestLabel.IsHitTestVisible = false;
+            _txDestLabel = new TranslateTransform(0.0, 0.0);
+            _mapDestLabel.RenderTransform = _txDestLabel;
 
             _mapCanvas.Children.Add(_mapWorldLayer);
             _mapCanvas.Children.Add(_mapArcGlowPath);
             _mapCanvas.Children.Add(_mapArcPath);
+            _mapCanvas.Children.Add(_mapArcHeadPath);
             _mapCanvas.Children.Add(_mapArcTipHalo);
             _mapCanvas.Children.Add(_mapArcTipDot);
             _mapCanvas.Children.Add(_mapOriginRipple);
+            _mapCanvas.Children.Add(_mapOriginRipple2);
             _mapCanvas.Children.Add(_mapDestRipple);
+            _mapCanvas.Children.Add(_mapDestRipple2);
             _mapCanvas.Children.Add(_mapOriginHalo);
             _mapCanvas.Children.Add(_mapDestHalo);
             _mapCanvas.Children.Add(_mapOriginDot);
@@ -4265,20 +4713,85 @@ namespace UnityMeshVPNApp
             mapBg.Child = mapSurface;
             mapHeroWrap.Children.Add(mapBg);
 
-            // Circular matte power button seated on bottom seam of map
+            // Circular matte power button + orbital ring + confirmation wave seated on bottom seam of map
             _powerRingBgBrush = new SolidColorBrush(ColorFromHex("#202327"));
             _powerRingBorderBrush = new SolidColorBrush(ColorFromHex("#3A3F47"));
             _powerIconBrush = new SolidColorBrush(ColorFromHex("#8E9299"));
+            _powerOrbitBrush = new SolidColorBrush(ColorFromHex("#C2A679"));
+            _powerPulseBrush = new SolidColorBrush(ColorFromHex("#7C9E89"));
 
+            Grid powerHost = new Grid();
+            powerHost.Width = 84;
+            powerHost.Height = 84;
+            powerHost.HorizontalAlignment = WpfHorizontalAlignment.Center;
+            powerHost.VerticalAlignment = VerticalAlignment.Bottom;
+            powerHost.Margin = new Thickness(0, 0, 0, -13);
+            powerHost.ClipToBounds = false;
+
+            _powerPulseScale = new ScaleTransform(1.0, 1.0);
+            _powerPulseRing = new Ellipse();
+            _powerPulseRing.Width = 56;
+            _powerPulseRing.Height = 56;
+            _powerPulseRing.Stroke = _powerPulseBrush;
+            _powerPulseRing.StrokeThickness = 1.6;
+            _powerPulseRing.Opacity = 0.0;
+            _powerPulseRing.IsHitTestVisible = false;
+            _powerPulseRing.HorizontalAlignment = WpfHorizontalAlignment.Center;
+            _powerPulseRing.VerticalAlignment = VerticalAlignment.Center;
+            _powerPulseRing.RenderTransformOrigin = new System.Windows.Point(0.5, 0.5);
+            _powerPulseRing.RenderTransform = _powerPulseScale;
+
+            _powerOrbitRotate = new RotateTransform(0.0);
+            _powerOrbitCanvas = new Canvas();
+            _powerOrbitCanvas.Width = 68;
+            _powerOrbitCanvas.Height = 68;
+            _powerOrbitCanvas.Opacity = 0.0;
+            _powerOrbitCanvas.IsHitTestVisible = false;
+            _powerOrbitCanvas.HorizontalAlignment = WpfHorizontalAlignment.Center;
+            _powerOrbitCanvas.VerticalAlignment = VerticalAlignment.Center;
+            _powerOrbitCanvas.RenderTransformOrigin = new System.Windows.Point(0.5, 0.5);
+            _powerOrbitCanvas.RenderTransform = _powerOrbitRotate;
+
+            WpfPath orbitTrack = new WpfPath();
+            Geometry orbitTrackGeom = Geometry.Parse("M 34,3 A 31,31 0 1 1 33.9,3");
+            orbitTrackGeom.Freeze();
+            orbitTrack.Data = orbitTrackGeom;
+            orbitTrack.Stroke = BrushFromHex("#282C33");
+            orbitTrack.StrokeThickness = 1.2;
+            _powerOrbitCanvas.Children.Add(orbitTrack);
+
+            WpfPath orbitMain = new WpfPath();
+            Geometry orbitMainGeom = Geometry.Parse("M 34,3 A 31,31 0 0 1 61.9,20.8");
+            orbitMainGeom.Freeze();
+            orbitMain.Data = orbitMainGeom;
+            orbitMain.Stroke = _powerOrbitBrush;
+            orbitMain.StrokeThickness = 2.0;
+            orbitMain.StrokeStartLineCap = PenLineCap.Round;
+            orbitMain.StrokeEndLineCap = PenLineCap.Round;
+            _powerOrbitCanvas.Children.Add(orbitMain);
+
+            WpfPath orbitCounter = new WpfPath();
+            Geometry orbitCounterGeom = Geometry.Parse("M 34,65 A 31,31 0 0 1 6.1,47.2");
+            orbitCounterGeom.Freeze();
+            orbitCounter.Data = orbitCounterGeom;
+            orbitCounter.Stroke = _powerOrbitBrush;
+            orbitCounter.StrokeThickness = 1.3;
+            orbitCounter.Opacity = 0.28;
+            orbitCounter.StrokeStartLineCap = PenLineCap.Round;
+            orbitCounter.StrokeEndLineCap = PenLineCap.Round;
+            _powerOrbitCanvas.Children.Add(orbitCounter);
+
+            _powerBtnScale = new ScaleTransform(1.0, 1.0);
             _powerButton = new WpfButton();
             _powerButton.Template = powerDiscBtnTemplate;
             _powerButton.Width = 56;
             _powerButton.Height = 56;
             _powerButton.HorizontalAlignment = WpfHorizontalAlignment.Center;
-            _powerButton.VerticalAlignment = VerticalAlignment.Bottom;
-            _powerButton.Margin = new Thickness(0, 0, 0, 1);
+            _powerButton.VerticalAlignment = VerticalAlignment.Center;
             _powerButton.ToolTip = "Включить VPN";
             _powerButton.Cursor = System.Windows.Input.Cursors.Hand;
+            _powerButton.RenderTransformOrigin = new System.Windows.Point(0.5, 0.5);
+            _powerButton.RenderTransform = _powerBtnScale;
             _powerButton.Click += PowerButton_Click;
 
             _powerRingBorder = new Border();
@@ -4311,7 +4824,11 @@ namespace UnityMeshVPNApp
             iconBox.Child = powerCanvas;
             _powerRingBorder.Child = iconBox;
             _powerButton.Content = _powerRingBorder;
-            mapHeroWrap.Children.Add(_powerButton);
+
+            powerHost.Children.Add(_powerPulseRing);
+            powerHost.Children.Add(_powerOrbitCanvas);
+            powerHost.Children.Add(_powerButton);
+            mapHeroWrap.Children.Add(powerHost);
 
             Grid.SetRow(mapHeroWrap, 0);
             homeGrid.Children.Add(mapHeroWrap);
@@ -5110,6 +5627,17 @@ namespace UnityMeshVPNApp
             brush.BeginAnimation(SolidColorBrush.ColorProperty, anim);
         }
 
+        private static RadialGradientBrush CreateSoftGlowBrush(string hex)
+        {
+            WpfColor c = ColorFromHex(hex);
+            RadialGradientBrush rg = new RadialGradientBrush();
+            rg.GradientStops.Add(new GradientStop(WpfColor.FromArgb(148, c.R, c.G, c.B), 0.0));
+            rg.GradientStops.Add(new GradientStop(WpfColor.FromArgb(52, c.R, c.G, c.B), 0.50));
+            rg.GradientStops.Add(new GradientStop(WpfColor.FromArgb(0, c.R, c.G, c.B), 1.0));
+            rg.Freeze();
+            return rg;
+        }
+
         private static void SetBrushColorImmediate(SolidColorBrush brush, string hex)
         {
             if (brush == null) return;
@@ -5146,7 +5674,49 @@ namespace UnityMeshVPNApp
             }
 
             bool showRoute = (mode == "on" || mode == "starting" || mode == "transition_on");
-            bool triggerLockRipple = (mode == "on" && prevMode == "transition");
+            bool triggerLockRipple = (mode == "on" && (prevMode == "transition" || prevMode == "starting"));
+
+            if (mode == "on")
+            {
+                _mapConnectingPulseActive = false;
+                StartArcColorTransition("#7C9E89", animate);
+                SetPowerOrbitActive(false, "", animate);
+                if (animate && (prevMode == "transition" || prevMode == "starting"))
+                {
+                    TriggerPowerPulse("#7C9E89", true);
+                }
+            }
+            else if (mode == "transition_on" || mode == "starting")
+            {
+                if (!_mapConnectingPulseActive)
+                {
+                    _mapPulseStartStamp = Stopwatch.GetTimestamp();
+                }
+                _mapConnectingPulseActive = animate && IsWindowActivelyShown();
+                StartArcColorTransition("#C2A679", animate);
+                SetPowerOrbitActive(true, "#C2A679", animate);
+            }
+            else if (mode == "transition_off")
+            {
+                _mapConnectingPulseActive = false;
+                StartArcColorTransition("#78808A", animate);
+                SetPowerOrbitActive(false, "", animate);
+                if (animate)
+                {
+                    TriggerPowerPulse("#8E9299", false);
+                }
+            }
+            else
+            {
+                _mapConnectingPulseActive = false;
+                StartArcColorTransition("#686E78", animate);
+                SetPowerOrbitActive(false, "", animate);
+                if (animate && (prevMode == "transition" || prevMode == "on"))
+                {
+                    TriggerPowerPulse("#8E9299", false);
+                }
+            }
+
             StartMapCameraTransition(showRoute, animate, triggerLockRipple);
         }
 
@@ -7757,20 +8327,26 @@ namespace UnityMeshVPNApp
             _rescanBrowsersBtn.IsEnabled = false;
             _addAppBtn.IsEnabled = false;
 
-            SetHeroVisualTheme(showRoute ? "transition_on" : "transition_off", title, "#C2A679", "#D8C3A0",
-                "#C2A679", "#26211A", "#C2A679");
+            string accentHex = showRoute ? "#C2A679" : "#8E9299";
+            string strokeHex = showRoute ? "#D8C3A0" : "#B8BCC4";
+            string ringBgHex = showRoute ? "#26211A" : "#212429";
+            string ringBdHex = showRoute ? "#C2A679" : "#5A606A";
+            string pillBdHex = showRoute ? "#544632" : "#343942";
+
+            SetHeroVisualTheme(showRoute ? "transition_on" : "transition_off", title, accentHex, strokeHex,
+                accentHex, ringBgHex, ringBdHex);
             SetHeroDotPulse(true);
 
             _statusTitle.Text = title;
-            _statusTitle.Foreground = BrushFromHex("#D8C3A0");
+            _statusTitle.Foreground = BrushFromHex(strokeHex);
             _lastHeroSub = "";
             _statusSub.Text = sub;
             _statusSub.ToolTip = null;
             _uptimeText.Text = "...";
-            _uptimeText.Foreground = BrushFromHex("#D8C3A0");
+            _uptimeText.Foreground = BrushFromHex(strokeHex);
             _pingText.Text = "...";
-            _pingText.Foreground = BrushFromHex("#D8C3A0");
-            if (_pingPill != null) _pingPill.BorderBrush = BrushFromHex("#544632");
+            _pingText.Foreground = BrushFromHex(strokeHex);
+            if (_pingPill != null) _pingPill.BorderBrush = BrushFromHex(pillBdHex);
 
             if (_trayIcon != null && _lastTrayMode != "transition")
             {
