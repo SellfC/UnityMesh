@@ -3241,6 +3241,11 @@ namespace UnityMeshVPNApp
             public long SavedTicks;
         }
 
+        private const double MapWorldWidth = 1440.0;
+        private static readonly double MapWorldMinMercY = MercatorY(-62.0);
+        private static readonly double MapWorldMaxMercY = MercatorY(80.0);
+        private static readonly double MapWorldHeight = MapWorldWidth * (MapWorldMaxMercY - MapWorldMinMercY) / (2.0 * Math.PI);
+
         private string _resolvedDestKey = "";
         private string _pendingDestKey = "";
         private volatile bool _destGeoInFlight;
@@ -3249,14 +3254,37 @@ namespace UnityMeshVPNApp
         private long _lastGeoSuccessTicks;
         private string _mapVisualMode = "off";
         private bool _mapWorldGeomDirty = true;
-        private double _ovMinLon = 3.0;
-        private double _ovMaxLon = 55.0;
-        private double _ovMinMercY;
-        private double _ovMaxMercY;
+        private bool _mapCanonicalBuilt;
+        private string _dispDestCity = "Хельсинки";
+        private double _dispDestLat = 60.1699;
+        private double _dispDestLon = 24.9384;
+        private bool _camInitialized;
+        private double _camCx;
+        private double _camCy;
+        private double _camLogScale;
+        private double _camFromCx;
+        private double _camFromCy;
+        private double _camFromLogScale;
+        private double _camToCx;
+        private double _camToCy;
+        private double _camToLogScale;
+        private bool _mapSwitchActive;
+        private bool _mapSwitchSwapped;
+        private bool _mapSwitchLockRippleFired;
+        private long _mapSwitchStartStamp;
+        private double _mapSwitchDurationMs = 1340.0;
+        private double _mapSwitchFromArc = 1.0;
+        private double _swFromCx;
+        private double _swFromCy;
+        private double _swFromLogScale;
+        private double _swMidCx;
+        private double _swMidCy;
+        private double _swMidLogScale;
+        private double _swToCx;
+        private double _swToCy;
+        private double _swToLogScale;
         private double _ovW;
         private double _ovH;
-        private System.Windows.Point _worldOrigPt;
-        private System.Windows.Point _worldDestPt;
         private double _mapCameraZoom;
         private double _mapArcProgress;
         private double _mapAnimFromZoom;
@@ -4249,9 +4277,6 @@ namespace UnityMeshVPNApp
 
         private void ApplyResolvedDestGeo(string city, double lat, double lon, string destKey)
         {
-            _destCity = city;
-            _destLat = lat;
-            _destLon = lon;
             _resolvedDestKey = destKey ?? "";
             _destGeoCache[_resolvedDestKey] = new DestGeoEntry
             {
@@ -4260,8 +4285,36 @@ namespace UnityMeshVPNApp
                 Lon = lon,
                 SavedTicks = DateTime.UtcNow.Ticks
             };
-            _mapWorldGeomDirty = true;
-            RenderRouteMap();
+
+            double distDeg = Math.Abs(lat - _dispDestLat) + Math.Abs(lon - _dispDestLon);
+            bool cityChanged = !string.Equals(city, _dispDestCity, StringComparison.Ordinal);
+            bool canAnimateSwitch = _mapInitialSynced && IsWindowActivelyShown() &&
+                                    (_mapVisualMode == "on" || _mapTargetShowRoute) &&
+                                    (_mapArcProgress > 0.15 || _mapSwitchActive) &&
+                                    (distDeg > 0.35 || cityChanged);
+
+            if (canAnimateSwitch)
+            {
+                StartDestSwitchTransition(lat, lon, city);
+            }
+            else
+            {
+                _destCity = city;
+                _destLat = lat;
+                _destLon = lon;
+                _dispDestCity = city;
+                _dispDestLat = lat;
+                _dispDestLon = lon;
+                double w = (_mapCanvas != null && _mapCanvas.ActualWidth > 60.0) ? _mapCanvas.ActualWidth : 394.0;
+                double h = (_mapCanvas != null && _mapCanvas.ActualHeight > 60.0) ? _mapCanvas.ActualHeight : 170.0;
+                if (!_mapAnimActive && !_mapSwitchActive)
+                {
+                    ComputeRouteCameraTarget(_originLat, _originLon, _dispDestLat, _dispDestLon, w, h, !_mapTargetShowRoute, out _camCx, out _camCy, out _camLogScale);
+                    _camInitialized = true;
+                }
+                RenderRouteMap();
+            }
+
             if (_lastStatus != null && _lastStatus.VpnEnabled && _statusSub != null)
             {
                 string profLabel = !string.IsNullOrEmpty(_lastStatus.ActiveProfileLabel) ? _lastStatus.ActiveProfileLabel : "XHTTP :443 (TLS)";
@@ -4279,7 +4332,7 @@ namespace UnityMeshVPNApp
                             : " \u2022 резерв (аварийно)";
                     }
                 }
-                string heroSub = _destCity + " \u2022 " + profLabel + pinTag;
+                string heroSub = city + " \u2022 " + profLabel + pinTag;
                 _lastHeroSub = heroSub;
                 _statusSub.Text = heroSub;
                 _statusSub.ToolTip = heroSub;
@@ -4327,7 +4380,13 @@ namespace UnityMeshVPNApp
                         _originLat = 55.7558;
                         _originLon = 37.6173;
                     }
-                    _mapWorldGeomDirty = true;
+                    if (!_mapAnimActive && !_mapSwitchActive)
+                    {
+                        double w = (_mapCanvas != null && _mapCanvas.ActualWidth > 60.0) ? _mapCanvas.ActualWidth : 394.0;
+                        double h = (_mapCanvas != null && _mapCanvas.ActualHeight > 60.0) ? _mapCanvas.ActualHeight : 170.0;
+                        ComputeRouteCameraTarget(_originLat, _originLon, _dispDestLat, _dispDestLon, w, h, !_mapTargetShowRoute, out _camCx, out _camCy, out _camLogScale);
+                        _camInitialized = true;
+                    }
                     RenderRouteMap();
                 }));
             });
@@ -4356,21 +4415,6 @@ namespace UnityMeshVPNApp
             }
             _destGeoInFlight = true;
             _pendingDestKey = destKey;
-
-            // Show immediate label city if available so user doesn't see stale Helsinki while exit GeoIP resolves
-            if (vpnEnabled)
-            {
-                string quickCity;
-                double quickLat, quickLon;
-                if (TryGuessCityFromLabel(activeProfileLabel, out quickCity, out quickLat, out quickLon) && quickCity != _destCity)
-                {
-                    _destCity = quickCity;
-                    _destLat = quickLat;
-                    _destLon = quickLon;
-                    _mapWorldGeomDirty = true;
-                    RenderRouteMap();
-                }
-            }
 
             Task.Factory.StartNew(delegate()
             {
@@ -4568,7 +4612,7 @@ namespace UnityMeshVPNApp
 
         private bool AnyVisualAnimRunning()
         {
-            return _mapAnimActive || _mapRippleActive || _mapColorBlendActive ||
+            return _mapAnimActive || _mapSwitchActive || _mapRippleActive || _mapColorBlendActive ||
                    _mapConnectingPulseActive || _powerOrbitActive || (_powerOrbitOpacity > 0.005) ||
                    _powerPulseActive || _powerDetentActive ||
                    _tabSlideActive || _tabPillSpringActive || _tabTextBlendActive ||
@@ -4614,6 +4658,8 @@ namespace UnityMeshVPNApp
         private void StopMapAnimTimer(bool snapToTarget)
         {
             _mapAnimActive = false;
+            _mapSwitchActive = false;
+            _mapSwitchSwapped = false;
             _mapRippleActive = false;
             _mapColorBlendActive = false;
             _mapConnectingPulseActive = false;
@@ -4634,6 +4680,13 @@ namespace UnityMeshVPNApp
             if (_powerBtnScale != null) { _powerBtnScale.ScaleX = 1.0; _powerBtnScale.ScaleY = 1.0; }
             if (snapToTarget)
             {
+                _dispDestLat = _destLat;
+                _dispDestLon = _destLon;
+                _dispDestCity = _destCity;
+                double w = (_mapCanvas != null && _mapCanvas.ActualWidth > 60.0) ? _mapCanvas.ActualWidth : 394.0;
+                double h = (_mapCanvas != null && _mapCanvas.ActualHeight > 60.0) ? _mapCanvas.ActualHeight : 170.0;
+                ComputeRouteCameraTarget(_originLat, _originLon, _dispDestLat, _dispDestLon, w, h, !_mapTargetShowRoute, out _camCx, out _camCy, out _camLogScale);
+                _camInitialized = true;
                 _mapCameraZoom = _mapTargetShowRoute ? 1.0 : 0.0;
                 _mapArcProgress = _mapTargetShowRoute ? 1.0 : 0.0;
                 _mapRippleProgress = 1.0;
@@ -4734,11 +4787,61 @@ namespace UnityMeshVPNApp
             HookMapRendering(true);
         }
 
+        private void StartDestSwitchTransition(double newLat, double newLon, string newCity)
+        {
+            _destLat = newLat;
+            _destLon = newLon;
+            _destCity = newCity;
+
+            double w = (_mapCanvas != null && _mapCanvas.ActualWidth > 60.0) ? _mapCanvas.ActualWidth : 394.0;
+            double h = (_mapCanvas != null && _mapCanvas.ActualHeight > 60.0) ? _mapCanvas.ActualHeight : 170.0;
+            if (!_camInitialized)
+            {
+                ComputeRouteCameraTarget(_originLat, _originLon, _dispDestLat, _dispDestLon, w, h, !_mapTargetShowRoute, out _camCx, out _camCy, out _camLogScale);
+                _camInitialized = true;
+            }
+
+            ComputeRouteCameraTarget(_originLat, _originLon, newLat, newLon, w, h, false, out _swToCx, out _swToCy, out _swToLogScale);
+
+            if (_mapSwitchActive && !_mapSwitchSwapped)
+            {
+                ComputeMidOriginCameraTarget(_originLat, _originLon, _swFromLogScale, _swToLogScale, w, h, out _swMidCx, out _swMidCy, out _swMidLogScale);
+                return;
+            }
+
+            _mapAnimActive = false;
+            _mapTargetShowRoute = true;
+            _swFromCx = _camCx;
+            _swFromCy = _camCy;
+            _swFromLogScale = _camLogScale;
+            ComputeMidOriginCameraTarget(_originLat, _originLon, _swFromLogScale, _swToLogScale, w, h, out _swMidCx, out _swMidCy, out _swMidLogScale);
+
+            _mapSwitchFromArc = Math.Max(0.20, _mapArcProgress);
+            _mapSwitchSwapped = false;
+            _mapSwitchLockRippleFired = false;
+            _mapSwitchDurationMs = 1340.0;
+            _mapSwitchStartStamp = Stopwatch.GetTimestamp();
+            _mapSwitchActive = true;
+            _mapRippleActive = false;
+            _mapRippleProgress = 1.0;
+            HookMapRendering(true);
+            RenderRouteMap();
+        }
+
         private void StartMapCameraTransition(bool showRoute, bool animate, bool triggerLockRipple)
         {
             _mapTargetShowRoute = showRoute;
+            _mapSwitchActive = false;
+            _mapSwitchSwapped = false;
+            _dispDestLat = _destLat;
+            _dispDestLon = _destLon;
+            _dispDestCity = _destCity;
+
             double targetZoom = showRoute ? 1.0 : 0.0;
             double targetArc = showRoute ? 1.0 : 0.0;
+            double w = (_mapCanvas != null && _mapCanvas.ActualWidth > 60.0) ? _mapCanvas.ActualWidth : 394.0;
+            double h = (_mapCanvas != null && _mapCanvas.ActualHeight > 60.0) ? _mapCanvas.ActualHeight : 170.0;
+            ComputeRouteCameraTarget(_originLat, _originLon, _dispDestLat, _dispDestLon, w, h, !showRoute, out _camToCx, out _camToCy, out _camToLogScale);
 
             if (!_mapInitialSynced || !animate || !IsWindowActivelyShown())
             {
@@ -4747,6 +4850,10 @@ namespace UnityMeshVPNApp
                 _mapRippleProgress = 1.0;
                 _mapCameraZoom = targetZoom;
                 _mapArcProgress = targetArc;
+                _camCx = _camToCx;
+                _camCy = _camToCy;
+                _camLogScale = _camToLogScale;
+                _camInitialized = true;
                 _mapInitialSynced = true;
                 if (!AnyVisualAnimRunning()) HookMapRendering(false);
                 RenderRouteMap();
@@ -4764,6 +4871,10 @@ namespace UnityMeshVPNApp
                 _mapAnimActive = false;
                 _mapCameraZoom = targetZoom;
                 _mapArcProgress = targetArc;
+                _camCx = _camToCx;
+                _camCy = _camToCy;
+                _camLogScale = _camToLogScale;
+                _camInitialized = true;
                 if (triggerLockRipple)
                 {
                     TriggerMapRipple(true);
@@ -4776,6 +4887,15 @@ namespace UnityMeshVPNApp
                 return;
             }
 
+            if (!_camInitialized)
+            {
+                ComputeRouteCameraTarget(_originLat, _originLon, _dispDestLat, _dispDestLon, w, h, showRoute, out _camCx, out _camCy, out _camLogScale);
+                _camInitialized = true;
+            }
+
+            _camFromCx = _camCx;
+            _camFromCy = _camCy;
+            _camFromLogScale = _camLogScale;
             _mapAnimFromZoom = _mapCameraZoom;
             _mapAnimToZoom = targetZoom;
             _mapAnimFromArc = _mapArcProgress;
@@ -4801,7 +4921,58 @@ namespace UnityMeshVPNApp
             long nowStamp = Stopwatch.GetTimestamp();
             double freq = Math.Max(1.0, (double)Stopwatch.Frequency);
 
-            if (_mapAnimActive)
+            if (_mapSwitchActive)
+            {
+                const double retractFrac = 0.42;
+                double elapsedMs = ((nowStamp - _mapSwitchStartStamp) * 1000.0) / freq;
+                double t = Clamp01(elapsedMs / Math.Max(1.0, _mapSwitchDurationMs));
+
+                if (t < retractFrac)
+                {
+                    double p = Clamp01(t / retractFrac);
+                    _mapArcProgress = Lerp(_mapSwitchFromArc, 0.0, EaseInOutCubic(p));
+                    double epCam = EaseInOutQuint(p);
+                    _camCx = Lerp(_swFromCx, _swMidCx, epCam);
+                    _camCy = Lerp(_swFromCy, _swMidCy, epCam);
+                    _camLogScale = Lerp(_swFromLogScale, _swMidLogScale, epCam);
+                    _mapCameraZoom = Lerp(1.0, 0.55, epCam);
+                }
+                else
+                {
+                    if (!_mapSwitchSwapped)
+                    {
+                        _mapSwitchSwapped = true;
+                        _dispDestLat = _destLat;
+                        _dispDestLon = _destLon;
+                        _dispDestCity = _destCity;
+                        TriggerMapRipple(false);
+                    }
+                    double q = Clamp01((t - retractFrac) / (1.0 - retractFrac));
+                    double eqCam = EaseInOutQuint(Clamp01(q / 0.88));
+                    double eqArc = EaseInOutCubic(Clamp01((q - 0.05) / 0.86));
+                    _camCx = Lerp(_swMidCx, _swToCx, eqCam);
+                    _camCy = Lerp(_swMidCy, _swToCy, eqCam);
+                    _camLogScale = Lerp(_swMidLogScale, _swToLogScale, eqCam);
+                    _mapArcProgress = eqArc;
+                    _mapCameraZoom = Lerp(0.55, 1.0, eqCam);
+                    if (eqArc >= 0.96 && !_mapSwitchLockRippleFired && _mapVisualMode == "on")
+                    {
+                        _mapSwitchLockRippleFired = true;
+                        TriggerMapRipple(true);
+                    }
+                }
+
+                if (t >= 1.0)
+                {
+                    _mapSwitchActive = false;
+                    _mapArcProgress = 1.0;
+                    _mapCameraZoom = 1.0;
+                    _camCx = _swToCx;
+                    _camCy = _swToCy;
+                    _camLogScale = _swToLogScale;
+                }
+            }
+            else if (_mapAnimActive)
             {
                 double elapsedMs = ((nowStamp - _mapAnimStartStamp) * 1000.0) / freq;
                 double t = Clamp01(elapsedMs / Math.Max(1.0, _mapAnimDurationMs));
@@ -4812,6 +4983,9 @@ namespace UnityMeshVPNApp
                     double ea = EaseInOutCubic(Clamp01((t - 0.10) / 0.78));
                     _mapCameraZoom = Lerp(_mapAnimFromZoom, _mapAnimToZoom, ez);
                     _mapArcProgress = Lerp(_mapAnimFromArc, _mapAnimToArc, ea);
+                    _camCx = Lerp(_camFromCx, _camToCx, ez);
+                    _camCy = Lerp(_camFromCy, _camToCy, ez);
+                    _camLogScale = Lerp(_camFromLogScale, _camToLogScale, ez);
                     if (_mapArcProgress >= 0.96 && !_mapRippleActive && _mapAnimToArc > 0.5 && _mapVisualMode == "on")
                     {
                         TriggerMapRipple(true);
@@ -4823,6 +4997,9 @@ namespace UnityMeshVPNApp
                     double ez = EaseInOutQuint(Clamp01((t - 0.06) / 0.90));
                     _mapArcProgress = Lerp(_mapAnimFromArc, _mapAnimToArc, ea);
                     _mapCameraZoom = Lerp(_mapAnimFromZoom, _mapAnimToZoom, ez);
+                    _camCx = Lerp(_camFromCx, _camToCx, ez);
+                    _camCy = Lerp(_camFromCy, _camToCy, ez);
+                    _camLogScale = Lerp(_camFromLogScale, _camToLogScale, ez);
                     if (t >= 0.76 && !_mapRippleActive && _mapAnimToZoom < 0.5)
                     {
                         TriggerMapRipple(false);
@@ -4834,6 +5011,9 @@ namespace UnityMeshVPNApp
                     _mapAnimActive = false;
                     _mapCameraZoom = _mapAnimToZoom;
                     _mapArcProgress = _mapAnimToArc;
+                    _camCx = _camToCx;
+                    _camCy = _camToCy;
+                    _camLogScale = _camToLogScale;
                 }
             }
 
@@ -5159,38 +5339,30 @@ namespace UnityMeshVPNApp
             }
         }
 
-        public void SetPreviewRouteGeo(double origLat, double origLon, string origCity, double destLat, double destLon, string destCity)
+        private static System.Windows.Point GeoToCanonicalWorld(double lat, double lon)
         {
-            _originLat = origLat;
-            _originLon = origLon;
-            _originCity = origCity ?? "";
-            _destLat = destLat;
-            _destLon = destLon;
-            _destCity = destCity ?? "";
-            _hasOriginGeo = true;
-            _mapVisualMode = "on";
-            _mapCameraZoom = 1.0;
-            _mapArcProgress = 1.0;
-            _mapWorldGeomDirty = true;
-            RenderRouteMap();
+            double x = ((lon + 180.0) / 360.0) * MapWorldWidth;
+            double m = MercatorY(lat);
+            double y = (1.0 - ((m - MapWorldMinMercY) / Math.Max(0.001, MapWorldMaxMercY - MapWorldMinMercY))) * MapWorldHeight;
+            return new System.Windows.Point(x, y);
         }
 
-        private void EnsureMapWorldGeometry(double w, double h)
+        private static void ComputeRouteCameraTarget(double origLat, double origLon, double destLat, double destLon, double viewW, double viewH, bool zoomedInOrigin, out double outCx, out double outCy, out double outLogScale)
         {
-            if (!_mapWorldGeomDirty && Math.Abs(_ovW - w) < 0.5 && Math.Abs(_ovH - h) < 0.5)
+            double w = Math.Max(60.0, viewW);
+            double h = Math.Max(60.0, viewH);
+            if (zoomedInOrigin)
             {
+                double scale = w / ((16.0 / 360.0) * MapWorldWidth);
+                System.Windows.Point op = GeoToCanonicalWorld(origLat, origLon);
+                outCx = op.X;
+                outCy = op.Y + (h * 0.06) / scale;
+                outLogScale = Math.Log(Math.Max(0.05, scale));
                 return;
             }
 
-            _ovW = w;
-            _ovH = h;
-            if (_mapWorldLayer != null)
-            {
-                _mapWorldLayer.Width = w;
-                _mapWorldLayer.Height = h;
-            }
-            bool isEuropeView = (_originLon >= -12.0 && _originLon <= 58.0 && _originLat >= 35.0 && _originLat <= 71.0 &&
-                                 _destLon >= -12.0 && _destLon <= 58.0 && _destLat >= 35.0 && _destLat <= 71.0);
+            bool isEuropeView = (origLon >= -12.0 && origLon <= 58.0 && origLat >= 35.0 && origLat <= 71.0 &&
+                                 destLon >= -12.0 && destLon <= 58.0 && destLat >= 35.0 && destLat <= 71.0);
             double ovMinLon;
             double ovMaxLon;
             double ovMinLat;
@@ -5202,10 +5374,10 @@ namespace UnityMeshVPNApp
                 ovMinLat = 40.5;
                 ovMaxLat = 67.5;
 
-                double loLon = Math.Min(_originLon, _destLon) - 8.0;
-                double hiLon = Math.Max(_originLon, _destLon) + 8.0;
-                double loLat = Math.Min(_originLat, _destLat) - 5.5;
-                double hiLat = Math.Max(_originLat, _destLat) + 5.5;
+                double loLon = Math.Min(origLon, destLon) - 8.0;
+                double hiLon = Math.Max(origLon, destLon) + 8.0;
+                double loLat = Math.Min(origLat, destLat) - 5.5;
+                double hiLat = Math.Max(origLat, destLat) + 5.5;
 
                 if (loLon < ovMinLon) ovMinLon = Math.Max(-18.0, loLon);
                 if (hiLon > ovMaxLon) ovMaxLon = Math.Min(75.0, hiLon);
@@ -5214,10 +5386,10 @@ namespace UnityMeshVPNApp
             }
             else
             {
-                double rawMinLon = Math.Min(_originLon, _destLon);
-                double rawMaxLon = Math.Max(_originLon, _destLon);
-                double rawMinLat = Math.Min(_originLat, _destLat);
-                double rawMaxLat = Math.Max(_originLat, _destLat);
+                double rawMinLon = Math.Min(origLon, destLon);
+                double rawMaxLon = Math.Max(origLon, destLon);
+                double rawMinLat = Math.Min(origLat, destLat);
+                double rawMaxLat = Math.Max(origLat, destLat);
                 double lonSpan = Math.Max(22.0, rawMaxLon - rawMinLon);
                 double latSpan = Math.Max(14.0, rawMaxLat - rawMinLat);
                 double lonPad = Math.Max(14.0, lonSpan * 0.28);
@@ -5230,39 +5402,150 @@ namespace UnityMeshVPNApp
                 ovMaxLat = Math.Min(78.0, rawMaxLat + latPadTop);
             }
 
-            double ovMinMercY = MercatorY(ovMinLat);
-            double ovMaxMercY = MercatorY(ovMaxLat);
-            FitMercatorBoundsAspect(ref ovMinLon, ref ovMaxLon, ref ovMinMercY, ref ovMaxMercY, w, h);
+            System.Windows.Point pBL = GeoToCanonicalWorld(ovMinLat, ovMinLon);
+            System.Windows.Point pTR = GeoToCanonicalWorld(ovMaxLat, ovMaxLon);
+            double boxW = Math.Max(1.0, Math.Abs(pTR.X - pBL.X));
+            double boxH = Math.Max(1.0, Math.Abs(pBL.Y - pTR.Y));
+            double fitScale = Math.Min(w / boxW, h / boxH);
+            outCx = (pBL.X + pTR.X) * 0.5;
+            outCy = (pBL.Y + pTR.Y) * 0.5;
+            outLogScale = Math.Log(Math.Max(0.05, fitScale));
+        }
 
-            _ovMinLon = ovMinLon;
-            _ovMaxLon = ovMaxLon;
-            _ovMinMercY = ovMinMercY;
-            _ovMaxMercY = ovMaxMercY;
-            _worldOrigPt = ProjectGeoPoint(_originLat, _originLon, ovMinLon, ovMaxLon, ovMinMercY, ovMaxMercY, w, h);
-            _worldDestPt = ProjectGeoPoint(_destLat, _destLon, ovMinLon, ovMaxLon, ovMinMercY, ovMaxMercY, w, h);
+        private static void ComputeMidOriginCameraTarget(double origLat, double origLon, double fromLogScale, double toLogScale, double viewW, double viewH, out double outCx, out double outCy, out double outLogScale)
+        {
+            double w = Math.Max(60.0, viewW);
+            double h = Math.Max(60.0, viewH);
+            double breatheCap = Math.Log(w / ((24.0 / 360.0) * MapWorldWidth));
+            double maxInCap = Math.Log(w / ((18.0 / 360.0) * MapWorldWidth));
+            double minOutFloor = Math.Min(fromLogScale, toLogScale) - 0.10;
+            double desiredLog = Math.Min(Math.Max(fromLogScale, toLogScale) + 0.30, breatheCap);
+            outLogScale = Math.Max(minOutFloor, Math.Min(maxInCap, desiredLog));
+            double midScale = Math.Exp(outLogScale);
+            System.Windows.Point op = GeoToCanonicalWorld(origLat, origLon);
+            outCx = op.X;
+            outCy = op.Y + (h * 0.04) / Math.Max(0.05, midScale);
+        }
+
+        public void SetPreviewRouteGeo(double origLat, double origLon, string origCity, double destLat, double destLon, string destCity)
+        {
+            _originLat = origLat;
+            _originLon = origLon;
+            _originCity = origCity ?? "";
+            _destLat = destLat;
+            _destLon = destLon;
+            _destCity = destCity ?? "";
+            _dispDestLat = _destLat;
+            _dispDestLon = _destLon;
+            _dispDestCity = _destCity;
+            _hasOriginGeo = true;
+            _mapTargetShowRoute = true;
+            _mapSwitchActive = false;
+            _mapVisualMode = "on";
+            _mapCameraZoom = 1.0;
+            _mapArcProgress = 1.0;
+            double w = (_mapCanvas != null && _mapCanvas.ActualWidth > 60.0) ? _mapCanvas.ActualWidth : 394.0;
+            double h = (_mapCanvas != null && _mapCanvas.ActualHeight > 60.0) ? _mapCanvas.ActualHeight : 170.0;
+            ComputeRouteCameraTarget(_originLat, _originLon, _dispDestLat, _dispDestLon, w, h, false, out _camCx, out _camCy, out _camLogScale);
+            _camInitialized = true;
+            RenderRouteMap();
+        }
+
+        public void SetPreviewSwitchFrame(double origLat, double origLon, string origCity, double oldLat, double oldLon, string oldCity, double newLat, double newLon, string newCity, double normT)
+        {
+            _originLat = origLat;
+            _originLon = origLon;
+            _originCity = origCity ?? "";
+            _destLat = newLat;
+            _destLon = newLon;
+            _destCity = newCity ?? "";
+            _hasOriginGeo = true;
+            _mapTargetShowRoute = true;
+            _mapVisualMode = "on";
+
+            double w = (_mapCanvas != null && _mapCanvas.ActualWidth > 60.0) ? _mapCanvas.ActualWidth : 394.0;
+            double h = (_mapCanvas != null && _mapCanvas.ActualHeight > 60.0) ? _mapCanvas.ActualHeight : 170.0;
+            double fCx, fCy, fLs, tCx, tCy, tLs, mCx, mCy, mLs;
+            ComputeRouteCameraTarget(origLat, origLon, oldLat, oldLon, w, h, false, out fCx, out fCy, out fLs);
+            ComputeRouteCameraTarget(origLat, origLon, newLat, newLon, w, h, false, out tCx, out tCy, out tLs);
+            ComputeMidOriginCameraTarget(origLat, origLon, fLs, tLs, w, h, out mCx, out mCy, out mLs);
+
+            const double retractFrac = 0.42;
+            double t = Clamp01(normT);
+            _mapRippleActive = false;
+            _mapRippleProgress = 1.0;
+            _mapSwitchActive = (t < 1.0);
+            _mapSwitchSwapped = (t >= retractFrac);
+
+            if (t < retractFrac)
+            {
+                _dispDestLat = oldLat;
+                _dispDestLon = oldLon;
+                _dispDestCity = oldCity ?? "";
+                double p = Clamp01(t / retractFrac);
+                _mapArcProgress = Lerp(1.0, 0.0, EaseInOutCubic(p));
+                double epCam = EaseInOutQuint(p);
+                _camCx = Lerp(fCx, mCx, epCam);
+                _camCy = Lerp(fCy, mCy, epCam);
+                _camLogScale = Lerp(fLs, mLs, epCam);
+                _mapCameraZoom = Lerp(1.0, 0.55, epCam);
+            }
+            else
+            {
+                _dispDestLat = newLat;
+                _dispDestLon = newLon;
+                _dispDestCity = newCity ?? "";
+                double q = Clamp01((t - retractFrac) / (1.0 - retractFrac));
+                double eqCam = EaseInOutQuint(Clamp01(q / 0.88));
+                double eqArc = EaseInOutCubic(Clamp01((q - 0.05) / 0.86));
+                _camCx = Lerp(mCx, tCx, eqCam);
+                _camCy = Lerp(mCy, tCy, eqCam);
+                _camLogScale = Lerp(mLs, tLs, eqCam);
+                _mapArcProgress = eqArc;
+                _mapCameraZoom = Lerp(0.55, 1.0, eqCam);
+                if (t < 0.56)
+                {
+                    _mapRippleActive = true;
+                    _mapRippleOnDest = false;
+                    _mapRippleProgress = 0.25 + (t - retractFrac) * 2.5;
+                }
+            }
+            _camInitialized = true;
+            RenderRouteMap();
+        }
+
+        private void EnsureMapWorldGeometry(double w, double h)
+        {
+            _ovW = w;
+            _ovH = h;
+            if (_mapCanonicalBuilt)
+            {
+                return;
+            }
+
+            if (_mapWorldLayer != null)
+            {
+                _mapWorldLayer.Width = MapWorldWidth;
+                _mapWorldLayer.Height = MapWorldHeight;
+            }
 
             if (_mapGridPath != null)
             {
-                double gridLonSpan = ovMaxLon - ovMinLon;
-                double lonStep = (gridLonSpan > 110.0) ? 20.0 : ((gridLonSpan > 55.0) ? 10.0 : 5.0);
-                double latStep = (gridLonSpan > 110.0) ? 15.0 : ((gridLonSpan > 55.0) ? 10.0 : 2.5);
                 StreamGeometry gridGeom = new StreamGeometry();
                 using (StreamGeometryContext ctx = gridGeom.Open())
                 {
-                    for (double gLon = -180.0; gLon <= 180.0; gLon += lonStep)
+                    for (double gLon = -170.0; gLon <= 170.0; gLon += 10.0)
                     {
-                        if (gLon <= ovMinLon || gLon >= ovMaxLon) continue;
-                        double gx = ((gLon - ovMinLon) / (ovMaxLon - ovMinLon)) * w;
-                        ctx.BeginFigure(new System.Windows.Point(gx, 0), false, false);
-                        ctx.LineTo(new System.Windows.Point(gx, h), true, false);
+                        double gx = ((gLon + 180.0) / 360.0) * MapWorldWidth;
+                        ctx.BeginFigure(new System.Windows.Point(gx, 0.0), false, false);
+                        ctx.LineTo(new System.Windows.Point(gx, MapWorldHeight), true, false);
                     }
-                    for (double gLat = -60.0; gLat <= 75.0; gLat += latStep)
+                    for (double gLat = -50.0; gLat <= 75.0; gLat += 10.0)
                     {
-                        double gm = MercatorY(gLat);
-                        if (gm <= ovMinMercY || gm >= ovMaxMercY) continue;
-                        double gy = (1.0 - ((gm - ovMinMercY) / (ovMaxMercY - ovMinMercY))) * h;
-                        ctx.BeginFigure(new System.Windows.Point(0, gy), false, false);
-                        ctx.LineTo(new System.Windows.Point(w, gy), true, false);
+                        System.Windows.Point gp = GeoToCanonicalWorld(gLat, 0.0);
+                        if (gp.Y <= 1.0 || gp.Y >= MapWorldHeight - 1.0) continue;
+                        ctx.BeginFigure(new System.Windows.Point(0.0, gp.Y), false, false);
+                        ctx.LineTo(new System.Windows.Point(MapWorldWidth, gp.Y), true, false);
                     }
                 }
                 gridGeom.Freeze();
@@ -5279,10 +5562,10 @@ namespace UnityMeshVPNApp
                         double[,] ring = _coastLandRings[r];
                         int n = ring.GetLength(0);
                         if (n < 3) continue;
-                        ctx.BeginFigure(ProjectGeoPoint(ring[0, 0], ring[0, 1], ovMinLon, ovMaxLon, ovMinMercY, ovMaxMercY, w, h), true, true);
+                        ctx.BeginFigure(GeoToCanonicalWorld(ring[0, 0], ring[0, 1]), true, true);
                         for (int i = 1; i < n; i++)
                         {
-                            ctx.LineTo(ProjectGeoPoint(ring[i, 0], ring[i, 1], ovMinLon, ovMaxLon, ovMinMercY, ovMaxMercY, w, h), true, false);
+                            ctx.LineTo(GeoToCanonicalWorld(ring[i, 0], ring[i, 1]), true, false);
                         }
                     }
                 }
@@ -5300,10 +5583,10 @@ namespace UnityMeshVPNApp
                         double[,] ring = _seaCutoutRings[r];
                         int n = ring.GetLength(0);
                         if (n < 3) continue;
-                        ctx.BeginFigure(ProjectGeoPoint(ring[0, 0], ring[0, 1], ovMinLon, ovMaxLon, ovMinMercY, ovMaxMercY, w, h), true, true);
+                        ctx.BeginFigure(GeoToCanonicalWorld(ring[0, 0], ring[0, 1]), true, true);
                         for (int i = 1; i < n; i++)
                         {
-                            ctx.LineTo(ProjectGeoPoint(ring[i, 0], ring[i, 1], ovMinLon, ovMaxLon, ovMinMercY, ovMaxMercY, w, h), true, false);
+                            ctx.LineTo(GeoToCanonicalWorld(ring[i, 0], ring[i, 1]), true, false);
                         }
                     }
                 }
@@ -5311,6 +5594,7 @@ namespace UnityMeshVPNApp
                 _mapSeaCutoutPath.Data = seaGeom;
             }
 
+            _mapCanonicalBuilt = true;
             _mapWorldGeomDirty = false;
         }
 
@@ -5324,18 +5608,16 @@ namespace UnityMeshVPNApp
 
             EnsureMapWorldGeometry(w, h);
 
-            double z = Clamp01(_mapCameraZoom);
-            double ovLonSpan = Math.Max(1.0, _ovMaxLon - _ovMinLon);
-            double zoomInScale = Math.Max(1.6, Math.Min(3.4, ovLonSpan / 16.0));
-            double scale = Math.Pow(zoomInScale, 1.0 - z);
+            if (!_camInitialized)
+            {
+                ComputeRouteCameraTarget(_originLat, _originLon, _dispDestLat, _dispDestLon, w, h, !_mapTargetShowRoute, out _camCx, out _camCy, out _camLogScale);
+                _camInitialized = true;
+            }
 
-            // World-space anchor point & screen target blend for silky logarithmic camera glide
-            double focusWx = Lerp(_worldOrigPt.X, w * 0.50, z);
-            double focusWy = Lerp(_worldOrigPt.Y, h * 0.50, z);
-            double targetSx = w * 0.50;
-            double targetSy = Lerp(h * 0.44, h * 0.50, z);
-            double tx = targetSx - focusWx * scale;
-            double ty = targetSy - focusWy * scale;
+            double z = Clamp01(_mapCameraZoom);
+            double scale = Math.Exp(_camLogScale);
+            double tx = w * 0.50 - _camCx * scale;
+            double ty = h * 0.50 - _camCy * scale;
 
             if (_mapWorldScale != null)
             {
@@ -5348,8 +5630,15 @@ namespace UnityMeshVPNApp
                 _mapWorldTranslate.Y = ty;
             }
 
-            System.Windows.Point pOrig = new System.Windows.Point(_worldOrigPt.X * scale + tx, _worldOrigPt.Y * scale + ty);
-            System.Windows.Point pDest = new System.Windows.Point(_worldDestPt.X * scale + tx, _worldDestPt.Y * scale + ty);
+            double strokeComp = Math.Max(0.18, Math.Min(4.5, scale));
+            if (_mapLandPath != null) _mapLandPath.StrokeThickness = 0.85 / strokeComp;
+            if (_mapSeaCutoutPath != null) _mapSeaCutoutPath.StrokeThickness = 0.85 / strokeComp;
+            if (_mapGridPath != null) _mapGridPath.StrokeThickness = 0.55 / strokeComp;
+
+            System.Windows.Point wOrig = GeoToCanonicalWorld(_originLat, _originLon);
+            System.Windows.Point wDest = GeoToCanonicalWorld(_dispDestLat, _dispDestLon);
+            System.Windows.Point pOrig = new System.Windows.Point(wOrig.X * scale + tx, wOrig.Y * scale + ty);
+            System.Windows.Point pDest = new System.Windows.Point(wDest.X * scale + tx, wDest.Y * scale + ty);
 
             double dx = pDest.X - pOrig.X;
             double dy = pDest.Y - pOrig.Y;
@@ -5474,10 +5763,24 @@ namespace UnityMeshVPNApp
                 _txOriginDot.Y = pOrig.Y - 3.2;
             }
 
-            double destFade = Clamp01((z - 0.74) / 0.24);
-            double destHaloAlpha = isOn
-                ? Clamp01((arcU - 0.72) / 0.28)
-                : (isTrans ? Clamp01((arcU - 0.50) / 0.50) : 0.0);
+            double destFade;
+            double destHaloAlpha;
+            if (_mapSwitchActive)
+            {
+                destFade = _mapSwitchSwapped
+                    ? Clamp01((_mapArcProgress - 0.50) / 0.42)
+                    : Clamp01((_mapArcProgress - 0.12) / 0.55);
+                destHaloAlpha = _mapSwitchSwapped
+                    ? Clamp01((_mapArcProgress - 0.72) / 0.28)
+                    : destFade;
+            }
+            else
+            {
+                destFade = Clamp01((z - 0.74) / 0.24);
+                destHaloAlpha = isOn
+                    ? Clamp01((arcU - 0.72) / 0.28)
+                    : (isTrans ? Clamp01((arcU - 0.50) / 0.50) : 0.0);
+            }
 
             if (_mapDestHalo != null && _txDestHalo != null && _scDestHalo != null)
             {
@@ -5598,10 +5901,10 @@ namespace UnityMeshVPNApp
 
             if (_mapDestLabel != null && _txDestLabel != null)
             {
-                if (_cachedDestLabelText != _destCity)
+                if (_cachedDestLabelText != _dispDestCity)
                 {
-                    _cachedDestLabelText = _destCity;
-                    _mapDestLabel.Text = _destCity;
+                    _cachedDestLabelText = _dispDestCity;
+                    _mapDestLabel.Text = _dispDestCity;
                     _mapDestLabel.Measure(new System.Windows.Size(double.PositiveInfinity, double.PositiveInfinity));
                     _cachedDestLabelW = _mapDestLabel.DesiredSize.Width;
                 }
@@ -5618,7 +5921,7 @@ namespace UnityMeshVPNApp
             if (_mapRouteHeader != null)
             {
                 bool showRouteTitle = _mapTargetShowRoute || (z > 0.45);
-                _mapRouteHeader.Text = showRouteTitle ? (_originCity + " \u2192 " + _destCity) : _originCity;
+                _mapRouteHeader.Text = showRouteTitle ? (_originCity + " \u2192 " + _dispDestCity) : _originCity;
             }
             if (_mapOriginIpText != null)
             {
@@ -5626,7 +5929,7 @@ namespace UnityMeshVPNApp
                     ? "Прямой маршрут"
                     : ("Без VPN: " + _originIp);
                 _mapOriginIpText.ToolTip = string.Format("{0} ({1:F2}, {2:F2}) \u2192 {3} ({4:F2}, {5:F2})",
-                    _originCity, _originLat, _originLon, _destCity, _destLat, _destLon);
+                    _originCity, _originLat, _originLon, _dispDestCity, _dispDestLat, _dispDestLon);
             }
         }
 
