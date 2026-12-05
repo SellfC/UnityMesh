@@ -89,6 +89,7 @@ using System.Net;
 using System.Net.NetworkInformation;
 using System.Net.Sockets;
 using System.Runtime.InteropServices;
+using System.Text;
 using System.Threading;
 using Microsoft.Win32;
 
@@ -317,6 +318,718 @@ public static class UnityMeshHttpProxyShield {
     }
 }
 
+public static class UnityMeshAppProxyShield {
+    private sealed class PortSlot {
+        public int ListenPort;
+        public int BackendPort;
+        public bool IsSocks;
+        public TcpListener Listener;
+        public Thread AcceptThread;
+        public volatile bool Active;
+    }
+
+    private sealed class TcpSession {
+        public int ListenPort;
+        public TcpClient Client;
+        public TcpClient Remote;
+    }
+
+    private static readonly object _portLock = new object();
+    private static readonly Dictionary<int, PortSlot> _ports = new Dictionary<int, PortSlot>();
+    private static readonly object _sessLock = new object();
+    private static readonly HashSet<TcpSession> _sessions = new HashSet<TcpSession>();
+    private static readonly ManualResetEventSlim _readyGate = new ManualResetEventSlim(true);
+    private static int _running = 1;
+    private static int _vpnActive = 0;
+    private static int _backendReady = 0;
+    private static int _poolConfigured = 0;
+
+    public static bool IsVpnActive {
+        get { return Thread.VolatileRead(ref _vpnActive) != 0; }
+    }
+
+    public static bool IsBackendReady {
+        get { return Thread.VolatileRead(ref _backendReady) != 0; }
+    }
+
+    public static int ActiveSessionCount {
+        get { lock (_sessLock) { return _sessions.Count; } }
+    }
+
+    public static int ListeningPortCount {
+        get { lock (_portLock) { return _ports.Count; } }
+    }
+
+    public static bool IsPortListening(int port) {
+        lock (_portLock) {
+            PortSlot slot;
+            return _ports.TryGetValue(port, out slot) && slot != null && slot.Active && slot.Listener != null;
+        }
+    }
+
+    private static void EnsureThreadPool() {
+        if (Interlocked.Exchange(ref _poolConfigured, 1) != 0) return;
+        try {
+            int minW, minIO;
+            ThreadPool.GetMinThreads(out minW, out minIO);
+            if (minW < 128 || minIO < 64) {
+                ThreadPool.SetMinThreads(Math.Max(minW, 128), Math.Max(minIO, 64));
+            }
+        } catch {}
+    }
+
+    public static int SyncPorts(int[] listenPorts, int[] backendPorts, bool[] isSocksFlags) {
+        EnsureThreadPool();
+        if (listenPorts == null || backendPorts == null || isSocksFlags == null) {
+            return ListeningPortCount;
+        }
+        int len = Math.Min(listenPorts.Length, Math.Min(backendPorts.Length, isSocksFlags.Length));
+        List<int> removedPorts = new List<int>();
+        lock (_portLock) {
+            Interlocked.Exchange(ref _running, 1);
+            HashSet<int> desired = new HashSet<int>();
+            for (int i = 0; i < len; i++) {
+                if (listenPorts[i] > 0 && backendPorts[i] > 0) {
+                    desired.Add(listenPorts[i]);
+                }
+            }
+
+            List<int> currentKeys = new List<int>(_ports.Keys);
+            foreach (int existingPort in currentKeys) {
+                if (!desired.Contains(existingPort)) {
+                    PortSlot oldSlot = _ports[existingPort];
+                    oldSlot.Active = false;
+                    try { if (oldSlot.Listener != null) oldSlot.Listener.Stop(); } catch {}
+                    _ports.Remove(existingPort);
+                    removedPorts.Add(existingPort);
+                }
+            }
+
+            for (int i = 0; i < len; i++) {
+                int lp = listenPorts[i];
+                int bp = backendPorts[i];
+                bool isSocks = isSocksFlags[i];
+                if (lp <= 0 || bp <= 0) continue;
+
+                PortSlot existing;
+                if (_ports.TryGetValue(lp, out existing) && existing != null && existing.Active && existing.Listener != null) {
+                    existing.BackendPort = bp;
+                    existing.IsSocks = isSocks;
+                    continue;
+                }
+
+                if (existing != null) {
+                    existing.Active = false;
+                    try { if (existing.Listener != null) existing.Listener.Stop(); } catch {}
+                    _ports.Remove(lp);
+                }
+
+                TcpListener listener = null;
+                try {
+                    listener = new TcpListener(IPAddress.Loopback, lp);
+                    try { listener.Server.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, true); } catch {}
+                    listener.Start(128);
+                    PortSlot slot = new PortSlot {
+                        ListenPort = lp,
+                        BackendPort = bp,
+                        IsSocks = isSocks,
+                        Listener = listener,
+                        Active = true
+                    };
+                    Thread t = new Thread(new ParameterizedThreadStart(AcceptLoop));
+                    t.IsBackground = true;
+                    slot.AcceptThread = t;
+                    _ports[lp] = slot;
+                    t.Start(slot);
+                } catch {
+                    try { if (listener != null) listener.Stop(); } catch {}
+                }
+            }
+        }
+
+        foreach (int rp in removedPorts) {
+            ClosePortSessions(rp);
+        }
+        return ListeningPortCount;
+    }
+
+    public static void Stop() {
+        Interlocked.Exchange(ref _running, 0);
+        Interlocked.Exchange(ref _vpnActive, 0);
+        Interlocked.Exchange(ref _backendReady, 0);
+        try { _readyGate.Set(); } catch {}
+        List<PortSlot> snap = new List<PortSlot>();
+        lock (_portLock) {
+            foreach (PortSlot s in _ports.Values) {
+                snap.Add(s);
+            }
+            _ports.Clear();
+        }
+        foreach (PortSlot s in snap) {
+            s.Active = false;
+            try { if (s.Listener != null) s.Listener.Stop(); } catch {}
+        }
+        CloseActiveSessions();
+    }
+
+    public static void SetVpnActive(bool active) {
+        if (active) {
+            Interlocked.Exchange(ref _vpnActive, 1);
+        } else {
+            Interlocked.Exchange(ref _vpnActive, 0);
+            Interlocked.Exchange(ref _backendReady, 0);
+            try { _readyGate.Set(); } catch {}
+            CloseActiveSessions();
+        }
+    }
+
+    public static void BeginRecovery() {
+        Interlocked.Exchange(ref _backendReady, 0);
+        try { _readyGate.Reset(); } catch {}
+        CloseActiveSessions();
+    }
+
+    public static void SetBackendReady(bool ready) {
+        if (ready) {
+            Interlocked.Exchange(ref _backendReady, 1);
+            try { _readyGate.Set(); } catch {}
+        } else {
+            Interlocked.Exchange(ref _backendReady, 0);
+            try { _readyGate.Reset(); } catch {}
+        }
+    }
+
+    public static void ClosePortSessions(int listenPort) {
+        if (listenPort <= 0) return;
+        List<TcpSession> snap = null;
+        lock (_sessLock) {
+            if (_sessions.Count == 0) return;
+            snap = new List<TcpSession>();
+            foreach (TcpSession s in _sessions) {
+                if (s.ListenPort == listenPort) {
+                    snap.Add(s);
+                }
+            }
+            foreach (TcpSession s in snap) {
+                _sessions.Remove(s);
+            }
+        }
+        if (snap != null) {
+            foreach (TcpSession s in snap) {
+                CloseClientQuiet(s.Client);
+                CloseClientQuiet(s.Remote);
+            }
+        }
+    }
+
+    private static void CloseActiveSessions() {
+        List<TcpSession> snap;
+        lock (_sessLock) {
+            if (_sessions.Count == 0) return;
+            snap = new List<TcpSession>(_sessions);
+            _sessions.Clear();
+        }
+        foreach (TcpSession s in snap) {
+            CloseClientQuiet(s.Client);
+            CloseClientQuiet(s.Remote);
+        }
+    }
+
+    private static void CloseClientQuiet(TcpClient c) {
+        if (c == null) return;
+        try { c.Client.Close(); } catch {}
+        try { c.Close(); } catch {}
+    }
+
+    private static void AcceptLoop(object state) {
+        PortSlot slot = state as PortSlot;
+        if (slot == null) return;
+        while (Thread.VolatileRead(ref _running) != 0 && slot.Active) {
+            try {
+                TcpListener l = slot.Listener;
+                if (l == null) break;
+                TcpClient client = l.AcceptTcpClient();
+                ThreadPool.QueueUserWorkItem(new WaitCallback(HandleClient), new object[] { slot, client });
+            } catch {
+                if (Thread.VolatileRead(ref _running) == 0 || !slot.Active) break;
+                Thread.Sleep(25);
+            }
+        }
+    }
+
+    private static void HandleClient(object state) {
+        object[] args = state as object[];
+        if (args == null || args.Length < 2) return;
+        PortSlot slot = args[0] as PortSlot;
+        TcpClient client = args[1] as TcpClient;
+        if (slot == null || client == null) return;
+
+        try {
+            try { client.NoDelay = true; } catch {}
+            if (Thread.VolatileRead(ref _running) == 0 || !slot.Active) return;
+
+            if (Thread.VolatileRead(ref _vpnActive) != 0) {
+                int waited = 0;
+                while (Thread.VolatileRead(ref _running) != 0 &&
+                       slot.Active &&
+                       Thread.VolatileRead(ref _vpnActive) != 0 &&
+                       Thread.VolatileRead(ref _backendReady) == 0 &&
+                       waited < 10000) {
+                    try { _readyGate.Wait(200); } catch {}
+                    waited += 200;
+                }
+                if (Thread.VolatileRead(ref _running) == 0 || !slot.Active) return;
+
+                if (Thread.VolatileRead(ref _vpnActive) != 0) {
+                    if (Thread.VolatileRead(ref _backendReady) == 0) return;
+                    HandleVpnBackend(slot, client);
+                    return;
+                }
+            }
+
+            if (slot.IsSocks) {
+                HandleDirectSocks5(slot, client);
+            } else {
+                HandleDirectHttp(slot, client);
+            }
+        } catch {
+        } finally {
+            CloseClientQuiet(client);
+        }
+    }
+
+    private static void HandleVpnBackend(PortSlot slot, TcpClient client) {
+        TcpClient backend = null;
+        TcpSession sess = null;
+        try {
+            int bp = Thread.VolatileRead(ref slot.BackendPort);
+            for (int attempt = 0; attempt < 5; attempt++) {
+                if (Thread.VolatileRead(ref _running) == 0 || !slot.Active || Thread.VolatileRead(ref _vpnActive) == 0) return;
+                try {
+                    TcpClient b = new TcpClient();
+                    b.NoDelay = true;
+                    b.Connect(IPAddress.Loopback, bp);
+                    backend = b;
+                    break;
+                } catch {
+                    Thread.Sleep(80);
+                }
+            }
+            if (backend == null) return;
+
+            sess = new TcpSession { ListenPort = slot.ListenPort, Client = client, Remote = backend };
+            lock (_sessLock) {
+                if (Thread.VolatileRead(ref _running) == 0 ||
+                    !slot.Active ||
+                    Thread.VolatileRead(ref _vpnActive) == 0 ||
+                    Thread.VolatileRead(ref _backendReady) == 0) {
+                    CloseClientQuiet(backend);
+                    return;
+                }
+                _sessions.Add(sess);
+            }
+            PumpBidirectional(client, backend);
+        } finally {
+            if (sess != null) {
+                lock (_sessLock) { _sessions.Remove(sess); }
+            }
+            CloseClientQuiet(backend);
+        }
+    }
+
+    private static bool ReadExact(Stream s, byte[] buf, int offset, int count) {
+        int got = 0;
+        while (got < count) {
+            int n = s.Read(buf, offset + got, count - got);
+            if (n <= 0) return false;
+            got += n;
+        }
+        return true;
+    }
+
+    private static TcpClient ConnectDirect(string host, int port, int totalTimeoutMs) {
+        if (string.IsNullOrWhiteSpace(host) || port <= 0 || port > 65535) return null;
+        string cleanHost = host.Trim();
+        if (cleanHost.StartsWith("[") && cleanHost.EndsWith("]") && cleanHost.Length > 2) {
+            cleanHost = cleanHost.Substring(1, cleanHost.Length - 2);
+        }
+
+        List<IPAddress> candidates = new List<IPAddress>();
+        IPAddress literalIp;
+        if (IPAddress.TryParse(cleanHost, out literalIp)) {
+            candidates.Add(literalIp);
+        } else {
+            IPAddress[] all;
+            try {
+                all = Dns.GetHostAddresses(cleanHost);
+            } catch {
+                return null;
+            }
+            if (all == null || all.Length == 0) return null;
+            for (int i = 0; i < all.Length && candidates.Count < 4; i++) {
+                if (all[i].AddressFamily == AddressFamily.InterNetwork) {
+                    candidates.Add(all[i]);
+                }
+            }
+            for (int i = 0; i < all.Length && candidates.Count < 4; i++) {
+                if (all[i].AddressFamily == AddressFamily.InterNetworkV6) {
+                    candidates.Add(all[i]);
+                }
+            }
+        }
+        if (candidates.Count == 0) return null;
+
+        DateTime totalDeadline = DateTime.UtcNow.AddMilliseconds(totalTimeoutMs);
+        for (int idx = 0; idx < candidates.Count; idx++) {
+            if (Thread.VolatileRead(ref _running) == 0 || Thread.VolatileRead(ref _vpnActive) != 0) return null;
+            int remMs = (int)(totalDeadline - DateTime.UtcNow).TotalMilliseconds;
+            if (remMs <= 0) break;
+
+            int attemptBudget = (candidates.Count > 1 && idx < candidates.Count - 1) ? Math.Min(remMs, 3500) : remMs;
+            IPAddress ip = candidates[idx];
+            TcpClient tcp = null;
+            try {
+                tcp = new TcpClient(ip.AddressFamily);
+                try { tcp.NoDelay = true; } catch {}
+                IAsyncResult iar = tcp.BeginConnect(ip, port, null, null);
+                DateTime attemptDeadline = DateTime.UtcNow.AddMilliseconds(attemptBudget);
+                while (!iar.IsCompleted) {
+                    if (Thread.VolatileRead(ref _running) == 0 || Thread.VolatileRead(ref _vpnActive) != 0) {
+                        CloseClientQuiet(tcp);
+                        return null;
+                    }
+                    int left = (int)(attemptDeadline - DateTime.UtcNow).TotalMilliseconds;
+                    if (left <= 0) break;
+                    try { iar.AsyncWaitHandle.WaitOne(Math.Min(150, left)); } catch { break; }
+                }
+                if (iar.IsCompleted) {
+                    tcp.EndConnect(iar);
+                    if (Thread.VolatileRead(ref _running) == 0 || Thread.VolatileRead(ref _vpnActive) != 0) {
+                        CloseClientQuiet(tcp);
+                        return null;
+                    }
+                    return tcp;
+                }
+                CloseClientQuiet(tcp);
+            } catch {
+                CloseClientQuiet(tcp);
+            }
+        }
+        return null;
+    }
+
+    private static void HandleDirectSocks5(PortSlot slot, TcpClient client) {
+        TcpClient remote = null;
+        TcpSession sess = null;
+        try {
+            NetworkStream cStream = client.GetStream();
+            cStream.ReadTimeout = 15000;
+
+            byte[] hdr2 = new byte[2];
+            if (!ReadExact(cStream, hdr2, 0, 2) || hdr2[0] != 0x05 || hdr2[1] == 0) return;
+            byte[] methods = new byte[hdr2[1]];
+            if (!ReadExact(cStream, methods, 0, methods.Length)) return;
+            cStream.Write(new byte[] { 0x05, 0x00 }, 0, 2);
+
+            byte[] req = new byte[4];
+            if (!ReadExact(cStream, req, 0, 4) || req[0] != 0x05) return;
+            byte cmd = req[1];
+            byte atyp = req[3];
+
+            string destHost = null;
+            if (atyp == 0x01) {
+                byte[] addr4 = new byte[4];
+                if (!ReadExact(cStream, addr4, 0, 4)) return;
+                destHost = (new IPAddress(addr4)).ToString();
+            } else if (atyp == 0x03) {
+                byte[] lenBuf = new byte[1];
+                if (!ReadExact(cStream, lenBuf, 0, 1)) return;
+                int dLen = lenBuf[0];
+                if (dLen <= 0) return;
+                byte[] domBytes = new byte[dLen];
+                if (!ReadExact(cStream, domBytes, 0, dLen)) return;
+                destHost = Encoding.UTF8.GetString(domBytes);
+            } else if (atyp == 0x04) {
+                byte[] addr16 = new byte[16];
+                if (!ReadExact(cStream, addr16, 0, 16)) return;
+                destHost = (new IPAddress(addr16)).ToString();
+            } else {
+                try { cStream.Write(new byte[] { 0x05, 0x08, 0x00, 0x01, 0, 0, 0, 0, 0, 0 }, 0, 10); } catch {}
+                return;
+            }
+
+            byte[] portBuf = new byte[2];
+            if (!ReadExact(cStream, portBuf, 0, 2)) return;
+            int destPort = ((int)portBuf[0] << 8) | (int)portBuf[1];
+
+            if (cmd != 0x01) {
+                try { cStream.Write(new byte[] { 0x05, 0x07, 0x00, 0x01, 0, 0, 0, 0, 0, 0 }, 0, 10); } catch {}
+                return;
+            }
+
+            remote = ConnectDirect(destHost, destPort, 10000);
+            if (remote == null) {
+                try { cStream.Write(new byte[] { 0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0 }, 0, 10); } catch {}
+                return;
+            }
+
+            sess = new TcpSession { ListenPort = slot.ListenPort, Client = client, Remote = remote };
+            lock (_sessLock) {
+                if (Thread.VolatileRead(ref _running) == 0 ||
+                    !slot.Active ||
+                    Thread.VolatileRead(ref _vpnActive) != 0) {
+                    try { cStream.Write(new byte[] { 0x05, 0x01, 0x00, 0x01, 0, 0, 0, 0, 0, 0 }, 0, 10); } catch {}
+                    CloseClientQuiet(remote);
+                    remote = null;
+                    return;
+                }
+                _sessions.Add(sess);
+            }
+
+            cStream.Write(new byte[] { 0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0 }, 0, 10);
+            cStream.ReadTimeout = Timeout.Infinite;
+            PumpBidirectional(client, remote);
+        } finally {
+            if (sess != null) {
+                lock (_sessLock) { _sessions.Remove(sess); }
+            }
+            CloseClientQuiet(remote);
+        }
+    }
+
+    private static bool TryParseHostPort(string input, int defaultPort, out string host, out int port) {
+        host = null;
+        port = defaultPort;
+        if (string.IsNullOrWhiteSpace(input)) return false;
+        string s = input.Trim();
+        if (s.StartsWith("[")) {
+            int rb = s.IndexOf(']');
+            if (rb <= 1) return false;
+            host = s.Substring(1, rb - 1);
+            if (rb + 1 < s.Length && s[rb + 1] == ':') {
+                int p;
+                if (!int.TryParse(s.Substring(rb + 2), out p) || p <= 0 || p > 65535) return false;
+                port = p;
+            }
+            return !string.IsNullOrWhiteSpace(host);
+        }
+        int colon = s.LastIndexOf(':');
+        if (colon > 0 && s.IndexOf(':') == colon) {
+            int p;
+            if (!int.TryParse(s.Substring(colon + 1), out p) || p <= 0 || p > 65535) return false;
+            host = s.Substring(0, colon);
+            port = p;
+            return !string.IsNullOrWhiteSpace(host);
+        }
+        host = s;
+        return !string.IsNullOrWhiteSpace(host);
+    }
+
+    private static int FindHeaderEnd(byte[] buf, int len) {
+        for (int i = 3; i < len; i++) {
+            if (buf[i - 3] == 13 && buf[i - 2] == 10 && buf[i - 1] == 13 && buf[i] == 10) {
+                return i + 1;
+            }
+        }
+        return -1;
+    }
+
+    private static void SendHttpError(NetworkStream cStream, string statusLine) {
+        try {
+            byte[] b = Encoding.ASCII.GetBytes(statusLine + "\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            cStream.Write(b, 0, b.Length);
+        } catch {}
+    }
+
+    private static void HandleDirectHttp(PortSlot slot, TcpClient client) {
+        TcpClient remote = null;
+        TcpSession sess = null;
+        try {
+            NetworkStream cStream = client.GetStream();
+            cStream.ReadTimeout = 15000;
+
+            byte[] buf = new byte[65536];
+            int totalRead = 0;
+            int hdrEnd = -1;
+            while (totalRead < buf.Length) {
+                int n = cStream.Read(buf, totalRead, buf.Length - totalRead);
+                if (n <= 0) return;
+                totalRead += n;
+                hdrEnd = FindHeaderEnd(buf, totalRead);
+                if (hdrEnd > 0) break;
+            }
+            if (hdrEnd <= 4) return;
+
+            string rawHeader = Encoding.ASCII.GetString(buf, 0, hdrEnd - 4);
+            string[] lines = rawHeader.Split(new string[] { "\r\n" }, StringSplitOptions.None);
+            if (lines.Length == 0) return;
+
+            string[] reqParts = lines[0].Split(new char[] { ' ' }, StringSplitOptions.RemoveEmptyEntries);
+            if (reqParts.Length < 2) {
+                SendHttpError(cStream, "HTTP/1.1 400 Bad Request");
+                return;
+            }
+            string method = reqParts[0].Trim();
+            string target = reqParts[1].Trim();
+            int extraLen = totalRead - hdrEnd;
+
+            if (string.Equals(method, "CONNECT", StringComparison.OrdinalIgnoreCase)) {
+                string destHost;
+                int destPort;
+                if (!TryParseHostPort(target, 443, out destHost, out destPort)) {
+                    SendHttpError(cStream, "HTTP/1.1 400 Bad Request");
+                    return;
+                }
+                remote = ConnectDirect(destHost, destPort, 10000);
+                if (remote == null) {
+                    SendHttpError(cStream, "HTTP/1.1 502 Bad Gateway");
+                    return;
+                }
+                sess = new TcpSession { ListenPort = slot.ListenPort, Client = client, Remote = remote };
+                lock (_sessLock) {
+                    if (Thread.VolatileRead(ref _running) == 0 ||
+                        !slot.Active ||
+                        Thread.VolatileRead(ref _vpnActive) != 0) {
+                        CloseClientQuiet(remote);
+                        remote = null;
+                        return;
+                    }
+                    _sessions.Add(sess);
+                }
+                byte[] okResp = Encoding.ASCII.GetBytes("HTTP/1.1 200 Connection Established\r\n\r\n");
+                cStream.Write(okResp, 0, okResp.Length);
+                if (extraLen > 0) {
+                    remote.GetStream().Write(buf, hdrEnd, extraLen);
+                }
+                cStream.ReadTimeout = Timeout.Infinite;
+                PumpBidirectional(client, remote);
+                return;
+            }
+
+            string hostHdr = null;
+            for (int i = 1; i < lines.Length; i++) {
+                if (lines[i].StartsWith("Host:", StringComparison.OrdinalIgnoreCase)) {
+                    hostHdr = lines[i].Substring(5).Trim();
+                    break;
+                }
+            }
+
+            string httpHost = null;
+            int httpPort = 80;
+            string pathAndQuery = target;
+            if (target.StartsWith("http://", StringComparison.OrdinalIgnoreCase) || target.StartsWith("https://", StringComparison.OrdinalIgnoreCase)) {
+                try {
+                    Uri u = new Uri(target, UriKind.Absolute);
+                    httpHost = u.DnsSafeHost;
+                    httpPort = u.Port;
+                    pathAndQuery = u.PathAndQuery;
+                    if (string.IsNullOrEmpty(pathAndQuery)) pathAndQuery = "/";
+                } catch {
+                    SendHttpError(cStream, "HTTP/1.1 400 Bad Request");
+                    return;
+                }
+            } else if (!TryParseHostPort(hostHdr, 80, out httpHost, out httpPort)) {
+                SendHttpError(cStream, "HTTP/1.1 400 Bad Request");
+                return;
+            }
+
+            remote = ConnectDirect(httpHost, httpPort, 10000);
+            if (remote == null) {
+                SendHttpError(cStream, "HTTP/1.1 502 Bad Gateway");
+                return;
+            }
+
+            StringBuilder sb = new StringBuilder();
+            sb.Append(method).Append(" ").Append(pathAndQuery).Append(" HTTP/1.1\r\n");
+            bool sawHost = false;
+            for (int i = 1; i < lines.Length; i++) {
+                string ln = lines[i];
+                if (string.IsNullOrEmpty(ln)) continue;
+                if (ln.StartsWith("Proxy-Connection:", StringComparison.OrdinalIgnoreCase) ||
+                    ln.StartsWith("Connection:", StringComparison.OrdinalIgnoreCase)) {
+                    continue;
+                }
+                if (ln.StartsWith("Host:", StringComparison.OrdinalIgnoreCase)) sawHost = true;
+                sb.Append(ln).Append("\r\n");
+            }
+            if (!sawHost) {
+                string hostLine = (httpPort == 80) ? httpHost : (httpHost + ":" + httpPort);
+                sb.Append("Host: ").Append(hostLine).Append("\r\n");
+            }
+            sb.Append("Connection: close\r\n\r\n");
+            byte[] forwardHdr = Encoding.ASCII.GetBytes(sb.ToString());
+
+            sess = new TcpSession { ListenPort = slot.ListenPort, Client = client, Remote = remote };
+            lock (_sessLock) {
+                if (Thread.VolatileRead(ref _running) == 0 ||
+                    !slot.Active ||
+                    Thread.VolatileRead(ref _vpnActive) != 0) {
+                    CloseClientQuiet(remote);
+                    remote = null;
+                    return;
+                }
+                _sessions.Add(sess);
+            }
+
+            NetworkStream rStream = remote.GetStream();
+            rStream.Write(forwardHdr, 0, forwardHdr.Length);
+            if (extraLen > 0) {
+                rStream.Write(buf, hdrEnd, extraLen);
+            }
+            cStream.ReadTimeout = Timeout.Infinite;
+            PumpBidirectional(client, remote);
+        } finally {
+            if (sess != null) {
+                lock (_sessLock) { _sessions.Remove(sess); }
+            }
+            CloseClientQuiet(remote);
+        }
+    }
+
+    private static void PumpBidirectional(TcpClient client, TcpClient remote) {
+        NetworkStream cStream = client.GetStream();
+        NetworkStream rStream = remote.GetStream();
+        ManualResetEventSlim c2rDone = new ManualResetEventSlim(false);
+
+        ThreadPool.QueueUserWorkItem(delegate(object _) {
+            try {
+                byte[] buf = new byte[32768];
+                while (true) {
+                    int n = cStream.Read(buf, 0, buf.Length);
+                    if (n <= 0) {
+                        try { remote.Client.Shutdown(SocketShutdown.Send); } catch {}
+                        break;
+                    }
+                    rStream.Write(buf, 0, n);
+                }
+            } catch {
+                CloseClientQuiet(client);
+                CloseClientQuiet(remote);
+            } finally {
+                try { c2rDone.Set(); } catch {}
+            }
+        });
+
+        try {
+            byte[] buf = new byte[32768];
+            while (true) {
+                int n = rStream.Read(buf, 0, buf.Length);
+                if (n <= 0) {
+                    try { client.Client.Shutdown(SocketShutdown.Send); } catch {}
+                    break;
+                }
+                cStream.Write(buf, 0, n);
+            }
+        } catch {
+            CloseClientQuiet(client);
+            CloseClientQuiet(remote);
+        }
+
+        try { c2rDone.Wait(15000); } catch {}
+        try { c2rDone.Dispose(); } catch {}
+    }
+}
+
 public static class UnityMeshNetWatcher {
     [DllImport("kernel32.dll")]
     public static extern bool QueryUnbiasedInterruptTime(out ulong UnbiasedTime);
@@ -331,9 +1044,15 @@ public static class UnityMeshNetWatcher {
             if (UnityMeshHttpProxyShield.IsVpnActive) {
                 UnityMeshHttpProxyShield.BeginRecovery();
             }
+            if (UnityMeshAppProxyShield.IsVpnActive) {
+                UnityMeshAppProxyShield.BeginRecovery();
+            }
         } else if (e.Mode == PowerModes.Resume) {
             if (UnityMeshHttpProxyShield.IsVpnActive) {
                 UnityMeshHttpProxyShield.BeginRecovery();
+            }
+            if (UnityMeshAppProxyShield.IsVpnActive) {
+                UnityMeshAppProxyShield.BeginRecovery();
             }
             Interlocked.Exchange(ref _wakePending, 1);
         }
@@ -2236,11 +2955,49 @@ function Sync-InstalledBrowsers([switch]$ClearIgnored) {
         Save-State
     }
 
-    if ($script:vpnEnabled) {
-        Apply-AllEnabledProxyHooks
-    }
+    Sync-AppProxyShieldPorts
+    Apply-AllEnabledProxyHooks
 
     return $changed
+}
+
+function Sync-AppProxyShieldPorts {
+    $seen = @{}
+    $listenList = New-Object System.Collections.Generic.List[int]
+    $backendList = New-Object System.Collections.Generic.List[int]
+    $socksList = New-Object System.Collections.Generic.List[bool]
+
+    $seen[10808] = $true
+    $listenList.Add(10808)
+    $backendList.Add(20808)
+    $socksList.Add($true)
+
+    foreach ($a in $script:state.apps) {
+        $p = [int]$a.port
+        if ($p -gt 0 -and (-not $seen.ContainsKey($p))) {
+            $seen[$p] = $true
+            $listenList.Add($p)
+            $backendList.Add($p + 10000)
+            $socksList.Add($true)
+        }
+        $hp = [int]$a.http_port
+        if ($hp -gt 0 -and (-not $seen.ContainsKey($hp))) {
+            $seen[$hp] = $true
+            $listenList.Add($hp)
+            $backendList.Add($hp + 10000)
+            $socksList.Add($false)
+        }
+    }
+
+    try {
+        $prevCount = [UnityMeshAppProxyShield]::ListeningPortCount
+        $newCount = [UnityMeshAppProxyShield]::SyncPorts($listenList.ToArray(), $backendList.ToArray(), $socksList.ToArray())
+        if ($newCount -ne $prevCount) {
+            Write-DaemonLog "Synced AppProxyShield ports ($newCount listening: $($listenList.ToArray() -join ','))"
+        }
+    } catch {
+        Write-DaemonLog "WARNING: Sync-AppProxyShieldPorts failed: $_"
+    }
 }
 
 function Sync-WebViewProxyPolicies {
@@ -2812,19 +3569,19 @@ function Build-XrayInboundsInfo {
         if ([int]$a.port -eq 10808) { $has10808 = $true }
     }
     if (-not $has10808) {
-        $inbounds += '{"tag":"in-socks-default","listen":"127.0.0.1","port":10808,"protocol":"socks","settings":{"auth":"noauth","udp":true,"ip":"127.0.0.1"},"sniffing":{"enabled":true,"destOverride":["http","tls","quic"],"routeOnly":true}}'
+        $inbounds += '{"tag":"in-socks-default","listen":"127.0.0.1","port":20808,"protocol":"socks","settings":{"auth":"noauth","udp":true,"ip":"127.0.0.1"},"sniffing":{"enabled":true,"destOverride":["http","tls","quic"],"routeOnly":true}}'
         $proxyTags += "in-socks-default"
     }
 
     foreach ($a in $script:state.apps) {
         if ([int]$a.port -le 0) { continue }
         $tagSocks = "in-" + $a.id
-        $inbounds += ('{{"tag":"{0}","listen":"127.0.0.1","port":{1},"protocol":"socks","settings":{{"auth":"noauth","udp":true,"ip":"127.0.0.1"}},"sniffing":{{"enabled":true,"destOverride":["http","tls","quic"],"routeOnly":true}}}}' -f (Escape-JsonAscii $tagSocks), ([int]$a.port))
+        $inbounds += ('{{"tag":"{0}","listen":"127.0.0.1","port":{1},"protocol":"socks","settings":{{"auth":"noauth","udp":true,"ip":"127.0.0.1"}},"sniffing":{{"enabled":true,"destOverride":["http","tls","quic"],"routeOnly":true}}}}' -f (Escape-JsonAscii $tagSocks), ([int]$a.port + 10000))
         if ([bool]$a.enabled) { $proxyTags += $tagSocks } else { $directTags += $tagSocks }
 
         if ([int]$a.http_port -gt 0) {
             $tagHttp = "in-" + $a.id + "-http"
-            $inbounds += ('{{"tag":"{0}","listen":"127.0.0.1","port":{1},"protocol":"http","sniffing":{{"enabled":true,"destOverride":["http","tls","quic"],"routeOnly":true}}}}' -f (Escape-JsonAscii $tagHttp), ([int]$a.http_port))
+            $inbounds += ('{{"tag":"{0}","listen":"127.0.0.1","port":{1},"protocol":"http","sniffing":{{"enabled":true,"destOverride":["http","tls","quic"],"routeOnly":true}}}}' -f (Escape-JsonAscii $tagHttp), ([int]$a.http_port + 10000))
             if ([bool]$a.enabled) { $proxyTags += $tagHttp } else { $directTags += $tagHttp }
         }
     }
@@ -4543,7 +5300,7 @@ function Test-PortListening([int]$port) {
 }
 
 function Test-SocksListening {
-    return (Test-PortListening 10808)
+    return (Test-PortListening 20808)
 }
 
 function Add-DiscordNrpt([string[]]$domains) {
@@ -4587,7 +5344,11 @@ function Remove-DiscordNrpt {
 
 function Start-Xray([bool]$vpnOn) {
     $mode = if ($vpnOn) { "proxy" } else { "direct" }
-    try { [UnityMeshHttpProxyShield]::BeginRecovery() } catch {}
+    try {
+        [UnityMeshHttpProxyShield]::BeginRecovery()
+        [UnityMeshAppProxyShield]::BeginRecovery()
+    } catch {}
+    Sync-AppProxyShieldPorts
     $curProf = Get-ActiveProfile
     if ($vpnOn -and $curProf.network -eq "hy2_udp") {
         Start-Hy2Relay $curProf | Out-Null
@@ -4603,7 +5364,7 @@ function Start-Xray([bool]$vpnOn) {
     $stopDeadline = (Get-Date).AddMilliseconds(1800)
     while ((Get-Date) -lt $stopDeadline) {
         $stillXray = @([System.Diagnostics.Process]::GetProcessesByName("xray"))
-        if ($stillXray.Count -eq 0 -and (-not (Test-PortListening 10894)) -and (-not (Test-PortListening 10808))) { break }
+        if ($stillXray.Count -eq 0 -and (-not (Test-PortListening 10894)) -and (-not (Test-PortListening 20808))) { break }
         Start-Sleep -Milliseconds 30
     }
 
@@ -4633,11 +5394,13 @@ function Start-Xray([bool]$vpnOn) {
             $script:xrayMode = "stopped"
             return $p
         }
-        if ((Test-PortListening 10894) -and (Test-PortListening 10808)) {
+        if ((Test-PortListening 10894) -and (Test-PortListening 20808)) {
             if (-not $p.HasExited) {
                 try {
                     [UnityMeshHttpProxyShield]::SetVpnActive($vpnOn)
                     [UnityMeshHttpProxyShield]::SetBackendReady($vpnOn)
+                    [UnityMeshAppProxyShield]::SetVpnActive($vpnOn)
+                    [UnityMeshAppProxyShield]::SetBackendReady($vpnOn)
                 } catch {}
                 Write-DaemonLog "xray.exe listening (mode=$mode)"
                 return $p
@@ -4645,7 +5408,7 @@ function Start-Xray([bool]$vpnOn) {
         }
         Start-Sleep -Milliseconds 30
     }
-    Write-DaemonLog "WARNING: Timed out waiting for 127.0.0.1:10894/10808"
+    Write-DaemonLog "WARNING: Timed out waiting for 127.0.0.1:10894/20808"
     return $p
 }
 
@@ -5040,7 +5803,12 @@ function Sync-SingBoxAndNrpt {
 }
 
 function Stop-Xray {
-    try { [UnityMeshHttpProxyShield]::BeginRecovery() } catch {}
+    try {
+        [UnityMeshHttpProxyShield]::BeginRecovery()
+        if ([UnityMeshAppProxyShield]::IsVpnActive) {
+            [UnityMeshAppProxyShield]::BeginRecovery()
+        }
+    } catch {}
     if ($script:xrayProc -and -not $script:xrayProc.HasExited) {
         Write-DaemonLog "Stopping xray.exe PID=$($script:xrayProc.Id)"
         Stop-Process -Id $script:xrayProc.Id -Force -ErrorAction SilentlyContinue
@@ -5052,15 +5820,18 @@ function Stop-Xray {
     $script:xrayMode = "stopped"
     $deadline = (Get-Date).AddMilliseconds(1500)
     while ((Get-Date) -lt $deadline) {
-        if ((-not (Test-PortListening 10894)) -and (-not (Test-PortListening 10808))) { break }
+        if ((-not (Test-PortListening 10894)) -and (-not (Test-PortListening 20808))) { break }
         Start-Sleep -Milliseconds 30
     }
 }
 
 function Enable-Vpn {
+    Sync-AppProxyShieldPorts
     try {
         [UnityMeshHttpProxyShield]::SetVpnActive($true)
         [UnityMeshHttpProxyShield]::BeginRecovery()
+        [UnityMeshAppProxyShield]::SetVpnActive($true)
+        [UnityMeshAppProxyShield]::BeginRecovery()
     } catch {}
     Reset-HealthProbe
     $script:healthFailCount = 0
@@ -5095,14 +5866,17 @@ function Enable-Vpn {
     Write-DaemonLog "Enable-Vpn complete."
 }
 
-function Disable-Vpn {
-    Write-DaemonLog "Disable-Vpn requested"
+function Disable-Vpn([switch]$CleanupHooks) {
+    Write-DaemonLog "Disable-Vpn requested (cleanupHooks=$CleanupHooks)"
     $script:vpnEnabled = $false
     $script:vpnStarting = $false
     $script:wakeRecoveryPending = $false
     $script:connectedAt = $null
     $script:lastProbeRttMs = -1
-    try { [UnityMeshHttpProxyShield]::SetVpnActive($false) } catch {}
+    try {
+        [UnityMeshHttpProxyShield]::SetVpnActive($false)
+        [UnityMeshAppProxyShield]::SetVpnActive($false)
+    } catch {}
     Reset-HealthProbe
     $script:healthFailCount = 0
     $script:failoverStreak = 0
@@ -5110,7 +5884,11 @@ function Disable-Vpn {
     Stop-SingBox
     Stop-Xray
     Remove-DiscordNrpt
-    Suspend-AllProxyHooks
+    if ($CleanupHooks) {
+        Suspend-AllProxyHooks
+    } else {
+        Sync-AppProxyShieldPorts
+    }
     Flush-SystemDnsCache
     Refresh-NetCache -Force
     $remSb = @([System.Diagnostics.Process]::GetProcessesByName("sing-box"))
@@ -5144,7 +5922,10 @@ function Step-WakeRecovery {
         Refresh-NetCache -Force
         $plan = Get-ActiveTunPlan
         $actProf = Get-ActiveProfile
-        try { [UnityMeshHttpProxyShield]::BeginRecovery() } catch {}
+        try {
+            [UnityMeshHttpProxyShield]::BeginRecovery()
+            [UnityMeshAppProxyShield]::BeginRecovery()
+        } catch {}
         Start-Xray $true | Out-Null
         $script:lastHealthProbeAt = (Get-Date).AddSeconds(-($script:healthIntervalSec - 3))
         if ($plan.need_singbox) {
@@ -5186,7 +5967,10 @@ function Invoke-WakeRecovery([string]$reason) {
         return
     }
     Write-DaemonLog "Wake/resume recovery ($reason)..."
-    try { [UnityMeshHttpProxyShield]::BeginRecovery() } catch {}
+    try {
+        [UnityMeshHttpProxyShield]::BeginRecovery()
+        [UnityMeshAppProxyShield]::BeginRecovery()
+    } catch {}
     Reset-HealthProbe
     Clear-AllProfilePenalties
     $script:healthFailCount = 0
@@ -5208,7 +5992,10 @@ function Invoke-NetChangeRecovery([string]$reason, $fp) {
     $plan = Get-ActiveTunPlan
     if ($script:vpnEnabled -and $fp.has_net) {
         Write-DaemonLog "Network change recovery ($reason): $($script:lastNetFingerprint) -> $($fp.fingerprint)"
-        try { [UnityMeshHttpProxyShield]::BeginRecovery() } catch {}
+        try {
+            [UnityMeshHttpProxyShield]::BeginRecovery()
+            [UnityMeshAppProxyShield]::BeginRecovery()
+        } catch {}
         Reset-HealthProbe
         Clear-AllProfilePenalties
         $script:healthFailCount = 0
@@ -5371,6 +6158,10 @@ function Apply-PendingGeodataUpdate([switch]$Force) {
     $applied = @()
     $backups = @{}
     try {
+        try {
+            [UnityMeshHttpProxyShield]::BeginRecovery()
+            [UnityMeshAppProxyShield]::BeginRecovery()
+        } catch {}
         if ($script:xrayProc -and -not $script:xrayProc.HasExited) {
             Stop-Process -Id $script:xrayProc.Id -Force -ErrorAction SilentlyContinue
             try { $script:xrayProc.WaitForExit(2000) | Out-Null } catch {}
@@ -5378,8 +6169,8 @@ function Apply-PendingGeodataUpdate([switch]$Force) {
         Stop-ByExactPath $xrayExe
         $stopDeadline = (Get-Date).AddSeconds(3)
         while ((Get-Date) -lt $stopDeadline) {
-            $stillXray = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { $_.ExecutablePath -eq $xrayExe }
-            if (-not $stillXray -and -not (Test-PortListening 10808)) { break }
+            $stillXray = @([System.Diagnostics.Process]::GetProcessesByName("xray"))
+            if ($stillXray.Count -eq 0 -and (-not (Test-PortListening 10894)) -and (-not (Test-PortListening 20808))) { break }
             Start-Sleep -Milliseconds 100
         }
 
@@ -5777,12 +6568,16 @@ function Allocate-CustomPort {
     foreach ($a in $script:state.apps) {
         if ([int]$a.port -gt 0) { $used[[int]$a.port] = $true }
     }
-    for ($p = 10820; $p -le 10897; $p++) {
-        if (-not $used.ContainsKey($p) -and (-not (Test-PortListening $p)) -and (-not (Test-PortListening ($p + 100)))) {
+    for ($p = 10820; $p -le 10890; $p++) {
+        if (-not $used.ContainsKey($p) -and
+            (-not (Test-PortListening $p)) -and
+            (-not (Test-PortListening ($p + 100))) -and
+            (-not (Test-PortListening ($p + 10000))) -and
+            (-not (Test-PortListening ($p + 10100)))) {
             return $p
         }
     }
-    return 10897
+    return 10890
 }
 
 function Get-StatusJson {
@@ -5991,6 +6786,10 @@ function Handle-ControlRequest($client) {
             }
             "POST /vpn/off" {
                 Disable-Vpn
+                Send-HttpResponse $client 200 "OK" (Get-StatusJson)
+            }
+            "POST /vpn/disable" {
+                Disable-Vpn -CleanupHooks
                 Send-HttpResponse $client 200 "OK" (Get-StatusJson)
             }
             "POST /vpn/reconnect" {
@@ -6234,27 +7033,36 @@ function Handle-ControlRequest($client) {
                 Save-State
                 Write-DaemonLog "Toggled app '$($app.id)' -> enabled=$newEnabled"
 
+                if ([bool]$app.enabled) {
+                    Apply-BrowserAutoConfig $app
+                    if ($app.id -eq "spotify") { Sync-SpotifyPrefs }
+                } else {
+                    Remove-BrowserAutoConfig $app
+                    if ($app.id -eq "spotify") { Remove-SpotifyProxyPrefs }
+                }
+                Sync-AppProxyShieldPorts
+                if ([int]$app.port -gt 0) {
+                    try { [UnityMeshAppProxyShield]::ClosePortSessions([int]$app.port) } catch {}
+                }
+                if ([int]$app.http_port -gt 0) {
+                    try { [UnityMeshAppProxyShield]::ClosePortSessions([int]$app.http_port) } catch {}
+                }
+                $hasDomains = (-not [string]::IsNullOrWhiteSpace($app.domains))
+                $isNonBrowser = ($app.mode -in @("proxy_env", "chromium"))
                 if ($script:vpnEnabled) {
-                    if ([bool]$app.enabled) {
-                        Apply-BrowserAutoConfig $app
-                        if ($app.id -eq "spotify") { Sync-SpotifyPrefs }
-                    } else {
-                        Remove-BrowserAutoConfig $app
-                        if ($app.id -eq "spotify") { Remove-SpotifyProxyPrefs }
-                    }
                     if ([int]$app.port -gt 0) {
                         if (-not (Hot-UpdateXrayRouting)) {
                             Start-Xray $true | Out-Null
                         }
                     }
-                    $hasDomains = (-not [string]::IsNullOrWhiteSpace($app.domains))
-                    $isNonBrowser = ($app.mode -in @("proxy_env", "chromium"))
                     if ($app.id -eq "discord" -or $app.id -eq "serein" -or $app.id -eq "telegram" -or $app.id -eq "spotify" -or $hasDomains -or $isNonBrowser) {
                         Sync-SingBoxAndNrpt
                     } else {
                         Sync-WebViewProxyPolicies
                     }
                     Flush-SystemDnsCache
+                } else {
+                    Sync-WebViewProxyPolicies
                 }
                 Send-HttpResponse $client 200 "OK" (Get-StatusJson)
             }
@@ -6290,6 +7098,7 @@ function Handle-ControlRequest($client) {
             }
             "POST /browsers/rescan" {
                 $added = Sync-InstalledBrowsers -ClearIgnored
+                Sync-AppProxyShieldPorts
                 if ($added -and $script:vpnEnabled) {
                     Start-Xray $true | Out-Null
                     Sync-SingBoxAndNrpt
@@ -6346,9 +7155,10 @@ function Handle-ControlRequest($client) {
                         }
                         Apply-BrowserAutoConfig $existing
                         Sync-WebViewProxyPolicies
+                        Sync-AppProxyShieldPorts
                         Save-State
+                        if ($existing.id -eq "spotify") { Sync-SpotifyPrefs }
                         if ($script:vpnEnabled) {
-                            if ($existing.id -eq "spotify") { Sync-SpotifyPrefs }
                             Start-Xray $true | Out-Null
                             Sync-SingBoxAndNrpt
                         }
@@ -6367,9 +7177,10 @@ function Handle-ControlRequest($client) {
                         $defEntry.enabled = $true
                         $script:state.apps = @($defEntry) + @($script:state.apps)
                         Save-State
+                        if ($bId -eq "spotify") { Sync-SpotifyPrefs }
+                        Sync-WebViewProxyPolicies
+                        Sync-AppProxyShieldPorts
                         if ($script:vpnEnabled) {
-                            if ($bId -eq "spotify") { Sync-SpotifyPrefs }
-                            Sync-WebViewProxyPolicies
                             Start-Xray $true | Out-Null
                             Sync-SingBoxAndNrpt
                         }
@@ -6403,10 +7214,9 @@ function Handle-ControlRequest($client) {
                 }
                 $script:state.apps = @($script:state.apps) + @($newApp)
                 Save-State
-                if ($script:vpnEnabled) {
-                    Apply-BrowserAutoConfig $newApp
-                    Sync-WebViewProxyPolicies
-                }
+                Apply-BrowserAutoConfig $newApp
+                Sync-WebViewProxyPolicies
+                Sync-AppProxyShieldPorts
                 Write-DaemonLog "Added custom app id=$newId name='$name' exe='$exe' mode=$mode port=$port http=$httpPort domains='$cleanDoms'"
 
                 if ($script:vpnEnabled) {
@@ -6438,8 +7248,9 @@ function Handle-ControlRequest($client) {
                 Save-State
                 Write-DaemonLog "Removed custom app id=$targetId name='$($app.name)'"
 
+                Sync-WebViewProxyPolicies
+                Sync-AppProxyShieldPorts
                 if ($script:vpnEnabled) {
-                    Sync-WebViewProxyPolicies
                     Start-Xray $true | Out-Null
                     if ($hadDomains -or $wasNonBrowser) {
                         Sync-SingBoxAndNrpt
@@ -6726,6 +7537,7 @@ try {
     } catch {
         Write-DaemonLog "WARNING: Failed to start HTTP proxy shield on :10813: $_"
     }
+    Sync-AppProxyShieldPorts
     Drain-PendingStatusRequests
 
     Invoke-SelfHeal
@@ -6741,6 +7553,7 @@ try {
         Enable-Vpn
     } else {
         Disable-Vpn
+        Apply-AllEnabledProxyHooks
     }
     $script:vpnStarting = $false
     Drain-PendingStatusRequests
@@ -6896,6 +7709,7 @@ try {
 } finally {
     Write-DaemonLog "Shutting down UnityMeshVPN daemon..."
     try { [UnityMeshNetWatcher]::Stop() } catch {}
+    try { [UnityMeshAppProxyShield]::Stop() } catch {}
     try { [UnityMeshHttpProxyShield]::Stop() } catch {}
     Reset-HealthProbe
     if ($listener) {
