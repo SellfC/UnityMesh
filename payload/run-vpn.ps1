@@ -80,13 +80,242 @@ $script:nativeServerHost = ""
 
 try { [System.Diagnostics.Process]::GetCurrentProcess().PriorityClass = [System.Diagnostics.ProcessPriorityClass]::Normal } catch {}
 
-if (-not ("UnityMeshNetWatcher" -as [type])) {
+if (-not ("UnityMeshHttpProxyShield" -as [type])) {
     $watcherCs = @'
 using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Net;
 using System.Net.NetworkInformation;
+using System.Net.Sockets;
 using System.Runtime.InteropServices;
 using System.Threading;
 using Microsoft.Win32;
+
+public static class UnityMeshHttpProxyShield {
+    private sealed class TcpSession {
+        public TcpClient Client;
+        public TcpClient Backend;
+    }
+
+    private static TcpListener _listener;
+    private static Thread _acceptThread;
+    private static readonly object _sessLock = new object();
+    private static readonly HashSet<TcpSession> _sessions = new HashSet<TcpSession>();
+    private static readonly ManualResetEventSlim _readyGate = new ManualResetEventSlim(false);
+    private static int _running = 0;
+    private static int _vpnActive = 0;
+    private static int _backendReady = 0;
+    private static int _backendPort = 10894;
+    private static int _listenPort = 10813;
+
+    public static bool IsVpnActive {
+        get { return Thread.VolatileRead(ref _vpnActive) != 0; }
+    }
+
+    public static bool IsBackendReady {
+        get { return Thread.VolatileRead(ref _backendReady) != 0; }
+    }
+
+    public static bool IsListening {
+        get { return Thread.VolatileRead(ref _running) != 0 && _listener != null; }
+    }
+
+    public static int ActiveSessionCount {
+        get { lock (_sessLock) { return _sessions.Count; } }
+    }
+
+    public static void Start(int listenPort, int backendPort) {
+        if (Interlocked.Exchange(ref _running, 1) != 0) return;
+        _listenPort = listenPort;
+        _backendPort = backendPort;
+        try {
+            _listener = new TcpListener(IPAddress.Loopback, _listenPort);
+            try { _listener.Server.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, true); } catch {}
+            _listener.Start(64);
+            _acceptThread = new Thread(AcceptLoop);
+            _acceptThread.IsBackground = true;
+            _acceptThread.Start();
+        } catch {
+            Interlocked.Exchange(ref _running, 0);
+            try { if (_listener != null) _listener.Stop(); } catch {}
+            _listener = null;
+            throw;
+        }
+    }
+
+    public static void Stop() {
+        if (Interlocked.Exchange(ref _running, 0) == 0) return;
+        Interlocked.Exchange(ref _vpnActive, 0);
+        Interlocked.Exchange(ref _backendReady, 0);
+        try { _readyGate.Set(); } catch {}
+        try { if (_listener != null) _listener.Stop(); } catch {}
+        _listener = null;
+        CloseActiveSessions();
+    }
+
+    public static void SetVpnActive(bool active) {
+        if (active) {
+            Interlocked.Exchange(ref _vpnActive, 1);
+        } else {
+            Interlocked.Exchange(ref _vpnActive, 0);
+            Interlocked.Exchange(ref _backendReady, 0);
+            try { _readyGate.Set(); } catch {}
+            CloseActiveSessions();
+        }
+    }
+
+    public static void BeginRecovery() {
+        Interlocked.Exchange(ref _backendReady, 0);
+        try { _readyGate.Reset(); } catch {}
+        CloseActiveSessions();
+    }
+
+    public static void SetBackendReady(bool ready) {
+        if (ready) {
+            Interlocked.Exchange(ref _backendReady, 1);
+            try { _readyGate.Set(); } catch {}
+        } else {
+            Interlocked.Exchange(ref _backendReady, 0);
+            try { _readyGate.Reset(); } catch {}
+        }
+    }
+
+    private static void CloseActiveSessions() {
+        List<TcpSession> snap;
+        lock (_sessLock) {
+            if (_sessions.Count == 0) return;
+            snap = new List<TcpSession>(_sessions);
+            _sessions.Clear();
+        }
+        foreach (TcpSession s in snap) {
+            CloseClientQuiet(s.Client);
+            CloseClientQuiet(s.Backend);
+        }
+    }
+
+    private static void CloseClientQuiet(TcpClient c) {
+        if (c == null) return;
+        try { c.Client.Close(); } catch {}
+        try { c.Close(); } catch {}
+    }
+
+    private static void AcceptLoop() {
+        while (Thread.VolatileRead(ref _running) != 0) {
+            try {
+                TcpListener l = _listener;
+                if (l == null) break;
+                TcpClient client = l.AcceptTcpClient();
+                ThreadPool.QueueUserWorkItem(new WaitCallback(HandleClient), client);
+            } catch {
+                if (Thread.VolatileRead(ref _running) == 0) break;
+                Thread.Sleep(25);
+            }
+        }
+    }
+
+    private static void HandleClient(object state) {
+        TcpClient client = state as TcpClient;
+        if (client == null) return;
+        TcpClient backend = null;
+        TcpSession sess = null;
+        try {
+            try { client.NoDelay = true; } catch {}
+
+            if (Thread.VolatileRead(ref _vpnActive) == 0 && Thread.VolatileRead(ref _backendReady) == 0) {
+                return;
+            }
+
+            int waited = 0;
+            while (Thread.VolatileRead(ref _running) != 0 &&
+                   Thread.VolatileRead(ref _vpnActive) != 0 &&
+                   Thread.VolatileRead(ref _backendReady) == 0 &&
+                   waited < 10000) {
+                try { _readyGate.Wait(200); } catch {}
+                waited += 200;
+            }
+
+            if (Thread.VolatileRead(ref _running) == 0 ||
+                Thread.VolatileRead(ref _vpnActive) == 0 ||
+                Thread.VolatileRead(ref _backendReady) == 0) {
+                return;
+            }
+
+            for (int attempt = 0; attempt < 5; attempt++) {
+                if (Thread.VolatileRead(ref _running) == 0 || Thread.VolatileRead(ref _vpnActive) == 0) return;
+                try {
+                    TcpClient b = new TcpClient();
+                    b.NoDelay = true;
+                    b.Connect(IPAddress.Loopback, _backendPort);
+                    backend = b;
+                    break;
+                } catch {
+                    Thread.Sleep(80);
+                }
+            }
+            if (backend == null) return;
+
+            sess = new TcpSession { Client = client, Backend = backend };
+            lock (_sessLock) {
+                if (Thread.VolatileRead(ref _running) == 0 ||
+                    Thread.VolatileRead(ref _vpnActive) == 0 ||
+                    Thread.VolatileRead(ref _backendReady) == 0) {
+                    CloseClientQuiet(backend);
+                    return;
+                }
+                _sessions.Add(sess);
+            }
+
+            NetworkStream cStream = client.GetStream();
+            NetworkStream bStream = backend.GetStream();
+            ManualResetEventSlim c2bDone = new ManualResetEventSlim(false);
+
+            ThreadPool.QueueUserWorkItem(delegate(object _) {
+                try {
+                    byte[] buf = new byte[32768];
+                    while (true) {
+                        int n = cStream.Read(buf, 0, buf.Length);
+                        if (n <= 0) {
+                            try { backend.Client.Shutdown(SocketShutdown.Send); } catch {}
+                            break;
+                        }
+                        bStream.Write(buf, 0, n);
+                    }
+                } catch {
+                    CloseClientQuiet(client);
+                    CloseClientQuiet(backend);
+                } finally {
+                    try { c2bDone.Set(); } catch {}
+                }
+            });
+
+            try {
+                byte[] buf = new byte[32768];
+                while (true) {
+                    int n = bStream.Read(buf, 0, buf.Length);
+                    if (n <= 0) {
+                        try { client.Client.Shutdown(SocketShutdown.Send); } catch {}
+                        break;
+                    }
+                    cStream.Write(buf, 0, n);
+                }
+            } catch {
+                CloseClientQuiet(client);
+                CloseClientQuiet(backend);
+            }
+
+            try { c2bDone.Wait(15000); } catch {}
+            try { c2bDone.Dispose(); } catch {}
+        } catch {
+        } finally {
+            if (sess != null) {
+                lock (_sessLock) { _sessions.Remove(sess); }
+            }
+            CloseClientQuiet(backend);
+            CloseClientQuiet(client);
+        }
+    }
+}
 
 public static class UnityMeshNetWatcher {
     [DllImport("kernel32.dll")]
@@ -98,7 +327,14 @@ public static class UnityMeshNetWatcher {
     private static long _lastNetTicks = 0;
 
     private static void OnPowerMode(object s, PowerModeChangedEventArgs e) {
-        if (e.Mode == PowerModes.Resume) {
+        if (e.Mode == PowerModes.Suspend) {
+            if (UnityMeshHttpProxyShield.IsVpnActive) {
+                UnityMeshHttpProxyShield.BeginRecovery();
+            }
+        } else if (e.Mode == PowerModes.Resume) {
+            if (UnityMeshHttpProxyShield.IsVpnActive) {
+                UnityMeshHttpProxyShield.BeginRecovery();
+            }
             Interlocked.Exchange(ref _wakePending, 1);
         }
     }
@@ -2566,7 +2802,7 @@ function Build-XrayInboundsInfo {
     $inbounds = @()
     # Internal dedicated inbounds (always follow global VPN state)
     $inbounds += '{"tag":"in-singbox","listen":"127.0.0.1","port":10812,"protocol":"socks","settings":{"auth":"noauth","udp":true,"ip":"127.0.0.1"},"sniffing":{"enabled":true,"destOverride":["http","tls"],"routeOnly":true}}'
-    $inbounds += '{"tag":"in-diag-http","listen":"127.0.0.1","port":10813,"protocol":"http"}'
+    $inbounds += '{"tag":"in-diag-http","listen":"127.0.0.1","port":10894,"protocol":"http"}'
 
     $proxyTags = @("in-singbox", "in-diag-http")
     $directTags = @()
@@ -4245,28 +4481,35 @@ function Prepare-SingBoxRuntimeConfig($plan) {
 
 function Stop-ByExactPath([string]$exePath) {
     $stoppedIds = @{}
-    Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object {
-        $_.ExecutablePath -eq $exePath
-    } | ForEach-Object {
-        $stoppedIds[[int]$_.ProcessId] = $true
-        Write-DaemonLog "Stopping process PID=$($_.ProcessId) ($exePath)"
-        Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue
-    }
     try {
         $procName = [System.IO.Path]::GetFileNameWithoutExtension($exePath)
         if (-not [string]::IsNullOrWhiteSpace($procName)) {
-            Get-Process -Name $procName -ErrorAction SilentlyContinue | ForEach-Object {
-                if (-not $stoppedIds.ContainsKey([int]$_.Id)) {
-                    $pPath = ""
-                    try { $pPath = [string]$_.Path } catch {}
-                    if ($pPath -and [string]::Equals($pPath, $exePath, [System.StringComparison]::OrdinalIgnoreCase)) {
-                        Write-DaemonLog "Stopping process (fallback) PID=$($_.Id) ($exePath)"
-                        Stop-Process -Id $_.Id -Force -ErrorAction SilentlyContinue
-                    }
+            $procs = [System.Diagnostics.Process]::GetProcessesByName($procName)
+            foreach ($pr in $procs) {
+                $pPath = ""
+                try { $pPath = [string]$pr.MainModule.FileName } catch {
+                    try { $pPath = [string]$pr.Path } catch {}
                 }
+                if ([string]::IsNullOrWhiteSpace($pPath) -or [string]::Equals($pPath, $exePath, [System.StringComparison]::OrdinalIgnoreCase)) {
+                    $stoppedIds[[int]$pr.Id] = $true
+                    Write-DaemonLog "Stopping process PID=$($pr.Id) ($exePath)"
+                    try { $pr.Kill() } catch {}
+                    try { [void]$pr.WaitForExit(1000) } catch {}
+                }
+                try { $pr.Dispose() } catch {}
             }
         }
     } catch {}
+    if ($stoppedIds.Count -eq 0) {
+        try {
+            Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object {
+                $_.ExecutablePath -eq $exePath
+            } | ForEach-Object {
+                Write-DaemonLog "Stopping process (WMI fallback) PID=$($_.ProcessId) ($exePath)"
+                Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue
+            }
+        } catch {}
+    }
 }
 
 function Stop-UnityMeshProcesses {
@@ -4344,6 +4587,7 @@ function Remove-DiscordNrpt {
 
 function Start-Xray([bool]$vpnOn) {
     $mode = if ($vpnOn) { "proxy" } else { "direct" }
+    try { [UnityMeshHttpProxyShield]::BeginRecovery() } catch {}
     $curProf = Get-ActiveProfile
     if ($vpnOn -and $curProf.network -eq "hy2_udp") {
         Start-Hy2Relay $curProf | Out-Null
@@ -4353,14 +4597,14 @@ function Start-Xray([bool]$vpnOn) {
     $configPath = Prepare-XrayRuntimeConfig $vpnOn
     if ($script:xrayProc -and -not $script:xrayProc.HasExited) {
         Stop-Process -Id $script:xrayProc.Id -Force -ErrorAction SilentlyContinue
-        try { $script:xrayProc.WaitForExit(2000) | Out-Null } catch {}
+        try { [void]$script:xrayProc.WaitForExit(1000) } catch {}
     }
     Stop-ByExactPath $xrayExe
-    $stopDeadline = (Get-Date).AddSeconds(3)
+    $stopDeadline = (Get-Date).AddMilliseconds(1800)
     while ((Get-Date) -lt $stopDeadline) {
-        $stillXray = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { $_.ExecutablePath -eq $xrayExe }
-        if (-not $stillXray -and -not (Test-PortListening 10808)) { break }
-        Start-Sleep -Milliseconds 100
+        $stillXray = @([System.Diagnostics.Process]::GetProcessesByName("xray"))
+        if ($stillXray.Count -eq 0 -and (-not (Test-PortListening 10894)) -and (-not (Test-PortListening 10808))) { break }
+        Start-Sleep -Milliseconds 30
     }
 
     Rotate-LogFile "$logDir\xray.log" 2097152
@@ -4382,22 +4626,26 @@ function Start-Xray([bool]$vpnOn) {
     $script:socksDeadStreak = 0
     Write-DaemonLog "Started xray.exe PID=$($p.Id) mode=$mode"
 
-    $deadline = (Get-Date).AddSeconds(15)
+    $deadline = (Get-Date).AddSeconds(12)
     while ((Get-Date) -lt $deadline) {
         if ($p.HasExited) {
             Write-DaemonLog "ERROR: xray.exe exited prematurely with code $($p.ExitCode)"
             $script:xrayMode = "stopped"
             return $p
         }
-        if (Test-PortListening 10808) {
+        if ((Test-PortListening 10894) -and (Test-PortListening 10808)) {
             if (-not $p.HasExited) {
+                try {
+                    [UnityMeshHttpProxyShield]::SetVpnActive($vpnOn)
+                    [UnityMeshHttpProxyShield]::SetBackendReady($vpnOn)
+                } catch {}
                 Write-DaemonLog "xray.exe listening (mode=$mode)"
                 return $p
             }
         }
-        Start-Sleep -Milliseconds 100
+        Start-Sleep -Milliseconds 30
     }
-    Write-DaemonLog "WARNING: Timed out waiting for 127.0.0.1:10808"
+    Write-DaemonLog "WARNING: Timed out waiting for 127.0.0.1:10894/10808"
     return $p
 }
 
@@ -4440,16 +4688,65 @@ function Test-TcpPortFast([string]$targetHost, [int]$targetPort) {
 }
 
 function Test-VpnServerReachable {
-    if (Test-TcpPortFast $script:vpnServerHost $script:vpnServerPort) { return $true }
-    foreach ($p in @(80, 443, 8443, 2083)) {
-        if ($script:vpnServerPort -ne $p -and (Test-TcpPortFast $script:vpnServerHost $p)) { return $true }
+    $targets = New-Object System.Collections.ArrayList
+    $seenTargets = @{}
+    $addTarget = {
+        param([string]$h, [int]$p)
+        if ([string]::IsNullOrWhiteSpace($h) -or $p -le 0) { return }
+        $k = $h + ":" + $p
+        if (-not $seenTargets.ContainsKey($k)) {
+            $seenTargets[$k] = $true
+            [void]$targets.Add(@{ h = $h; p = $p })
+        }
+    }
+
+    & $addTarget $script:vpnServerHost ([int]$script:vpnServerPort)
+    foreach ($p in @(443, 8443, 2083, 80)) {
+        & $addTarget $script:vpnServerHost $p
     }
     $actProf = Get-ActiveProfile
     if ($null -ne $actProf -and $actProf.is_sub -eq $true) {
-        if (Test-TcpPortFast $script:nativeServerHost 443) { return $true }
-        if (Test-TcpPortFast "1.1.1.1" 443) { return $true }
+        & $addTarget $script:nativeServerHost 443
+        & $addTarget "1.1.1.1" 443
     }
-    return $false
+
+    $slots = New-Object System.Collections.ArrayList
+    $ok = $false
+    try {
+        foreach ($tgt in $targets) {
+            try {
+                $tcp = New-Object System.Net.Sockets.TcpClient
+                $iar = $tcp.BeginConnect([string]$tgt.h, [int]$tgt.p, $null, $null)
+                [void]$slots.Add(@{ tcp = $tcp; iar = $iar; done = $false })
+            } catch {}
+        }
+        if ($slots.Count -eq 0) { return $false }
+
+        $deadline = (Get-Date).AddMilliseconds(600)
+        while ((Get-Date) -lt $deadline) {
+            $pending = 0
+            foreach ($s in $slots) {
+                if ($s.done) { continue }
+                if ($s.iar.IsCompleted) {
+                    $s.done = $true
+                    try {
+                        $s.tcp.EndConnect($s.iar)
+                        $ok = $true
+                        break
+                    } catch {}
+                } else {
+                    $pending++
+                }
+            }
+            if ($ok -or $pending -eq 0) { break }
+            Start-Sleep -Milliseconds 25
+        }
+    } finally {
+        foreach ($s in $slots) {
+            try { $s.tcp.Close() } catch {}
+        }
+    }
+    return $ok
 }
 
 function Test-ActiveTunnelFast {
@@ -4457,7 +4754,7 @@ function Test-ActiveTunnelFast {
         try {
             $req = [System.Net.HttpWebRequest]::Create($url)
             $req.Method = "GET"
-            $req.Proxy = New-Object System.Net.WebProxy("http://127.0.0.1:10813")
+            $req.Proxy = New-Object System.Net.WebProxy("http://127.0.0.1:10894")
             $req.KeepAlive = $false
             $req.AllowAutoRedirect = $false
             $req.Timeout = 3500
@@ -4490,7 +4787,7 @@ function Start-HealthProbe {
         }
         $req = [System.Net.HttpWebRequest]::Create($url)
         $req.Method = "GET"
-        $req.Proxy = New-Object System.Net.WebProxy("http://127.0.0.1:10813")
+        $req.Proxy = New-Object System.Net.WebProxy("http://127.0.0.1:10894")
         $req.KeepAlive = $false
         $req.AllowAutoRedirect = $false
         $req.Timeout = $toMs
@@ -4743,27 +5040,33 @@ function Sync-SingBoxAndNrpt {
 }
 
 function Stop-Xray {
+    try { [UnityMeshHttpProxyShield]::BeginRecovery() } catch {}
     if ($script:xrayProc -and -not $script:xrayProc.HasExited) {
         Write-DaemonLog "Stopping xray.exe PID=$($script:xrayProc.Id)"
         Stop-Process -Id $script:xrayProc.Id -Force -ErrorAction SilentlyContinue
-        try { $script:xrayProc.WaitForExit(3000) | Out-Null } catch {}
+        try { [void]$script:xrayProc.WaitForExit(1500) } catch {}
     }
     Stop-ByExactPath $xrayExe
     Stop-Hy2Relay
     $script:xrayProc = $null
     $script:xrayMode = "stopped"
-    $deadline = (Get-Date).AddSeconds(2)
+    $deadline = (Get-Date).AddMilliseconds(1500)
     while ((Get-Date) -lt $deadline) {
-        if (-not (Test-PortListening 10808)) { break }
-        Start-Sleep -Milliseconds 100
+        if ((-not (Test-PortListening 10894)) -and (-not (Test-PortListening 10808))) { break }
+        Start-Sleep -Milliseconds 30
     }
 }
 
 function Enable-Vpn {
+    try {
+        [UnityMeshHttpProxyShield]::SetVpnActive($true)
+        [UnityMeshHttpProxyShield]::BeginRecovery()
+    } catch {}
     Reset-HealthProbe
     $script:healthFailCount = 0
     $script:failoverStreak = 0
     $script:highRttStreak = 0
+    $script:wakeRecoveryPending = $false
     $plan = Get-ActiveTunPlan
     Write-DaemonLog "Enable-Vpn requested (discord=$($plan.discord_on), domains=$($plan.domains.Count))"
     Drain-PendingStatusRequests
@@ -4796,8 +5099,10 @@ function Disable-Vpn {
     Write-DaemonLog "Disable-Vpn requested"
     $script:vpnEnabled = $false
     $script:vpnStarting = $false
+    $script:wakeRecoveryPending = $false
     $script:connectedAt = $null
     $script:lastProbeRttMs = -1
+    try { [UnityMeshHttpProxyShield]::SetVpnActive($false) } catch {}
     Reset-HealthProbe
     $script:healthFailCount = 0
     $script:failoverStreak = 0
@@ -4808,67 +5113,40 @@ function Disable-Vpn {
     Suspend-AllProxyHooks
     Flush-SystemDnsCache
     Refresh-NetCache -Force
-    $remSb = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { $_.ExecutablePath -eq $sbExe } | ForEach-Object { $_.ProcessId })
-    $remXr = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { $_.ExecutablePath -eq $xrayExe } | ForEach-Object { $_.ProcessId })
+    $remSb = @([System.Diagnostics.Process]::GetProcessesByName("sing-box"))
+    $remXr = @([System.Diagnostics.Process]::GetProcessesByName("xray"))
     Write-DaemonLog "Disable-Vpn complete (remaining sing-box=$($remSb.Count), xray=$($remXr.Count))."
 }
 
-function Invoke-WakeRecovery([string]$reason) {
-    if (((Get-Date) - $script:lastWakeAt).TotalSeconds -lt 12) {
-        try { [UnityMeshNetWatcher]::ConsumeWake() | Out-Null } catch {}
-        return
-    }
-    $script:lastWakeAt = Get-Date
+$script:wakeRecoveryPending   = $false
+$script:wakeRecoveryReason    = ""
+$script:wakeRecoveryStartedAt = [DateTime]::MinValue
+$script:wakeRecoveryDeadline  = [DateTime]::MinValue
+$script:wakeRecoveryLastCheck = [DateTime]::MinValue
+
+function Step-WakeRecovery {
+    if (-not $script:wakeRecoveryPending) { return }
     if (-not $script:vpnEnabled) {
-        try { [UnityMeshNetWatcher]::ConsumeWake() | Out-Null } catch {}
-        try { [UnityMeshNetWatcher]::ConsumeNetChange(0) | Out-Null } catch {}
+        $script:wakeRecoveryPending = $false
         return
     }
-    Write-DaemonLog "Wake/resume recovery ($reason)..."
-    Reset-HealthProbe
-    Clear-AllProfilePenalties
-    $script:healthFailCount = 0
-    $script:failoverStreak = 0
-    $script:highRttStreak = 0
-    try { [UnityMeshNetWatcher]::ConsumeWake() | Out-Null } catch {}
-    try { [UnityMeshNetWatcher]::ConsumeNetChange(0) | Out-Null } catch {}
-
-    Start-Sleep -Milliseconds 700
-    $netReady = $false
-    $wakeFp = $null
-    $deadline = (Get-Date).AddSeconds(15)
-    while ((Get-Date) -lt $deadline) {
-        $wakeFp = Get-NetFingerprint
-        if ($wakeFp.has_net -and (Test-VpnServerReachable)) {
-            $netReady = $true
-            break
-        }
-        Start-Sleep -Milliseconds 500
-    }
-    Refresh-NetCache -Force
-
-    if (-not $netReady) {
-        Write-DaemonLog "Wake: Wi-Fi/VPN server not reachable yet after 15s; deferring recovery until network returns."
-        $script:lastHasNet = $false
-        $script:lastNetFingerprint = ""
-        $script:lastHealthProbeAt = (Get-Date).AddSeconds(-($script:healthIntervalSec - 5))
-        try { [UnityMeshNetWatcher]::ConsumeWake() | Out-Null } catch {}
+    $now = Get-Date
+    if ($script:wakeRecoveryLastCheck -ne [DateTime]::MinValue -and (($now - $script:wakeRecoveryLastCheck).TotalMilliseconds -lt 250)) {
         return
     }
+    $script:wakeRecoveryLastCheck = $now
 
-    $script:lastHasNet = $wakeFp.has_net
-    $script:lastNetFingerprint = $wakeFp.fingerprint
-    $plan = Get-ActiveTunPlan
-    if ($script:vpnEnabled) {
-        if ($null -eq $script:xrayProc -or $script:xrayProc.HasExited -or (-not (Test-ActiveTunnelFast))) {
-            $found = Select-WorkingProfile $reason $false
-            Start-Xray $true | Out-Null
-            if (-not $found) {
-                $script:lastHealthProbeAt = (Get-Date).AddSeconds(-($script:healthIntervalSec - 3))
-            }
-        } else {
-            Write-DaemonLog "Active xray tunnel survived sleep; keeping PID=$($script:xrayProc.Id)."
-        }
+    $wakeFp = Get-NetFingerprint
+    if ($wakeFp.has_net -and (Test-VpnServerReachable)) {
+        $script:wakeRecoveryPending = $false
+        $script:lastHasNet = $wakeFp.has_net
+        $script:lastNetFingerprint = $wakeFp.fingerprint
+        Refresh-NetCache -Force
+        $plan = Get-ActiveTunPlan
+        $actProf = Get-ActiveProfile
+        try { [UnityMeshHttpProxyShield]::BeginRecovery() } catch {}
+        Start-Xray $true | Out-Null
+        $script:lastHealthProbeAt = (Get-Date).AddSeconds(-($script:healthIntervalSec - 3))
         if ($plan.need_singbox) {
             if (-not $script:cachedTunUp -or $null -eq $script:sbProc -or $script:sbProc.HasExited -or ($script:cachedLocalDns -and $script:cachedLocalDns -ne $script:activeSingBoxLocalDns)) {
                 Sync-SingBoxAndNrpt
@@ -4879,9 +5157,50 @@ function Invoke-WakeRecovery([string]$reason) {
         } else {
             Flush-SystemDnsCache
         }
+        try { [UnityMeshNetWatcher]::ConsumeWake() | Out-Null } catch {}
+        try { [UnityMeshNetWatcher]::ConsumeNetChange(0) | Out-Null } catch {}
+        $elMs = [int][Math]::Max(1, [Math]::Round(((Get-Date) - $script:wakeRecoveryStartedAt).TotalMilliseconds))
+        Write-DaemonLog "Wake recovery complete in ${elMs}ms on profile $($actProf.id) ($($script:wakeRecoveryReason))"
+        return
     }
+
+    if ($now -ge $script:wakeRecoveryDeadline) {
+        $script:wakeRecoveryPending = $false
+        $script:lastHasNet = $false
+        $script:lastNetFingerprint = ""
+        $script:lastHealthProbeAt = (Get-Date).AddSeconds(-($script:healthIntervalSec - 5))
+        try { [UnityMeshNetWatcher]::ConsumeWake() | Out-Null } catch {}
+        Write-DaemonLog "Wake: Wi-Fi/VPN server not reachable yet after 25s; waiting for network return."
+    }
+}
+
+function Invoke-WakeRecovery([string]$reason) {
+    if ($script:wakeRecoveryPending -or (((Get-Date) - $script:lastWakeAt).TotalSeconds -lt 4)) {
+        try { [UnityMeshNetWatcher]::ConsumeWake() | Out-Null } catch {}
+        return
+    }
+    $script:lastWakeAt = Get-Date
+    if (-not $script:vpnEnabled) {
+        try { [UnityMeshNetWatcher]::ConsumeWake() | Out-Null } catch {}
+        try { [UnityMeshNetWatcher]::ConsumeNetChange(0) | Out-Null } catch {}
+        return
+    }
+    Write-DaemonLog "Wake/resume recovery ($reason)..."
+    try { [UnityMeshHttpProxyShield]::BeginRecovery() } catch {}
+    Reset-HealthProbe
+    Clear-AllProfilePenalties
+    $script:healthFailCount = 0
+    $script:failoverStreak = 0
+    $script:highRttStreak = 0
     try { [UnityMeshNetWatcher]::ConsumeWake() | Out-Null } catch {}
     try { [UnityMeshNetWatcher]::ConsumeNetChange(0) | Out-Null } catch {}
+
+    $script:wakeRecoveryReason    = $reason
+    $script:wakeRecoveryStartedAt = Get-Date
+    $script:wakeRecoveryDeadline  = (Get-Date).AddSeconds(25)
+    $script:wakeRecoveryLastCheck = [DateTime]::MinValue
+    $script:wakeRecoveryPending   = $true
+    Step-WakeRecovery
 }
 
 function Invoke-NetChangeRecovery([string]$reason, $fp) {
@@ -4889,6 +5208,7 @@ function Invoke-NetChangeRecovery([string]$reason, $fp) {
     $plan = Get-ActiveTunPlan
     if ($script:vpnEnabled -and $fp.has_net) {
         Write-DaemonLog "Network change recovery ($reason): $($script:lastNetFingerprint) -> $($fp.fingerprint)"
+        try { [UnityMeshHttpProxyShield]::BeginRecovery() } catch {}
         Reset-HealthProbe
         Clear-AllProfilePenalties
         $script:healthFailCount = 0
@@ -6400,6 +6720,12 @@ try {
     $listener.Start()
     $script:controlListener = $listener
     Write-DaemonLog "Control API listening on http://127.0.0.1:10810 (instant startup)"
+    try {
+        [UnityMeshHttpProxyShield]::Start(10813, 10894)
+        Write-DaemonLog "HTTP Proxy Shield listening on 127.0.0.1:10813 -> 127.0.0.1:10894"
+    } catch {
+        Write-DaemonLog "WARNING: Failed to start HTTP proxy shield on :10813: $_"
+    }
     Drain-PendingStatusRequests
 
     Invoke-SelfHeal
@@ -6434,8 +6760,8 @@ try {
         } else {
             $wallJump
         }
-        if ($wallJump -ge 12) {
-            if ($sleepSec -lt 8) {
+        if ($wallJump -ge 10) {
+            if ($sleepSec -lt 6) {
                 Write-DaemonLog "Detected CPU/scheduler stall ($([int]$wallJump)s, sleep=$([int]$sleepSec)s); keeping xray running."
                 Reset-HealthProbe
                 $script:healthFailCount = 0
@@ -6450,13 +6776,13 @@ try {
         $wakeEvt = $false
         $netEvt = $false
         try { $wakeEvt = [UnityMeshNetWatcher]::ConsumeWake() } catch {}
-        try { $netEvt = [UnityMeshNetWatcher]::ConsumeNetChange(800) } catch {}
+        try { $netEvt = [UnityMeshNetWatcher]::ConsumeNetChange(500) } catch {}
 
         if ($wakeEvt) {
             Invoke-WakeRecovery "system PowerMode Resume event"
             $lastLoopTick = Get-Date
             $lastUnbiasedSec = Get-UnbiasedSeconds
-        } elseif ($netEvt) {
+        } elseif ($netEvt -and (-not $script:wakeRecoveryPending)) {
             $fpEvt = Get-NetFingerprint
             if ($script:vpnEnabled -and $fpEvt.has_net -and ((-not $script:lastHasNet) -or ($fpEvt.fingerprint -ne $script:lastNetFingerprint))) {
                 Invoke-NetChangeRecovery "system NetworkChange event" $fpEvt
@@ -6467,12 +6793,14 @@ try {
             $script:lastNetFingerprint = $fpEvt.fingerprint
         }
 
+        Step-WakeRecovery
+
         while ($listener.Pending()) {
             $client = $listener.AcceptTcpClient()
             Handle-ControlRequest $client
         }
 
-        if ($script:vpnEnabled) {
+        if ($script:vpnEnabled -and (-not $script:wakeRecoveryPending)) {
             Step-HealthProbe
             if ($script:lastHasNet -and ($null -eq $script:healthProbeReq) -and
                 (((Get-Date) - $script:lastXrayStartedAt).TotalSeconds -ge 6) -and
@@ -6540,28 +6868,35 @@ try {
                 }
             }
 
-            $fp = Get-NetFingerprint
-            if ($script:vpnEnabled -and $fp.has_net -and ((-not $script:lastHasNet) -or ($fp.fingerprint -ne $script:lastNetFingerprint))) {
-                Start-Sleep -Milliseconds 1500
+            if ($script:vpnEnabled -and (-not $script:wakeRecoveryPending)) {
                 $fp = Get-NetFingerprint
-                if ($fp.has_net) {
-                    Invoke-NetChangeRecovery "watchdog network/Wi-Fi change" $fp
+                if ($fp.has_net -and ((-not $script:lastHasNet) -or ($fp.fingerprint -ne $script:lastNetFingerprint))) {
+                    Start-Sleep -Milliseconds 600
+                    $fp = Get-NetFingerprint
+                    if ($fp.has_net) {
+                        Invoke-NetChangeRecovery "watchdog network/Wi-Fi change" $fp
+                    }
+                } elseif ($plan.need_singbox -and $fp.has_net -and $fp.dns -and $script:activeSingBoxLocalDns -and ($fp.dns -ne $script:activeSingBoxLocalDns)) {
+                    Write-DaemonLog "Detected Wi-Fi/Router DNS change ($($script:activeSingBoxLocalDns) -> $($fp.dns)), reloading sing-box..."
+                    Refresh-NetCache -Force
+                    Sync-SingBoxAndNrpt
+                    Flush-SystemDnsCache
                 }
-            } elseif ($script:vpnEnabled -and $plan.need_singbox -and $fp.has_net -and $fp.dns -and $script:activeSingBoxLocalDns -and ($fp.dns -ne $script:activeSingBoxLocalDns)) {
-                Write-DaemonLog "Detected Wi-Fi/Router DNS change ($($script:activeSingBoxLocalDns) -> $($fp.dns)), reloading sing-box..."
-                Refresh-NetCache -Force
-                Sync-SingBoxAndNrpt
-                Flush-SystemDnsCache
+                $script:lastHasNet = $fp.has_net
+                $script:lastNetFingerprint = $fp.fingerprint
             }
-            $script:lastHasNet = $fp.has_net
-            $script:lastNetFingerprint = $fp.fingerprint
         }
 
-        Start-Sleep -Milliseconds 150
+        if ($script:wakeRecoveryPending) {
+            Start-Sleep -Milliseconds 50
+        } else {
+            Start-Sleep -Milliseconds 100
+        }
     }
 } finally {
     Write-DaemonLog "Shutting down UnityMeshVPN daemon..."
     try { [UnityMeshNetWatcher]::Stop() } catch {}
+    try { [UnityMeshHttpProxyShield]::Stop() } catch {}
     Reset-HealthProbe
     if ($listener) {
         try { $listener.Stop() } catch {}
