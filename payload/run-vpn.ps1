@@ -1130,6 +1130,7 @@ $script:discordDomains = @(
     "discord-attachments-uploads-prd.storage.googleapis.com", "tenor.com"
 )
 $script:spotifyDomains = @("spotify.com", "scdn.co", "spotifycdn.com")
+$script:robloxCdnDomains = @("rbxcdn.com")
 $script:discordVoiceCidrs = @(
     "104.29.0.0/16", "162.159.128.0/17", "66.22.192.0/18", "138.128.136.0/21",
     "34.0.192.0/18", "34.1.192.0/18", "34.88.0.0/16", "34.90.0.0/15",
@@ -3183,6 +3184,9 @@ function Get-ActiveTunPlan {
             }
         }
     }
+    foreach ($cdnDom in $script:robloxCdnDomains) {
+        if ($domains -notcontains $cdnDom) { $domains += $cdnDom }
+    }
     return [ordered]@{
         discord_on            = $discordOn
         serein_on             = $sereinOn
@@ -3191,10 +3195,11 @@ function Get-ActiveTunPlan {
         custom_discord_voice  = $anyDiscordVoice
         custom_telegram_cidrs = $anyTelegramCidrs
         custom_domains        = $customDomains
+        cdn_proxy_domains     = @($script:robloxCdnDomains)
         extra_cidrs           = $extraCidrs
         domains               = $domains
         procs                 = $tunProcs
-        need_singbox          = ($discordOn -or $sereinOn -or $telegramOn -or $anyDiscordVoice -or $anyTelegramCidrs -or ($customDomains.Count -gt 0) -or ($extraCidrs.Count -gt 0))
+        need_singbox          = ($discordOn -or $sereinOn -or $telegramOn -or $anyDiscordVoice -or $anyTelegramCidrs -or ($customDomains.Count -gt 0) -or ($extraCidrs.Count -gt 0) -or ($script:robloxCdnDomains.Count -gt 0))
     }
 }
 
@@ -3598,8 +3603,7 @@ function Build-XrayRoutingRules([string[]]$proxyTags, [string[]]$directTags, [bo
     if ($includeApiRule) {
         $rules += '{"ruleTag":"api-rule","type":"field","inboundTag":["api-in"],"outboundTag":"api"}'
     }
-    $rules += '{"type":"field","ip":["127.0.0.0/8","10.0.0.0/8","172.16.0.0/12","192.168.0.0/16","128.116.0.0/17"],"outboundTag":"direct"}'
-    $rules += '{"type":"field","domain":["domain:roblox.com","domain:rbxcdn.com","domain:robloxlabs.com","domain:rblx.co"],"outboundTag":"direct"}'
+    $rules += '{"type":"field","ip":["127.0.0.0/8","10.0.0.0/8","172.16.0.0/12","192.168.0.0/16"],"outboundTag":"direct"}'
     if ($directTags.Count -gt 0) {
         $rules += ('{{"type":"field","inboundTag":{0},"outboundTag":"direct"}}' -f (Format-JsonStringArray $directTags))
     }
@@ -3621,6 +3625,8 @@ function Build-XrayRoutingRules([string[]]$proxyTags, [string[]]$directTags, [bo
             $rules += ('{{"type":"field","inboundTag":{0},"domain":{1},"outboundTag":"proxy"}}' -f (Format-JsonStringArray $proxyTags), (Format-JsonStringArray $custProxy))
         }
     }
+    $rules += '{"type":"field","ip":["128.116.0.0/17"],"outboundTag":"direct"}'
+    $rules += '{"type":"field","domain":["domain:roblox.com","domain:robloxlabs.com","domain:rblx.co"],"outboundTag":"direct"}'
     if ([bool]$script:state.bypass_ru) {
         $ruDomains = @(
             "domain:ru", "domain:su", "domain:xn--p1ai", "domain:moscow", "domain:xn--80adxhks",
@@ -5205,6 +5211,9 @@ function Prepare-SingBoxRuntimeConfig($plan) {
         $routeRules += '{"process_name":["xray.exe","sing-box.exe"],"outbound":"direct"}'
         $routeRules += '{"port":53,"action":"hijack-dns"}'
         $routeRules += '{"port":[80,443],"action":"sniff"}'
+        if ($plan.cdn_proxy_domains -and $plan.cdn_proxy_domains.Count -gt 0) {
+            $routeRules += ('{{"domain_suffix":{0},"outbound":"proxy"}}' -f (Format-JsonStringArray $plan.cdn_proxy_domains))
+        }
         if ($plan.procs -and $plan.procs.Count -gt 0) {
             $routeRules += ('{{"process_name":{0},"outbound":"proxy"}}' -f (Format-JsonStringArray $plan.procs))
         }

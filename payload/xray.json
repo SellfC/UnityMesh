@@ -76,7 +76,6 @@
         "type": "field",
         "domain": [
           "domain:roblox.com",
-          "domain:rbxcdn.com",
           "domain:robloxlabs.com",
           "domain:rblx.co"
         ],
