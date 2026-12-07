@@ -2449,10 +2449,22 @@ function Scan-ExeForEcosystemDomains([string]$exePath) {
     return $null
 }
 
+function Test-IsJetBrainsIde([string]$exePath) {
+    if ([string]::IsNullOrWhiteSpace($exePath)) { return $false }
+    $leaf = [System.IO.Path]::GetFileName($exePath.Trim().Trim('"')).ToLowerInvariant()
+    return ($leaf -match '^(studio64|studio|idea64|idea|pycharm64|pycharm|webstorm64|webstorm|rider64|rider|clion64|clion|goland64|goland|phpstorm64|phpstorm|datagrip64|datagrip|rubymine64|rubymine)\.exe$')
+}
+
 function Resolve-CustomAppPreset([string]$exePath) {
     if ([string]::IsNullOrWhiteSpace($exePath)) { return $null }
     $leaf = [System.IO.Path]::GetFileName($exePath.Trim().Trim('"')).ToLowerInvariant()
     switch -Regex ($leaf) {
+        '^(studio64|studio)\.exe$' {
+            return @{ domains = "dl.google.com, dl-ssl.google.com, android.com, developer.android.com, services.gradle.org, plugins.gradle.org, repo.maven.apache.org, repo1.maven.org, jcenter.bintray.com, jitpack.io, jetbrains.com, jb.gg, jetbrains.ai, generativelanguage.googleapis.com, firebaseml.googleapis.com, androidstudio-pa.googleapis.com"; is_discord_fork = $false; is_telegram_fork = $false }
+        }
+        '^(idea64|idea|pycharm64|pycharm|webstorm64|webstorm|rider64|rider|clion64|clion|goland64|goland|phpstorm64|phpstorm|datagrip64|datagrip|rubymine64|rubymine)\.exe$' {
+            return @{ domains = "jetbrains.com, jb.gg, jetbrains.ai, api.jetbrains.ai, repo.maven.apache.org, services.gradle.org, plugins.gradle.org, github.com, api.github.com, raw.githubusercontent.com"; is_discord_fork = $false; is_telegram_fork = $false }
+        }
         '^(vesktop|equibop|legcord|armcord|dorion)\.exe$|discord|serein' {
             return @{ domains = ($script:discordDomains -join ", "); is_discord_fork = $true; is_telegram_fork = $false }
         }
@@ -2711,7 +2723,11 @@ function Apply-BrowserAutoConfig($app) {
             if ($app.mode -eq "chromium" -or (Test-IsChromiumApp ([string]$app.exe))) {
                 Update-BrowserShortcuts ([string]$app.exe) ([int]$app.port) $true
             } elseif ($app.mode -eq "proxy_env" -and [int]$app.port -gt 0 -and [int]$app.http_port -gt 0) {
-                Update-ProxyEnvShortcuts ([string]$app.exe) ([int]$app.port) ([int]$app.http_port) $true
+                if (Test-IsJetBrainsIde ([string]$app.exe)) {
+                    Update-ProxyEnvShortcuts ([string]$app.exe) 0 0 $false
+                } else {
+                    Update-ProxyEnvShortcuts ([string]$app.exe) ([int]$app.port) ([int]$app.http_port) $true
+                }
             }
         }
         return
@@ -5214,6 +5230,9 @@ function Prepare-SingBoxRuntimeConfig($plan) {
         if ($plan.cdn_proxy_domains -and $plan.cdn_proxy_domains.Count -gt 0) {
             $routeRules += ('{{"domain_suffix":{0},"outbound":"proxy"}}' -f (Format-JsonStringArray $plan.cdn_proxy_domains))
         }
+        if ($plan.custom_domains -and $plan.custom_domains.Count -gt 0) {
+            $routeRules += ('{{"domain_suffix":{0},"outbound":"proxy"}}' -f (Format-JsonStringArray $plan.custom_domains))
+        }
         if ($plan.procs -and $plan.procs.Count -gt 0) {
             $routeRules += ('{{"process_name":{0},"outbound":"proxy"}}' -f (Format-JsonStringArray $plan.procs))
         }
@@ -7566,7 +7585,9 @@ try {
     }
     $script:vpnStarting = $false
     Drain-PendingStatusRequests
-    Sync-InstalledBrowsers | Out-Null
+    if ((Sync-InstalledBrowsers) -and $script:vpnEnabled) {
+        Sync-SingBoxAndNrpt
+    }
 
     try { [UnityMeshNetWatcher]::Start() } catch {}
     $lastWatchdog = Get-Date

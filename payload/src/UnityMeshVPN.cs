@@ -9413,6 +9413,38 @@ namespace UnityMeshVPNApp
             });
         }
 
+        private static bool IsJetBrainsIdeExe(string exePath)
+        {
+            if (string.IsNullOrEmpty(exePath)) return false;
+            string leaf = System.IO.Path.GetFileName(exePath.Trim().Trim('"')).ToLowerInvariant();
+            switch (leaf)
+            {
+                case "studio64.exe":
+                case "studio.exe":
+                case "idea64.exe":
+                case "idea.exe":
+                case "pycharm64.exe":
+                case "pycharm.exe":
+                case "webstorm64.exe":
+                case "webstorm.exe":
+                case "rider64.exe":
+                case "rider.exe":
+                case "clion64.exe":
+                case "clion.exe":
+                case "goland64.exe":
+                case "goland.exe":
+                case "phpstorm64.exe":
+                case "phpstorm.exe":
+                case "datagrip64.exe":
+                case "datagrip.exe":
+                case "rubymine64.exe":
+                case "rubymine.exe":
+                    return true;
+                default:
+                    return false;
+            }
+        }
+
         private static void LaunchAppProcess(string exePath, string mode, int port, int httpPort)
         {
             ProcessStartInfo psi = new ProcessStartInfo();
@@ -9423,7 +9455,7 @@ namespace UnityMeshVPNApp
                 psi.WorkingDirectory = wd;
             }
 
-            if (mode == "proxy_env")
+            if (mode == "proxy_env" && !IsJetBrainsIdeExe(exePath))
             {
                 psi.UseShellExecute = false;
                 if (port > 0)
@@ -12572,7 +12604,7 @@ namespace UnityMeshVPNApp
                 }
                 psi.UseShellExecute = false;
 
-                if (proxyListening)
+                if (proxyListening && !IsJetBrainsIdeExe(targetExe))
                 {
                     if (socksPort > 0)
                     {
