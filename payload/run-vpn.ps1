@@ -3102,6 +3102,37 @@ function Parse-DomainInput($val) {
     return @(Parse-CleanDomains $joined)
 }
 
+function Get-AntigravityMcpDomains {
+    $res = @()
+    $blocked = @{
+        "localhost"                        = $true
+        "cloudcode-pa.googleapis.com"      = $true
+        "daily-cloudcode-pa.googleapis.com"= $true
+        "aicode.googleapis.com"            = $true
+        "googleapis.com"                   = $true
+        "google.com"                       = $true
+    }
+    try {
+        Get-ChildItem "C:\Users" -Directory -ErrorAction SilentlyContinue | ForEach-Object {
+            $mcpPath = Join-Path $_.FullName ".gemini\config\mcp_config.json"
+            if (-not (Test-Path -LiteralPath $mcpPath -PathType Leaf)) { return }
+            $raw = [System.IO.File]::ReadAllText($mcpPath, [System.Text.Encoding]::UTF8)
+            if ([string]::IsNullOrWhiteSpace($raw)) { return }
+            $urlMatches = [regex]::Matches($raw, 'https?://([a-zA-Z0-9.-]+)')
+            foreach ($m in $urlMatches) {
+                $cand = $m.Groups[1].Value
+                foreach ($d in @(Parse-CleanDomains $cand)) {
+                    if ($blocked.ContainsKey($d)) { continue }
+                    if ($d -match '^(127\.|10\.|192\.168\.|\d+\.\d+\.\d+\.\d+$)') { continue }
+                    if ($d -match '^172\.(1[6-9]|2\d|3[01])\.') { continue }
+                    if ($res -notcontains $d) { $res += $d }
+                }
+            }
+        }
+    } catch {}
+    return @($res)
+}
+
 function Get-ActiveTunPlan {
     $disc = Get-AppById "discord"
     $ser  = Get-AppById "serein"
@@ -3112,6 +3143,11 @@ function Get-ActiveTunPlan {
     $spotifyOn  = ($null -ne $spot -and [bool]$spot.enabled)
     $telegramOn = ($null -ne $tg -and [bool]$tg.enabled)
     $discordSuiteOn = ($discordOn -or $sereinOn)
+
+    $directSet = @{}
+    foreach ($dd in @(Parse-DomainInput $script:state.custom_direct_domains)) {
+        $directSet[$dd.ToLowerInvariant()] = $true
+    }
 
     $domains = @()
     $tunProcs = @()
@@ -3169,8 +3205,21 @@ function Get-ActiveTunPlan {
             } elseif ($appDoms.Count -eq 0 -and $preset -and $preset.domains) {
                 $appDoms = @(Parse-CleanDomains ([string]$preset.domains))
             }
+            $exeLeafLower = if (-not [string]::IsNullOrWhiteSpace([string]$a.exe)) { [System.IO.Path]::GetFileName(([string]$a.exe).Trim().Trim('"')).ToLowerInvariant() } else { "" }
+            if ($exeLeafLower -eq "antigravity.exe") {
+                foreach ($agProc in @("language_server.exe", "language_server_windows_x64.exe", "antigravity-tools.exe")) {
+                    if ($tunProcs -notcontains $agProc) { $tunProcs += $agProc }
+                }
+                foreach ($mcpDom in @(Get-AntigravityMcpDomains)) {
+                    if (-not $directSet.ContainsKey($mcpDom.ToLowerInvariant())) {
+                        if ($customDomains -notcontains $mcpDom) { $customDomains += $mcpDom }
+                        if ($domains -notcontains $mcpDom) { $domains += $mcpDom }
+                    }
+                }
+            }
             if ($appDoms.Count -gt 0) {
                 foreach ($d in $appDoms) {
+                    if ($directSet.ContainsKey($d.ToLowerInvariant())) { continue }
                     if ($customDomains -notcontains $d) { $customDomains += $d }
                     if ($domains -notcontains $d) { $domains += $d }
                     if ($d -eq "discord.com") { $appDiscordVoice = $true; $anyDiscordVoice = $true }
@@ -3198,6 +3247,12 @@ function Get-ActiveTunPlan {
                     }
                 }
             }
+        }
+    }
+    foreach ($cpd in @(Parse-DomainInput $script:state.custom_proxy_domains)) {
+        if (-not $directSet.ContainsKey($cpd.ToLowerInvariant())) {
+            if ($customDomains -notcontains $cpd) { $customDomains += $cpd }
+            if ($domains -notcontains $cpd) { $domains += $cpd }
         }
     }
     foreach ($cdnDom in $script:robloxCdnDomains) {
@@ -6989,7 +7044,7 @@ function Handle-ControlRequest($client) {
                     if (-not (Hot-UpdateXrayRouting)) {
                         Start-Xray $true | Out-Null
                     }
-                    Flush-SystemDnsCache
+                    Sync-SingBoxAndNrpt
                 }
                 Send-HttpResponse $client 200 "OK" (Get-StatusJson)
             }
