@@ -1212,6 +1212,7 @@ $script:state = [ordered]@{
     autostart_vpn         = $true
     discord_tun_enabled   = $true
     bypass_ru             = $true
+    full_vpn              = $false
     active_profile        = "xhttp-443"
     preferred_profile     = "auto"
     profile_epoch         = 2
@@ -1761,7 +1762,7 @@ function Save-State {
         $custProxyArr = if ($script:state.custom_proxy_domains) { [string[]]@($script:state.custom_proxy_domains) } else { [string[]]@() }
         $netProfJson = Format-JsonStringMap $script:state.network_profiles
         $profEpoch = if ($script:state.profile_epoch) { [int]$script:state.profile_epoch } else { 2 }
-        $json = '{{"autostart_vpn":{0},"discord_tun_enabled":{1},"bypass_ru":{2},"active_profile":"{3}","preferred_profile":"{4}","profile_epoch":{10},"apps":{5},"ignored_exes":{6},"custom_direct_domains":{7},"custom_proxy_domains":{8},"network_profiles":{9}}}' -f `
+        $json = '{{"autostart_vpn":{0},"discord_tun_enabled":{1},"bypass_ru":{2},"full_vpn":{11},"active_profile":"{3}","preferred_profile":"{4}","profile_epoch":{10},"apps":{5},"ignored_exes":{6},"custom_direct_domains":{7},"custom_proxy_domains":{8},"network_profiles":{9}}}' -f `
             (& $b ([bool]$script:state.autostart_vpn)),
             (& $b ([bool]$script:state.discord_tun_enabled)),
             (& $b ([bool]$script:state.bypass_ru)),
@@ -1772,7 +1773,8 @@ function Save-State {
             (Format-JsonStringArray $custDirectArr),
             (Format-JsonStringArray $custProxyArr),
             $netProfJson,
-            $profEpoch
+            $profEpoch,
+            (& $b ([bool]$script:state.full_vpn))
         [System.IO.File]::WriteAllText($statePath, $json, $utf8NoBom)
     } catch {
         Write-DaemonLog "ERROR: Failed to save state.json: $_"
@@ -2001,6 +2003,7 @@ function Load-State {
     $needsSave = $false
     $discFlag = $true
     $script:state.bypass_ru = $true
+    $script:state.full_vpn = $false
     $script:state.active_profile = "xhttp-443"
     $script:state.preferred_profile = "auto"
     $script:state.profile_epoch = 2
@@ -2021,6 +2024,9 @@ function Load-State {
                 $script:state.bypass_ru = [bool]$obj.bypass_ru
             } else {
                 $needsSave = $true
+            }
+            if ($null -ne $obj.full_vpn) {
+                $script:state.full_vpn = [bool]$obj.full_vpn
             }
             $loadedEpoch = if ($null -ne $obj.profile_epoch) { [int]$obj.profile_epoch } else { 0 }
             $migratingEpoch = ($loadedEpoch -lt 2)
@@ -3258,11 +3264,13 @@ function Get-ActiveTunPlan {
     foreach ($cdnDom in $script:robloxCdnDomains) {
         if ($domains -notcontains $cdnDom) { $domains += $cdnDom }
     }
+    $fullVpnOn = [bool]$script:state.full_vpn
     return [ordered]@{
         discord_on            = $discordOn
         serein_on             = $sereinOn
         spotify_on            = $spotifyOn
         telegram_on           = $telegramOn
+        full_vpn              = $fullVpnOn
         custom_discord_voice  = $anyDiscordVoice
         custom_telegram_cidrs = $anyTelegramCidrs
         custom_domains        = $customDomains
@@ -3270,7 +3278,7 @@ function Get-ActiveTunPlan {
         extra_cidrs           = $extraCidrs
         domains               = $domains
         procs                 = $tunProcs
-        need_singbox          = ($discordOn -or $sereinOn -or $telegramOn -or $anyDiscordVoice -or $anyTelegramCidrs -or ($customDomains.Count -gt 0) -or ($extraCidrs.Count -gt 0) -or ($script:robloxCdnDomains.Count -gt 0))
+        need_singbox          = ($fullVpnOn -or $discordOn -or $sereinOn -or $telegramOn -or $anyDiscordVoice -or $anyTelegramCidrs -or ($customDomains.Count -gt 0) -or ($extraCidrs.Count -gt 0) -or ($script:robloxCdnDomains.Count -gt 0))
     }
 }
 
@@ -3472,21 +3480,29 @@ function Refresh-NetCache([switch]$Force) {
     $script:cachedTunUp  = ($null -ne $tunIf)
     $script:cachedTunMet = if ($script:cachedTunUp) { [int]$tunIf.InterfaceMetric } else { 0 }
 
-    $defRoute = Get-NetRoute -DestinationPrefix "0.0.0.0/0" -AddressFamily IPv4 -ErrorAction SilentlyContinue |
-        Sort-Object { [int]$_.RouteMetric + [int]$_.InterfaceMetric } |
-        Select-Object -First 1
+    $allDefRoutes = @(Get-NetRoute -DestinationPrefix "0.0.0.0/0" -AddressFamily IPv4 -ErrorAction SilentlyContinue |
+        Sort-Object { [int]$_.RouteMetric + [int]$_.InterfaceMetric })
+    $defRoute = $allDefRoutes | Select-Object -First 1
     $script:cachedDefIface = if ($defRoute) { [string]$defRoute.InterfaceAlias } else { "" }
 
-    if ($defRoute) {
-        $dnsObj = Get-DnsClientServerAddress -InterfaceIndex $defRoute.InterfaceIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue
+    $physRoute = $allDefRoutes | Where-Object { $_.InterfaceAlias -notmatch '(?i)(unitymesh|wintun|wireguard|happ|tap|loopback)' } | Select-Object -First 1
+    if ($null -eq $physRoute) { $physRoute = $defRoute }
+    if ($physRoute) {
+        $dnsObj = Get-DnsClientServerAddress -InterfaceIndex $physRoute.InterfaceIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue
         $cand = $null
         if ($dnsObj -and $dnsObj.ServerAddresses -and $dnsObj.ServerAddresses.Count -gt 0) {
             $cand = $dnsObj.ServerAddresses | Where-Object { $_ -notmatch '^(127\.|172\.20\.0\.)' } | Select-Object -First 1
         }
-        if ($cand) {
+        if ($cand -and ($cand -notmatch '^(127\.|172\.20\.0\.)')) {
             $script:cachedLocalDns = $cand
-        } elseif ($defRoute.NextHop -and $defRoute.NextHop -ne "0.0.0.0") {
-            $script:cachedLocalDns = $defRoute.NextHop
+        } elseif ($physRoute.NextHop -and $physRoute.NextHop -ne "0.0.0.0" -and ($physRoute.NextHop -notmatch '^(127\.|172\.20\.0\.)')) {
+            $script:cachedLocalDns = $physRoute.NextHop
+        }
+    }
+    if (-not $script:cachedLocalDns -or ($script:cachedLocalDns -match '^(127\.|172\.20\.0\.)')) {
+        $fpFallback = Get-NetFingerprint
+        if ($fpFallback.has_net -and $fpFallback.dns -and ($fpFallback.dns -notmatch '^(127\.|172\.20\.0\.)')) {
+            $script:cachedLocalDns = $fpFallback.dns
         }
     }
 
@@ -3696,8 +3712,10 @@ function Build-XrayRoutingRules([string[]]$proxyTags, [string[]]$directTags, [bo
             $rules += ('{{"type":"field","inboundTag":{0},"domain":{1},"outboundTag":"proxy"}}' -f (Format-JsonStringArray $proxyTags), (Format-JsonStringArray $custProxy))
         }
     }
-    $rules += '{"type":"field","ip":["128.116.0.0/17"],"outboundTag":"direct"}'
-    $rules += '{"type":"field","domain":["domain:roblox.com","domain:robloxlabs.com","domain:rblx.co"],"outboundTag":"direct"}'
+    if (-not [bool]$script:state.full_vpn) {
+        $rules += '{"type":"field","ip":["128.116.0.0/17"],"outboundTag":"direct"}'
+        $rules += '{"type":"field","domain":["domain:roblox.com","domain:robloxlabs.com","domain:rblx.co"],"outboundTag":"direct"}'
+    }
     if ([bool]$script:state.bypass_ru) {
         $ruDomains = @(
             "domain:ru", "domain:su", "domain:xn--p1ai", "domain:moscow", "domain:xn--80adxhks",
@@ -5236,8 +5254,92 @@ function Resolve-Ipv4UdpDirect([string]$name, [string]$server, [int]$timeoutMs =
 function Prepare-SingBoxRuntimeConfig($plan) {
     Refresh-NetCache -Force
     try {
-        $dnsIp = if ($script:cachedLocalDns -match '^\d{1,3}(\.\d{1,3}){3}$') { $script:cachedLocalDns } else { "1.1.1.1" }
+        $dnsIp = if ($script:cachedLocalDns -match '^\d{1,3}(\.\d{1,3}){3}$' -and ($script:cachedLocalDns -notmatch '^(127\.|172\.20\.0\.)')) { $script:cachedLocalDns } else { "1.1.1.1" }
         $script:activeSingBoxLocalDns = $dnsIp
+        $cacheDbPath = Escape-JsonAscii (Join-Path $logDir "sing-box-cache.db")
+
+        if ([bool]$plan.full_vpn) {
+            $excludeAddrs = New-Object System.Collections.Generic.List[string]
+            foreach ($baseEx in @(
+                "127.0.0.0/8",
+                "10.0.0.0/8",
+                "172.16.0.0/12",
+                "192.168.0.0/16",
+                "169.254.0.0/16",
+                "224.0.0.0/4",
+                "255.255.255.255/32",
+                "::1/128",
+                "fc00::/7",
+                "fe80::/10",
+                "ff00::/8",
+                "77.232.143.169/32"
+            )) {
+                if (-not $excludeAddrs.Contains($baseEx)) { $excludeAddrs.Add($baseEx) }
+            }
+            if ($dnsIp -match '^\d{1,3}(\.\d{1,3}){3}$') {
+                $dnsCidr = "$dnsIp/32"
+                if (-not $excludeAddrs.Contains($dnsCidr)) { $excludeAddrs.Add($dnsCidr) }
+            }
+
+            $srvHosts = New-Object System.Collections.Generic.List[string]
+            $curProf = $null
+            try { $curProf = Get-ActiveProfile } catch {}
+            foreach ($candHost in @([string]$script:vpnServerHost, $(if ($curProf -and $curProf.host) { [string]$curProf.host } else { "" }), [string]$script:nativeServerHost)) {
+                $ch = $candHost.Trim()
+                if (-not [string]::IsNullOrWhiteSpace($ch) -and (-not $srvHosts.Contains($ch))) {
+                    $srvHosts.Add($ch)
+                }
+            }
+            foreach ($sh in $srvHosts) {
+                if ($sh -match '^\d{1,3}(\.\d{1,3}){3}$') {
+                    if ($sh -notmatch '^(127\.|198\.18\.|172\.20\.0\.)') {
+                        $scidr = "$sh/32"
+                        if (-not $excludeAddrs.Contains($scidr)) { $excludeAddrs.Add($scidr) }
+                    }
+                } else {
+                    $resolvedSrv = @()
+                    try { $resolvedSrv = @(Resolve-Ipv4UdpDirect $sh $dnsIp 1500) } catch {}
+                    if ($resolvedSrv.Count -eq 0) {
+                        try {
+                            $resolvedSrv = @([System.Net.Dns]::GetHostAddresses($sh) | Where-Object { $_.AddressFamily -eq [System.Net.Sockets.AddressFamily]::InterNetwork } | ForEach-Object { $_.IPAddressToString })
+                        } catch {}
+                    }
+                    foreach ($rip in $resolvedSrv) {
+                        if ($rip -match '^\d{1,3}(\.\d{1,3}){3}$' -and ($rip -notmatch '^(127\.|198\.18\.|172\.20\.0\.)')) {
+                            $rcidr = "$rip/32"
+                            if (-not $excludeAddrs.Contains($rcidr)) { $excludeAddrs.Add($rcidr) }
+                        }
+                    }
+                }
+            }
+            $excludeAddrsJson = Format-JsonStringArray $excludeAddrs.ToArray()
+
+            $fullRouteRules = @(
+                '{"process_name":["xray.exe","sing-box.exe","UnityMeshService.exe"],"outbound":"direct"}',
+                '{"port":53,"action":"hijack-dns"}',
+                '{"ip_is_private":true,"outbound":"direct"}',
+                '{"port":[80,443],"action":"sniff"}'
+            )
+
+            $fullDnsRules = @(
+                '{"query_type":["AAAA","HTTPS","SVCB"],"action":"predefined","rcode":"NOERROR"}'
+            )
+            if ([bool]$script:state.bypass_ru) {
+                $fullDnsRules += '{"domain_suffix":[".ru",".su",".xn--p1ai"],"server":"dns-local"}'
+            }
+
+            $json = '{{"log":{{"level":"warn","timestamp":true}},"experimental":{{"cache_file":{{"enabled":true,"path":"{4}","store_fakeip":false}}}},"dns":{{"servers":[{{"tag":"dns-remote","type":"https","server":"1.1.1.1","server_port":443,"path":"/dns-query","detour":"proxy"}},{{"tag":"dns-local","type":"udp","server":"{0}","server_port":53}}],"rules":[{1}],"final":"dns-remote","independent_cache":true}},"inbounds":[{{"type":"tun","tag":"tun-in","interface_name":"unitymesh-discord","address":["172.20.0.1/30","fdfe:dcba:9876::1/126"],"mtu":1400,"auto_route":true,"strict_route":false,"endpoint_independent_nat":true,"udp_timeout":"5m","route_address":["0.0.0.0/1","128.0.0.0/1","::/1","8000::/1"],"route_exclude_address":{2},"stack":"system"}}],"outbounds":[{{"type":"socks","tag":"proxy","server":"127.0.0.1","server_port":10812}},{{"type":"direct","tag":"direct"}}],"route":{{"auto_detect_interface":true,"default_domain_resolver":"dns-local","final":"proxy","rules":[{3}]}}}}' -f `
+                (Escape-JsonAscii $dnsIp),
+                ($fullDnsRules -join ","),
+                $excludeAddrsJson,
+                ($fullRouteRules -join ","),
+                $cacheDbPath
+
+            [System.IO.File]::WriteAllText($sbRuntimeCfg, $json, $utf8NoBom)
+            Write-DaemonLog "Prepared sing-box runtime config (mode=full_vpn, dns-local=$dnsIp, excludes=$($excludeAddrs.Count), bypass_ru=$([bool]$script:state.bypass_ru))"
+            return $sbRuntimeCfg
+        }
+
         $domJson = Format-JsonStringArray $plan.domains
 
         $routeAddrs = @("172.20.0.2/32", "198.18.0.0/15")
@@ -5386,11 +5488,17 @@ function Test-SocksListening {
     return (Test-PortListening 20808)
 }
 
-function Add-DiscordNrpt([string[]]$domains) {
+function Add-DiscordNrpt([string[]]$domains, [switch]$GlobalRoot) {
     try {
         $existing = Get-DnsClientNrptRule -ErrorAction SilentlyContinue | Where-Object { $_.Comment -eq "UnityMeshDiscord" }
         if ($existing) {
             $existing | Remove-DnsClientNrptRule -Force -ErrorAction SilentlyContinue
+        }
+        if ($GlobalRoot) {
+            Add-DnsClientNrptRule -Namespace @(".") -NameServers "172.20.0.2" -Comment "UnityMeshDiscord" -DisplayName "UnityMeshFullVpn" -ErrorAction Stop | Out-Null
+            $script:cachedNrpt = $true
+            Write-DaemonLog "NRPT root rule enabled ('.' -> 172.20.0.2)"
+            return
         }
         if (-not $domains -or $domains.Count -eq 0) {
             $script:cachedNrpt = $false
@@ -5757,7 +5865,11 @@ function Step-HealthProbe {
             if ($found) {
                 $script:failoverStreak = 0
                 Start-Xray $true | Out-Null
-                Flush-SystemDnsCache
+                if ([bool]$script:state.full_vpn) {
+                    Sync-SingBoxAndNrpt
+                } else {
+                    Flush-SystemDnsCache
+                }
             } else {
                 $script:failoverStreak++
                 $nextRetrySec = [Math]::Min(30, 8 * $script:failoverStreak)
@@ -5771,23 +5883,35 @@ function Step-HealthProbe {
 }
 
 function Enforce-DiscordTunClean {
+    $isFull = [bool]$script:state.full_vpn
     $iface = Get-NetIPInterface -InterfaceAlias "unitymesh-discord" -AddressFamily IPv4 -ErrorAction SilentlyContinue
     if ($iface) {
         $dns = Get-DnsClientServerAddress -InterfaceAlias "unitymesh-discord" -AddressFamily IPv4 -ErrorAction SilentlyContinue
         $hasDns = ($null -ne $dns -and $null -ne $dns.ServerAddresses -and $dns.ServerAddresses.Count -gt 0)
-        if ($iface.InterfaceMetric -ne 500) {
-            Set-NetIPInterface -InterfaceAlias "unitymesh-discord" -AddressFamily IPv4 -InterfaceMetric 500 -ErrorAction SilentlyContinue
-        }
-        if ($hasDns) {
-            Set-DnsClientServerAddress -InterfaceAlias "unitymesh-discord" -ResetServerAddresses -ErrorAction SilentlyContinue
+        if ($isFull) {
+            if ($iface.InterfaceMetric -ne 5) {
+                Set-NetIPInterface -InterfaceAlias "unitymesh-discord" -AddressFamily IPv4 -InterfaceMetric 5 -ErrorAction SilentlyContinue
+            }
+            $hasFullDns = ($hasDns -and ($dns.ServerAddresses -contains "172.20.0.2") -and $dns.ServerAddresses.Count -eq 1)
+            if (-not $hasFullDns) {
+                Set-DnsClientServerAddress -InterfaceAlias "unitymesh-discord" -ServerAddresses "172.20.0.2" -ErrorAction SilentlyContinue
+            }
+        } else {
+            if ($iface.InterfaceMetric -ne 500) {
+                Set-NetIPInterface -InterfaceAlias "unitymesh-discord" -AddressFamily IPv4 -InterfaceMetric 500 -ErrorAction SilentlyContinue
+            }
+            if ($hasDns) {
+                Set-DnsClientServerAddress -InterfaceAlias "unitymesh-discord" -ResetServerAddresses -ErrorAction SilentlyContinue
+            }
         }
     }
     $iface6 = Get-NetIPInterface -InterfaceAlias "unitymesh-discord" -AddressFamily IPv6 -ErrorAction SilentlyContinue
     if ($iface6) {
         $dns6 = Get-DnsClientServerAddress -InterfaceAlias "unitymesh-discord" -AddressFamily IPv6 -ErrorAction SilentlyContinue
         $hasDns6 = ($null -ne $dns6 -and $null -ne $dns6.ServerAddresses -and $dns6.ServerAddresses.Count -gt 0)
-        if ($iface6.InterfaceMetric -ne 500) {
-            Set-NetIPInterface -InterfaceAlias "unitymesh-discord" -AddressFamily IPv6 -InterfaceMetric 500 -ErrorAction SilentlyContinue
+        $targetMet6 = if ($isFull) { 5 } else { 500 }
+        if ($iface6.InterfaceMetric -ne $targetMet6) {
+            Set-NetIPInterface -InterfaceAlias "unitymesh-discord" -AddressFamily IPv6 -InterfaceMetric $targetMet6 -ErrorAction SilentlyContinue
         }
         if ($hasDns6) {
             Set-DnsClientServerAddress -InterfaceAlias "unitymesh-discord" -ResetServerAddresses -ErrorAction SilentlyContinue
@@ -5796,14 +5920,21 @@ function Enforce-DiscordTunClean {
 }
 
 function Configure-DiscordTun {
+    $isFull = [bool]$script:state.full_vpn
     $deadline = (Get-Date).AddSeconds(15)
     $configured = $false
     while ((Get-Date) -lt $deadline) {
         $iface = Get-NetIPInterface -InterfaceAlias "unitymesh-discord" -AddressFamily IPv4 -ErrorAction SilentlyContinue
         if ($iface) {
-            Set-NetIPInterface -InterfaceAlias "unitymesh-discord" -AddressFamily IPv4 -InterfaceMetric 500 -ErrorAction SilentlyContinue
-            Set-NetIPInterface -InterfaceAlias "unitymesh-discord" -AddressFamily IPv6 -InterfaceMetric 500 -ErrorAction SilentlyContinue
-            Set-DnsClientServerAddress -InterfaceAlias "unitymesh-discord" -ResetServerAddresses -ErrorAction SilentlyContinue
+            if ($isFull) {
+                Set-NetIPInterface -InterfaceAlias "unitymesh-discord" -AddressFamily IPv4 -InterfaceMetric 5 -ErrorAction SilentlyContinue
+                Set-NetIPInterface -InterfaceAlias "unitymesh-discord" -AddressFamily IPv6 -InterfaceMetric 5 -ErrorAction SilentlyContinue
+                Set-DnsClientServerAddress -InterfaceAlias "unitymesh-discord" -ServerAddresses "172.20.0.2" -ErrorAction SilentlyContinue
+            } else {
+                Set-NetIPInterface -InterfaceAlias "unitymesh-discord" -AddressFamily IPv4 -InterfaceMetric 500 -ErrorAction SilentlyContinue
+                Set-NetIPInterface -InterfaceAlias "unitymesh-discord" -AddressFamily IPv6 -InterfaceMetric 500 -ErrorAction SilentlyContinue
+                Set-DnsClientServerAddress -InterfaceAlias "unitymesh-discord" -ResetServerAddresses -ErrorAction SilentlyContinue
+            }
             $configured = $true
             break
         }
@@ -5875,7 +6006,11 @@ function Sync-SingBoxAndNrpt {
     }
     $plan = Get-ActiveTunPlan
     if ($plan.need_singbox) {
-        Add-DiscordNrpt $plan.domains
+        if ($plan.full_vpn) {
+            Add-DiscordNrpt @() -GlobalRoot
+        } else {
+            Add-DiscordNrpt $plan.domains
+        }
         Start-SingBox $plan | Out-Null
     } else {
         Stop-SingBox
@@ -5930,7 +6065,11 @@ function Enable-Vpn {
     Start-Xray $true | Out-Null
     Drain-PendingStatusRequests
     if ($plan.need_singbox) {
-        Add-DiscordNrpt $plan.domains
+        if ($plan.full_vpn) {
+            Add-DiscordNrpt @() -GlobalRoot
+        } else {
+            Add-DiscordNrpt $plan.domains
+        }
         Start-SingBox $plan | Out-Null
     } else {
         Stop-SingBox
@@ -6012,7 +6151,7 @@ function Step-WakeRecovery {
         Start-Xray $true | Out-Null
         $script:lastHealthProbeAt = (Get-Date).AddSeconds(-($script:healthIntervalSec - 3))
         if ($plan.need_singbox) {
-            if (-not $script:cachedTunUp -or $null -eq $script:sbProc -or $script:sbProc.HasExited -or ($script:cachedLocalDns -and $script:cachedLocalDns -ne $script:activeSingBoxLocalDns)) {
+            if ($plan.full_vpn -or -not $script:cachedTunUp -or $null -eq $script:sbProc -or $script:sbProc.HasExited -or ($script:cachedLocalDns -and $script:cachedLocalDns -ne $script:activeSingBoxLocalDns)) {
                 Sync-SingBoxAndNrpt
             } else {
                 Enforce-DiscordTunClean
@@ -6090,7 +6229,7 @@ function Invoke-NetChangeRecovery([string]$reason, $fp) {
             $script:lastHealthProbeAt = (Get-Date).AddSeconds(-($script:healthIntervalSec - 3))
         }
         if ($plan.need_singbox) {
-            if (-not $script:cachedTunUp -or $null -eq $script:sbProc -or $script:sbProc.HasExited -or ($script:cachedLocalDns -and $script:cachedLocalDns -ne $script:activeSingBoxLocalDns)) {
+            if ($plan.full_vpn -or -not $script:cachedTunUp -or $null -eq $script:sbProc -or $script:sbProc.HasExited -or ($script:cachedLocalDns -and $script:cachedLocalDns -ne $script:activeSingBoxLocalDns)) {
                 Sync-SingBoxAndNrpt
             } else {
                 Enforce-DiscordTunClean
@@ -6693,7 +6832,7 @@ function Get-StatusJson {
     }
     $subsCnt = [int]$script:subscriptions.Count
     $b = { param([bool]$v) if ($v) { "true" } else { "false" } }
-    return ('{{"vpn_enabled":{0},"discord_tun_enabled":{1},"autostart_vpn":{2},"bypass_ru":{3},"xray_running":{4},"xray_mode":"{5}","singbox_running":{6},"socks_listening":{7},"tun_up":{8},"tun_metric":{9},"default_route_iface":"{10}","nrpt_active":{11},"uptime_sec":{12},"active_profile":"{13}","active_profile_label":"{14}","active_port":{15},"preferred_profile":"{16}","latency_ms":{17},"custom_direct_domains":{18},"custom_proxy_domains":{19},"apps":{20},"server_host":"{21}","starting":{22},"subscriptions_count":{23}}}' -f `
+    return ('{{"vpn_enabled":{0},"discord_tun_enabled":{1},"autostart_vpn":{2},"bypass_ru":{3},"full_vpn":{24},"xray_running":{4},"xray_mode":"{5}","singbox_running":{6},"socks_listening":{7},"tun_up":{8},"tun_metric":{9},"default_route_iface":"{10}","nrpt_active":{11},"uptime_sec":{12},"active_profile":"{13}","active_profile_label":"{14}","active_port":{15},"preferred_profile":"{16}","latency_ms":{17},"custom_direct_domains":{18},"custom_proxy_domains":{19},"apps":{20},"server_host":"{21}","starting":{22},"subscriptions_count":{23}}}' -f `
         (& $b $script:vpnEnabled),
         (& $b $discEnabled),
         (& $b $script:state.autostart_vpn),
@@ -6717,7 +6856,8 @@ function Get-StatusJson {
         (Format-AppsJson $script:state.apps),
         (Escape-JsonAscii $srvHost),
         (& $b $script:vpnStarting),
-        $subsCnt)
+        $subsCnt,
+        (& $b ([bool]$script:state.full_vpn)))
 }
 
 function Send-HttpResponse($client, [int]$statusCode, [string]$statusText, [string]$jsonBody) {
@@ -6891,8 +7031,12 @@ function Handle-ControlRequest($client) {
                     Refresh-NetCache -Force
                     $tunUp = ($null -ne (Get-NetIPInterface -InterfaceAlias "unitymesh-discord" -AddressFamily IPv4 -ErrorAction SilentlyContinue))
                     $dnsChanged = ($script:cachedLocalDns -and $script:activeSingBoxLocalDns -and ($script:cachedLocalDns -ne $script:activeSingBoxLocalDns))
-                    if (-not $script:vpnEnabled -or -not $tunUp -or $null -eq $script:sbProc -or $script:sbProc.HasExited -or $dnsChanged) {
-                        Add-DiscordNrpt $plan.domains
+                    if (-not $script:vpnEnabled -or $plan.full_vpn -or -not $tunUp -or $null -eq $script:sbProc -or $script:sbProc.HasExited -or $dnsChanged) {
+                        if ($plan.full_vpn) {
+                            Add-DiscordNrpt @() -GlobalRoot
+                        } else {
+                            Add-DiscordNrpt $plan.domains
+                        }
                         Start-SingBox $plan | Out-Null
                     } else {
                         Enforce-DiscordTunClean
@@ -6984,7 +7128,11 @@ function Handle-ControlRequest($client) {
                     $script:failoverStreak = 0
                     $script:highRttStreak = 0
                     Start-Xray $true | Out-Null
-                    Flush-SystemDnsCache
+                    if ([bool]$script:state.full_vpn) {
+                        Sync-SingBoxAndNrpt
+                    } else {
+                        Flush-SystemDnsCache
+                    }
                 }
                 Send-HttpResponse $client 200 "OK" (Get-StatusJson)
             }
@@ -7006,7 +7154,11 @@ function Handle-ControlRequest($client) {
                     if (-not (Hot-UpdateXrayRouting)) {
                         Start-Xray $true | Out-Null
                     }
-                    Flush-SystemDnsCache
+                    if ([bool]$script:state.full_vpn) {
+                        Sync-SingBoxAndNrpt
+                    } else {
+                        Flush-SystemDnsCache
+                    }
                 }
                 Send-HttpResponse $client 200 "OK" (Get-StatusJson)
             }
@@ -7018,7 +7170,35 @@ function Handle-ControlRequest($client) {
                     if (-not (Hot-UpdateXrayRouting)) {
                         Start-Xray $true | Out-Null
                     }
-                    Flush-SystemDnsCache
+                    if ([bool]$script:state.full_vpn) {
+                        Sync-SingBoxAndNrpt
+                    } else {
+                        Flush-SystemDnsCache
+                    }
+                }
+                Send-HttpResponse $client 200 "OK" (Get-StatusJson)
+            }
+            "POST /config/full_vpn/on" {
+                $script:state.full_vpn = $true
+                Save-State
+                Write-DaemonLog "Full VPN mode enabled"
+                if ($script:vpnEnabled) {
+                    if (-not (Hot-UpdateXrayRouting)) {
+                        Start-Xray $true | Out-Null
+                    }
+                    Sync-SingBoxAndNrpt
+                }
+                Send-HttpResponse $client 200 "OK" (Get-StatusJson)
+            }
+            "POST /config/full_vpn/off" {
+                $script:state.full_vpn = $false
+                Save-State
+                Write-DaemonLog "Full VPN mode disabled"
+                if ($script:vpnEnabled) {
+                    if (-not (Hot-UpdateXrayRouting)) {
+                        Start-Xray $true | Out-Null
+                    }
+                    Sync-SingBoxAndNrpt
                 }
                 Send-HttpResponse $client 200 "OK" (Get-StatusJson)
             }

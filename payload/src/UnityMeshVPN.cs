@@ -62,6 +62,7 @@ namespace UnityMeshVPNApp
         public bool DiscordTunEnabled;
         public bool AutostartVpn;
         public bool BypassRu = true;
+        public bool FullVpn = false;
         public bool XrayRunning;
         public string XrayMode;
         public bool SingboxRunning;
@@ -3420,6 +3421,7 @@ namespace UnityMeshVPNApp
 
         private Border _gamesBadge;
         private TextBlock _gamesBadgeText;
+        private TextBlock _gamesLbl;
         private TextBlock _appsCountText;
         private WpfButton _rescanBrowsersBtn;
         private WpfButton _addAppBtn;
@@ -3431,6 +3433,7 @@ namespace UnityMeshVPNApp
         private WpfButton _subsBtn;
         private TextBlock _subsBtnText;
         private List<SubscriptionItem> _cachedSubs = new List<SubscriptionItem>();
+        private WpfCheckBox _swFullVpn;
         private WpfCheckBox _swBypassRu;
         private WpfCheckBox _swAutostart;
         private WpfCheckBox _swMinToTray;
@@ -3451,6 +3454,7 @@ namespace UnityMeshVPNApp
         private WinForms.ToolStripMenuItem _trayToggleItem;
         private WinForms.ToolStripMenuItem _trayReconnectItem;
         private WinForms.ToolStripMenuItem _trayChannelMenu;
+        private WinForms.ToolStripMenuItem _trayFullVpnItem;
         private WinForms.ToolStripMenuItem _trayBypassRuItem;
         private Dictionary<string, WinForms.ToolStripMenuItem> _trayChannelItems = new Dictionary<string, WinForms.ToolStripMenuItem>();
         private Dictionary<string, int> _profilePings = new Dictionary<string, int>();
@@ -3474,6 +3478,7 @@ namespace UnityMeshVPNApp
         private volatile bool _exiting;
         private volatile bool _actionInFlight;
         private volatile bool _autostartInFlight;
+        private volatile bool _fullVpnInFlight;
         private volatile bool _bypassRuInFlight;
         private volatile bool _pollInFlight;
         private int _consecutiveOfflinePolls;
@@ -6269,7 +6274,7 @@ namespace UnityMeshVPNApp
             ApplyMatteScrollBarStyle(this);
             this.Title = "UnityMesh VPN";
             this.Width = 396;
-            this.Height = 602;
+            this.Height = 636;
             this.SizeToContent = SizeToContent.Manual;
             this.ResizeMode = ResizeMode.CanMinimize;
             this.WindowStyle = WindowStyle.None;
@@ -7373,6 +7378,33 @@ namespace UnityMeshVPNApp
             homeBody.Children.Add(homeHair2);
 
             // C. Flat Routing Rows
+            Grid fullVpnRow = new Grid();
+            fullVpnRow.Margin = new Thickness(0, 7, 0, 7);
+            fullVpnRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            fullVpnRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            TextBlock fullVpnLbl = new TextBlock();
+            fullVpnLbl.Text = "Полный VPN (все приложения)";
+            fullVpnLbl.Foreground = BrushFromHex("#DEDAD2");
+            fullVpnLbl.FontSize = 11.8;
+            fullVpnLbl.VerticalAlignment = VerticalAlignment.Center;
+            fullVpnLbl.ToolTip = "Весь трафик Windows, игр и программ через VPN (локальная сеть, localhost и AI Unlocker остаются напрямую)";
+            Grid.SetColumn(fullVpnLbl, 0);
+
+            _swFullVpn = new WpfCheckBox();
+            _swFullVpn.Template = _switchTemplate;
+            _swFullVpn.VerticalAlignment = VerticalAlignment.Center;
+            Grid.SetColumn(_swFullVpn, 1);
+
+            fullVpnRow.Children.Add(fullVpnLbl);
+            fullVpnRow.Children.Add(_swFullVpn);
+            homeBody.Children.Add(fullVpnRow);
+
+            Border homeHair2b = new Border();
+            homeHair2b.Height = 1;
+            homeHair2b.Background = BrushFromHex("#23262B");
+            homeBody.Children.Add(homeHair2b);
+
             Grid bypassRow = new Grid();
             bypassRow.Margin = new Thickness(0, 7, 0, 7);
             bypassRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
@@ -7405,13 +7437,13 @@ namespace UnityMeshVPNApp
             gamesRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
             gamesRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
-            TextBlock gamesLbl = new TextBlock();
-            gamesLbl.Text = "Игры напрямую";
-            gamesLbl.Foreground = BrushFromHex("#8E9299");
-            gamesLbl.FontSize = 11.4;
-            gamesLbl.VerticalAlignment = VerticalAlignment.Center;
-            gamesLbl.ToolTip = "Весь игровой UDP/TCP трафик (Fortnite, CS2, Roblox) идёт напрямую в обход VPN";
-            Grid.SetColumn(gamesLbl, 0);
+            _gamesLbl = new TextBlock();
+            _gamesLbl.Text = "Игры напрямую";
+            _gamesLbl.Foreground = BrushFromHex("#8E9299");
+            _gamesLbl.FontSize = 11.4;
+            _gamesLbl.VerticalAlignment = VerticalAlignment.Center;
+            _gamesLbl.ToolTip = "В сплит-режиме игры идут напрямую; в «Полном VPN» весь трафик идёт через туннель";
+            Grid.SetColumn(_gamesLbl, 0);
 
             _gamesBadge = new Border();
             _gamesBadge.Background = BrushFromHex("#202327");
@@ -7426,7 +7458,7 @@ namespace UnityMeshVPNApp
             _gamesBadge.Child = _gamesBadgeText;
             Grid.SetColumn(_gamesBadge, 1);
 
-            gamesRow.Children.Add(gamesLbl);
+            gamesRow.Children.Add(_gamesLbl);
             gamesRow.Children.Add(_gamesBadge);
             homeBody.Children.Add(gamesRow);
 
@@ -7875,12 +7907,15 @@ namespace UnityMeshVPNApp
 
             _cachedRegAutostart = IsRegistryAutostartEnabled();
             _updatingUi = true;
+            _swFullVpn.IsChecked = false;
             _swBypassRu.IsChecked = true;
             _swAutostart.IsChecked = _cachedRegAutostart;
             _swMinToTray.IsChecked = _minimizeToTray;
             _swHotkey.IsChecked = _hotkeyEnabled;
             _updatingUi = false;
 
+            _swFullVpn.Checked += SwFullVpn_Changed;
+            _swFullVpn.Unchecked += SwFullVpn_Changed;
             _swBypassRu.Checked += SwBypassRu_Changed;
             _swBypassRu.Unchecked += SwBypassRu_Changed;
             _swAutostart.Checked += SwAutostart_Changed;
@@ -9869,6 +9904,19 @@ namespace UnityMeshVPNApp
                 _trayChannelMenu.DropDownItems.Add(ci);
             }
 
+            _trayFullVpnItem = new WinForms.ToolStripMenuItem("Полный VPN (все приложения)");
+            _trayFullVpnItem.Click += delegate
+            {
+                Dispatcher.BeginInvoke(new Action(delegate()
+                {
+                    if (_actionInFlight || _fullVpnInFlight || _lastStatus == null || !_lastStatus.Online) return;
+                    bool nextFull = !_lastStatus.FullVpn;
+                    RunActionPost(nextFull ? "/config/full_vpn/on" : "/config/full_vpn/off", null,
+                        nextFull ? "Включаем Полный VPN..." : "Выключаем Полный VPN...",
+                        "Перестраиваем маршруты TUN и Xray...");
+                }));
+            };
+
             _trayBypassRuItem = new WinForms.ToolStripMenuItem("Сайты РФ напрямую");
             _trayBypassRuItem.Click += delegate
             {
@@ -9892,6 +9940,7 @@ namespace UnityMeshVPNApp
             menu.Items.Add(_trayToggleItem);
             menu.Items.Add(_trayReconnectItem);
             menu.Items.Add(_trayChannelMenu);
+            menu.Items.Add(_trayFullVpnItem);
             menu.Items.Add(_trayBypassRuItem);
             menu.Items.Add(new WinForms.ToolStripSeparator());
             menu.Items.Add(updateItem);
@@ -10683,6 +10732,7 @@ namespace UnityMeshVPNApp
                     status.DiscordTunEnabled = GetBool(d, "discord_tun_enabled");
                     status.AutostartVpn = GetBool(d, "autostart_vpn");
                     status.BypassRu = d.ContainsKey("bypass_ru") ? GetBool(d, "bypass_ru") : true;
+                    status.FullVpn = d.ContainsKey("full_vpn") ? GetBool(d, "full_vpn") : false;
                     status.XrayRunning = GetBool(d, "xray_running");
                     status.XrayMode = GetStr(d, "xray_mode");
                     status.SingboxRunning = GetBool(d, "singbox_running");
@@ -10851,6 +10901,7 @@ namespace UnityMeshVPNApp
                     _trayToggleItem.Enabled = false;
                     _trayReconnectItem.Enabled = false;
                     if (_trayChannelMenu != null) _trayChannelMenu.Enabled = false;
+                    if (_trayFullVpnItem != null) _trayFullVpnItem.Enabled = false;
                     if (_trayBypassRuItem != null) _trayBypassRuItem.Enabled = false;
                 }
                 return;
@@ -10891,6 +10942,8 @@ namespace UnityMeshVPNApp
             if (_daemonBanner.Visibility != Visibility.Collapsed) _daemonBanner.Visibility = Visibility.Collapsed;
             bool controlsReady = !st.Starting;
             if (_powerButton.IsEnabled != controlsReady) _powerButton.IsEnabled = controlsReady;
+            if (_swFullVpn != null && !_fullVpnInFlight && _swFullVpn.IsEnabled != controlsReady) _swFullVpn.IsEnabled = controlsReady;
+            if (_swBypassRu != null && !_bypassRuInFlight && _swBypassRu.IsEnabled != controlsReady) _swBypassRu.IsEnabled = controlsReady;
             string shortProf = FormatPreferredProfileShort(st.PreferredProfile, st);
             if (_homeChannelBtn != null && _homeChannelBtn.IsEnabled != controlsReady) _homeChannelBtn.IsEnabled = controlsReady;
             if (_homeChannelBtnText != null && _homeChannelBtnText.Text != shortProf) _homeChannelBtnText.Text = shortProf;
@@ -10910,6 +10963,10 @@ namespace UnityMeshVPNApp
             _updatingUi = true;
             try
             {
+                if (!_fullVpnInFlight)
+                {
+                    if (_swFullVpn.IsChecked != st.FullVpn) _swFullVpn.IsChecked = st.FullVpn;
+                }
                 if (!_bypassRuInFlight)
                 {
                     if (_swBypassRu.IsChecked != st.BypassRu) _swBypassRu.IsChecked = st.BypassRu;
@@ -11029,6 +11086,11 @@ namespace UnityMeshVPNApp
                             if (kv.Value.Checked != (kv.Key == curChTray)) kv.Value.Checked = (kv.Key == curChTray);
                         }
                     }
+                    if (_trayFullVpnItem != null)
+                    {
+                        _trayFullVpnItem.Enabled = true;
+                        if (_trayFullVpnItem.Checked != st.FullVpn) _trayFullVpnItem.Checked = st.FullVpn;
+                    }
                     if (_trayBypassRuItem != null)
                     {
                         _trayBypassRuItem.Enabled = true;
@@ -11071,6 +11133,7 @@ namespace UnityMeshVPNApp
                     _trayToggleItem.Enabled = false;
                     _trayReconnectItem.Enabled = false;
                     if (_trayChannelMenu != null) _trayChannelMenu.Enabled = false;
+                    if (_trayFullVpnItem != null) _trayFullVpnItem.Enabled = false;
                     if (_trayBypassRuItem != null) _trayBypassRuItem.Enabled = false;
                 }
             }
@@ -11126,6 +11189,11 @@ namespace UnityMeshVPNApp
                             if (kv.Value.Checked != (kv.Key == curChTrayOff)) kv.Value.Checked = (kv.Key == curChTrayOff);
                         }
                     }
+                    if (_trayFullVpnItem != null)
+                    {
+                        _trayFullVpnItem.Enabled = true;
+                        if (_trayFullVpnItem.Checked != st.FullVpn) _trayFullVpnItem.Checked = st.FullVpn;
+                    }
                     if (_trayBypassRuItem != null)
                     {
                         _trayBypassRuItem.Enabled = true;
@@ -11134,7 +11202,19 @@ namespace UnityMeshVPNApp
                 }
             }
 
-            if (string.IsNullOrEmpty(st.DefaultRouteIface))
+            if (_gamesLbl != null) _gamesLbl.Text = st.FullVpn ? "Все приложения" : "Игры напрямую";
+            if (st.FullVpn)
+            {
+                if (st.VpnEnabled)
+                {
+                    SetBadge(_gamesBadge, _gamesBadgeText, "Через VPN \u2022 Full TUN", "#202B25", "#A8C4B2");
+                }
+                else
+                {
+                    SetBadge(_gamesBadge, _gamesBadgeText, "Полный VPN (выкл)", "#202327", "#8E9299");
+                }
+            }
+            else if (string.IsNullOrEmpty(st.DefaultRouteIface))
             {
                 SetBadge(_gamesBadge, _gamesBadgeText, "Нет маршрута", "#29231B", "#D8C3A0");
             }
@@ -12374,6 +12454,44 @@ namespace UnityMeshVPNApp
                         _diagText.Text = enable
                             ? "Автозапуск включён локально (служба не ответила)"
                             : "Автозапуск отключён локально (служба не ответила)";
+                        _diagText.Foreground = BrushFromHex("#C2A679");
+                    }
+                }));
+            });
+        }
+
+        private void SwFullVpn_Changed(object sender, RoutedEventArgs e)
+        {
+            if (_updatingUi || _fullVpnInFlight || _actionInFlight) return;
+            bool enable = (_swFullVpn.IsChecked == true);
+            _fullVpnInFlight = true;
+            _swFullVpn.IsEnabled = false;
+            string apiPath = enable ? "/config/full_vpn/on" : "/config/full_vpn/off";
+            Task.Factory.StartNew(delegate()
+            {
+                return CallDaemonApi("POST", apiPath, null, 25000);
+            }).ContinueWith(delegate(Task<DaemonStatus> t)
+            {
+                this.Dispatcher.BeginInvoke(new Action(delegate()
+                {
+                    _fullVpnInFlight = false;
+                    _swFullVpn.IsEnabled = true;
+                    if (_allowClose) return;
+                    DaemonStatus st = (t.Exception == null) ? t.Result : new DaemonStatus();
+                    if (st.Online)
+                    {
+                        _diagText.Text = enable
+                            ? "Полный VPN включён: все программы и игры идут через туннель"
+                            : "Сплит-режим возвращён: игры напрямую, браузеры и выбранные через VPN";
+                        _diagText.Foreground = BrushFromHex("#A8C4B2");
+                        if (!_actionInFlight) ApplyStatus(st);
+                    }
+                    else
+                    {
+                        _updatingUi = true;
+                        _swFullVpn.IsChecked = !enable;
+                        _updatingUi = false;
+                        _diagText.Text = "Не удалось переключить Полный VPN: служба не ответила";
                         _diagText.Foreground = BrushFromHex("#C2A679");
                     }
                 }));
