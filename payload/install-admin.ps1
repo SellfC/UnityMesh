@@ -114,7 +114,7 @@ foreach ($sysFile in @("$base\UnityMeshService.exe", "$base\run-vpn.ps1", "$base
         & icacls.exe $sysFile /reset /C | Out-Null
     }
 }
-foreach ($secFile in @("$base\xray.json", "$base\xray-direct.json", "$base\xray.runtime.json", "$base\xray.rules.json", "$base\sing-box.json", "$base\sing-box.runtime.json")) {
+foreach ($secFile in @("$base\xray.json", "$base\xray-direct.json", "$base\xray.runtime.json", "$base\xray.rules.json", "$base\sing-box.json", "$base\sing-box.runtime.json", "$base\subscriptions.json", "$base\hy2-relay.json")) {
     if (Test-Path -LiteralPath $secFile) {
         & icacls.exe $secFile /inheritance:r /grant:r "*S-1-5-18:(F)" /grant:r "*S-1-5-32-544:(F)" | Out-Null
     }
@@ -288,36 +288,49 @@ while ((Get-Date) -lt $spawnDeadline) {
 }
 
 if (-not $daemonSpawned) {
-    $tState = ""
-    $tRes = ""
-    try {
-        $tCur = Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
-        if ($tCur) { $tState = [string]$tCur.State }
-        $tInf = Get-ScheduledTaskInfo -TaskName $taskName -ErrorAction SilentlyContinue
-        if ($tInf) { $tRes = [string]$tInf.LastTaskResult }
-    } catch {}
-    Stop-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
-    Write-InstallLog "Task Scheduler deferred/blocked start (state=$tState, lastResult=$tRes, e.g. Windows Energy Saver); launching elevated daemon directly..."
-    try {
-        $launchedDetached = $false
-        try {
-            $startup = ([wmiclass]"Win32_ProcessStartup").CreateInstance()
-            $startup.ShowWindow = [uint16]0
-            $wmiRes = ([wmiclass]"Win32_Process").Create(("`"$psExe`" $daemonArgs"), $base, $startup)
-            if ($wmiRes -and $wmiRes.ReturnValue -eq 0) {
-                $launchedDetached = $true
-                Write-InstallLog "Launched detached elevated daemon via WMI (PID=$($wmiRes.ProcessId))."
+    $svcCur = Get-Service -Name $svcName -ErrorAction SilentlyContinue
+    if ($svcCur -and ($svcCur.Status -in @('Running', 'StartPending'))) {
+        Write-InstallLog "Windows Service '$svcName' is $($svcCur.Status); waiting up to 15s for 127.0.0.1:10810 instead of spawning duplicate WMI daemon..."
+        $svcWaitDeadline = (Get-Date).AddSeconds(15)
+        while ((Get-Date) -lt $svcWaitDeadline) {
+            if (Test-LocalPort 10810) {
+                $daemonSpawned = $true
+                break
             }
-        } catch {}
-        if (-not $launchedDetached) {
-            Start-Process -FilePath $psExe -ArgumentList $daemonArgs -WorkingDirectory $base -WindowStyle Hidden | Out-Null
+            Start-Sleep -Milliseconds 300
         }
-    } catch {
-        Write-InstallLog "ERROR launching elevated daemon directly: $_"
+    } else {
+        $tState = ""
+        $tRes = ""
+        try {
+            $tCur = Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
+            if ($tCur) { $tState = [string]$tCur.State }
+            $tInf = Get-ScheduledTaskInfo -TaskName $taskName -ErrorAction SilentlyContinue
+            if ($tInf) { $tRes = [string]$tInf.LastTaskResult }
+        } catch {}
+        Stop-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
+        Write-InstallLog "Task Scheduler deferred/blocked start (state=$tState, lastResult=$tRes, e.g. Windows Energy Saver); launching elevated daemon directly..."
+        try {
+            $launchedDetached = $false
+            try {
+                $startup = ([wmiclass]"Win32_ProcessStartup").CreateInstance()
+                $startup.ShowWindow = [uint16]0
+                $wmiRes = ([wmiclass]"Win32_Process").Create(("`"$psExe`" $daemonArgs"), $base, $startup)
+                if ($wmiRes -and $wmiRes.ReturnValue -eq 0) {
+                    $launchedDetached = $true
+                    Write-InstallLog "Launched detached elevated daemon via WMI (PID=$($wmiRes.ProcessId))."
+                }
+            } catch {}
+            if (-not $launchedDetached) {
+                Start-Process -FilePath $psExe -ArgumentList $daemonArgs -WorkingDirectory $base -WindowStyle Hidden | Out-Null
+            }
+        } catch {
+            Write-InstallLog "ERROR launching elevated daemon directly: $_"
+        }
     }
 }
 
-Write-InstallLog "Waiting up to 45s for 127.0.0.1:10808 and 127.0.0.1:10810..."
+Write-InstallLog "Waiting up to 45s for 127.0.0.1:10810 and VPN readiness..."
 
 function Get-DaemonLiveStatus([string]$tok) {
     try {
@@ -349,34 +362,27 @@ $tunOk = $true
 $tokVal = if (Test-Path -LiteralPath $tokenPath) { (Get-Content -LiteralPath $tokenPath -Raw -ErrorAction SilentlyContinue).Trim() } else { "" }
 $deadline = (Get-Date).AddSeconds(45)
 while ((Get-Date) -lt $deadline) {
-    $socksOk = Test-LocalPort 10808
     $apiOk   = Test-LocalPort 10810
     $tunOk   = $true
     $liveSt  = if ($apiOk) { Get-DaemonLiveStatus $tokVal } else { $null }
     if ($null -ne $liveSt) {
-        $needTun = $false
-        if ([bool]$liveSt.vpn_enabled -and $liveSt.apps) {
-            foreach ($a in $liveSt.apps) {
-                if ([bool]$a.enabled -and (
-                    ($a.mode -in @("discord_tun", "serein_tun", "telegram_tun")) -or
-                    (-not [string]::IsNullOrWhiteSpace([string]$a.domains)) -or
-                    (-not [string]::IsNullOrWhiteSpace([string]$a.extra_cidrs))
-                )) {
-                    $needTun = $true
-                    break
-                }
-            }
-        }
+        $isStarting = [bool]$liveSt.starting
+        $socksOk = [bool]$liveSt.socks_listening
+        $needTun = [bool]$liveSt.vpn_enabled
         if ($needTun) {
             $iface = Get-NetIPInterface -InterfaceAlias "unitymesh-discord" -AddressFamily IPv4 -ErrorAction SilentlyContinue
             $dns   = Get-DnsClientServerAddress -InterfaceAlias "unitymesh-discord" -AddressFamily IPv4 -ErrorAction SilentlyContinue
             $dnsEmpty = ($null -eq $dns) -or ($null -eq $dns.ServerAddresses) -or ($dns.ServerAddresses.Count -eq 0)
-            $tunOk = ($null -ne $iface) -and ($iface.InterfaceMetric -eq 500) -and $dnsEmpty
+            if ([bool]$liveSt.full_vpn) {
+                $tunOk = ($null -ne $iface) -and ($iface.InterfaceMetric -eq 5) -and ($dns -and $dns.ServerAddresses -contains '172.20.0.2')
+            } else {
+                $tunOk = ($null -ne $iface) -and ($iface.InterfaceMetric -eq 500) -and $dnsEmpty
+            }
         } else {
             $tunOk = $true
         }
         $needSocks = [bool]$liveSt.vpn_enabled
-        if ((-not $needSocks -or $socksOk) -and $apiOk -and $tunOk) {
+        if ((-not $isStarting) -and (-not $needSocks -or $socksOk) -and $apiOk -and $tunOk) {
             $ready = $true
             break
         }
@@ -388,7 +394,7 @@ ipconfig /flushdns | Out-Null
 Write-InstallLog "Flushed Windows DNS cache."
 
 if ($ready) {
-    Write-InstallLog "SUCCESS: 127.0.0.1:10808 & 127.0.0.1:10810 listening (autostart_vpn=$($stateObj.autostart_vpn), discord_tun=$($stateObj.discord_tun_enabled))."
+    Write-InstallLog "SUCCESS: 127.0.0.1:10810 & VPN ready (socks=$socksOk, autostart_vpn=$($stateObj.autostart_vpn), discord_tun=$($stateObj.discord_tun_enabled))."
     exit 0
 } else {
     Write-InstallLog "WARNING: Readiness check did not fully match within 45s (socks=$socksOk, api=$apiOk, tun=$tunOk)."

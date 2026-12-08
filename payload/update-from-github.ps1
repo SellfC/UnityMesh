@@ -43,7 +43,7 @@ $ghBranch     = "main"
 $baseDir      = "C:\Users\Public\Documents\UnityMeshVPN"
 $localVerPath = Join-Path $baseDir "version.txt"
 $updaterBat   = Join-Path $env:LOCALAPPDATA "UnityMeshVPN-Updater\Update-UnityMeshVPN.bat"
-$workDir      = Join-Path $env:LOCALAPPDATA "UnityMeshVPN-Setup"
+$workDir      = Join-Path $env:LOCALAPPDATA "UnityMeshVPN-Updater\work"
 
 function Normalize-VersionString([string]$raw) {
     if ([string]::IsNullOrWhiteSpace($raw)) { return "" }
@@ -260,7 +260,7 @@ function Get-BranchCommitSha([string]$token) {
 
 function Download-GitBlobsBatch([array]$items, [string]$token, [string]$rawRef = "", [long]$expectedBytes = 0) {
     if (-not $items -or $items.Count -eq 0) { return $true }
-    if ($items.Count -gt 30) { return $false }
+    if ($items.Count -gt 35) { return $false }
 
     if ([string]::IsNullOrWhiteSpace($rawRef)) {
         $rawRef = Get-BranchCommitSha $token
@@ -579,6 +579,7 @@ function Sync-VersionedAppIconShortcuts([string]$basePath) {
     }
     Get-ChildItem -LiteralPath $stageDir -Recurse -File -ErrorAction SilentlyContinue | Unblock-File -ErrorAction SilentlyContinue
 
+    $stoppedGuiForHot = $false
     if (-not $needsAdmin) {
         Write-UpdProgress 92 "Применение обновления и перезапуск..."
         Write-Host "[2/2] Быстрое применение без перезапуска VPN..." -ForegroundColor Cyan
@@ -586,6 +587,7 @@ function Sync-VersionedAppIconShortcuts([string]$basePath) {
         $guiWasRunning = $false
         if (Get-Process -Name "UnityMeshVPN" -ErrorAction SilentlyContinue) {
             $guiWasRunning = $true
+            $stoppedGuiForHot = $true
             Get-Process -Name "UnityMeshVPN" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
             for ($w = 0; $w -lt 30; $w++) {
                 if (-not (Get-Process -Name "UnityMeshVPN" -ErrorAction SilentlyContinue)) { break }
@@ -600,7 +602,15 @@ function Sync-VersionedAppIconShortcuts([string]$basePath) {
                 if ($dstDir -and (-not (Test-Path -LiteralPath $dstDir))) {
                     New-Item -ItemType Directory -Force -Path $dstDir | Out-Null
                 }
-                Copy-Item -LiteralPath $src -Destination $dst -Force -ErrorAction Stop
+                for ($cpTry = 1; $cpTry -le 3; $cpTry++) {
+                    try {
+                        Copy-Item -LiteralPath $src -Destination $dst -Force -ErrorAction Stop
+                        break
+                    } catch {
+                        if ($cpTry -ge 3) { throw }
+                        Start-Sleep -Milliseconds 300
+                    }
+                }
                 Unblock-File -LiteralPath $dst -ErrorAction SilentlyContinue
             }
             Remove-Item -LiteralPath $workDir -Recurse -Force -ErrorAction SilentlyContinue
@@ -625,13 +635,21 @@ function Sync-VersionedAppIconShortcuts([string]$basePath) {
             return "DONE"
         } catch {
             try { Write-Host ("Не удалось применить без UAC (" + $_.Exception.Message + "), запрашиваю права администратора...") -ForegroundColor Yellow } catch {}
+            $exePathFb = Join-Path $baseDir "UnityMeshVPN.exe"
             if ($adminScripts.Count -lt 2) {
-                if ($guiWasRunning -and (Test-Path -LiteralPath (Join-Path $baseDir "UnityMeshVPN.exe"))) {
-                    try { Start-Process explorer.exe -ArgumentList (Join-Path $baseDir "UnityMeshVPN.exe") } catch {}
+                if ($guiWasRunning -and (Test-Path -LiteralPath $exePathFb)) {
+                    try { Start-Process -FilePath $exePathFb -WorkingDirectory $baseDir | Out-Null } catch {
+                        try { Start-Process explorer.exe -ArgumentList $exePathFb | Out-Null } catch {}
+                    }
                 }
                 return "FALLBACK"
             }
             if (-not (Download-GitBlobsBatch $adminScripts.ToArray() $token)) {
+                if ($guiWasRunning -and (Test-Path -LiteralPath $exePathFb)) {
+                    try { Start-Process -FilePath $exePathFb -WorkingDirectory $baseDir | Out-Null } catch {
+                        try { Start-Process explorer.exe -ArgumentList $exePathFb | Out-Null } catch {}
+                    }
+                }
                 return "FALLBACK"
             }
             $needsAdmin = $true
@@ -660,6 +678,14 @@ function Sync-VersionedAppIconShortcuts([string]$basePath) {
             if ($uacExit -eq 2 -and (Test-Path -LiteralPath (Join-Path $baseDir "UnityMeshVPN.exe"))) {
                 Write-Host "[ПРЕДУПРЕЖДЕНИЕ] Служба обновлена, но VPN ещё завершает подключение. Продолжаю настройку ярлыков..." -ForegroundColor Yellow
             } else {
+                if ($stoppedGuiForHot -and (-not (Get-Process -Name "UnityMeshVPN" -ErrorAction SilentlyContinue))) {
+                    $exePathRelaunch = Join-Path $baseDir "UnityMeshVPN.exe"
+                    if (Test-Path -LiteralPath $exePathRelaunch) {
+                        try { Start-Process -FilePath $exePathRelaunch -WorkingDirectory $baseDir | Out-Null } catch {
+                            try { Start-Process explorer.exe -ArgumentList $exePathRelaunch | Out-Null } catch {}
+                        }
+                    }
+                }
                 Write-UpdError ("Установка службы не завершилась (код " + $uacExit + ")")
                 Write-Host "[ОШИБКА] Установка службы не завершилась (код $uacExit)." -ForegroundColor Red
                 Remove-Item -LiteralPath $workDir -Recurse -Force -ErrorAction SilentlyContinue
@@ -668,7 +694,7 @@ function Sync-VersionedAppIconShortcuts([string]$basePath) {
         }
         Write-UpdProgress 90 "Обновление ярлыков и запуск..."
         $userScript = Join-Path $stageDir "install-laptop-user.ps1"
-        & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $userScript
+        & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $userScript -IsUpdate
         $userExit = $LASTEXITCODE
         Remove-Item -LiteralPath $workDir -Recurse -Force -ErrorAction SilentlyContinue
         if ($userExit -ne 0) {
@@ -896,7 +922,7 @@ Write-UpdProgress 90 "Обновление ярлыков и запуск UnityM
 Write-Host ""
 Write-Host "[4/4] Обновление ярлыков и запуск UnityMesh VPN..." -ForegroundColor Cyan
 $userScript = Join-Path $stageDir "install-laptop-user.ps1"
-& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $userScript
+& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $userScript -IsUpdate
 $userExit = $LASTEXITCODE
 
 Remove-Item -LiteralPath $workDir -Recurse -Force -ErrorAction SilentlyContinue

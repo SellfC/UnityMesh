@@ -5,15 +5,42 @@
   },
   "inbounds": [
     {
-      "tag": "socks-in",
+      "tag": "in-socks-default",
       "listen": "127.0.0.1",
-      "port": 10808,
+      "port": 20808,
       "protocol": "socks",
       "settings": {
         "auth": "noauth",
         "udp": true,
         "ip": "127.0.0.1"
+      },
+      "sniffing": {
+        "enabled": true,
+        "destOverride": ["http", "tls", "quic"],
+        "routeOnly": true
       }
+    },
+    {
+      "tag": "in-singbox",
+      "listen": "127.0.0.1",
+      "port": 20812,
+      "protocol": "socks",
+      "settings": {
+        "auth": "noauth",
+        "udp": true,
+        "ip": "127.0.0.1"
+      },
+      "sniffing": {
+        "enabled": true,
+        "destOverride": ["http", "tls", "quic"],
+        "routeOnly": true
+      }
+    },
+    {
+      "tag": "in-diag-http",
+      "listen": "127.0.0.1",
+      "port": 10894,
+      "protocol": "http"
     },
     {
       "tag": "http-in",

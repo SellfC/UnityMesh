@@ -1568,6 +1568,7 @@ namespace UnityMeshVPNApp
                         if (d == null) return;
 
                         bool vpnOn = d.ContainsKey("vpn_enabled") && Convert.ToBoolean(d["vpn_enabled"]);
+                        bool fullVpn = d.ContainsKey("full_vpn") && Convert.ToBoolean(d["full_vpn"]);
                         string vpnIp = d.ContainsKey("vpn_ip") ? (Convert.ToString(d["vpn_ip"]) ?? "") : "";
                         string vpnLoc = d.ContainsKey("vpn_loc") ? (Convert.ToString(d["vpn_loc"]) ?? "") : "";
                         string dirIp = d.ContainsKey("direct_ip") ? (Convert.ToString(d["direct_ip"]) ?? "") : "";
@@ -1596,7 +1597,12 @@ namespace UnityMeshVPNApp
                             _valVpnIp.Foreground = MainWindow.BrushFromHex("#C2A679");
                         }
 
-                        if (!string.IsNullOrEmpty(dirIp))
+                        if (vpnOn && fullVpn)
+                        {
+                            _valDirectIp.Text = "Full VPN: весь трафик через VPN";
+                            _valDirectIp.Foreground = MainWindow.BrushFromHex("#A8C4B2");
+                        }
+                        else if (!string.IsNullOrEmpty(dirIp))
                         {
                             _valDirectIp.Text = splitOk ? (dirIp + " (сплит ОК)") : dirIp;
                             _valDirectIp.Foreground = MainWindow.BrushFromHex(splitOk ? "#A8C4B2" : "#C2A679");
@@ -1620,9 +1626,12 @@ namespace UnityMeshVPNApp
                         _valGeo.Text = geoText;
                         _valGeo.Foreground = MainWindow.BrushFromHex(geoUpd ? "#C2A679" : "#DEDAD2");
 
-                        if (vpnOn && splitOk && dohOk && v6State != "warn")
+                        bool routeOk = fullVpn ? (!string.IsNullOrEmpty(vpnIp)) : splitOk;
+                        if (vpnOn && routeOk && dohOk && v6State != "warn")
                         {
-                            _statusNote.Text = "Сплит-туннель работает чисто: зарубежный трафик выходит через " + vpnIp + ", сайты РФ идут напрямую без утечки DNS/IPv6.";
+                            _statusNote.Text = fullVpn
+                                ? ("Полный VPN работает чисто: весь трафик выходит через " + vpnIp + " без утечки DNS/IPv6.")
+                                : ("Сплит-туннель работает чисто: зарубежный трафик выходит через " + vpnIp + ", сайты РФ идут напрямую без утечки DNS/IPv6.");
                             _statusNote.Foreground = MainWindow.BrushFromHex("#A8C4B2");
                         }
                         else if (!vpnOn)
@@ -1661,35 +1670,48 @@ namespace UnityMeshVPNApp
                     if (_closed) return;
                     _geoUpdateBtn.IsEnabled = true;
                     string raw = (t.Exception == null) ? t.Result : "";
-                    if (!string.IsNullOrEmpty(raw))
+                    if (string.IsNullOrEmpty(raw))
                     {
-                        try
+                        _statusNote.Text = "Не удалось запустить обновление баз РФ (служба не ответила).";
+                        _statusNote.Foreground = MainWindow.BrushFromHex("#D4A19C");
+                        return;
+                    }
+                    try
+                    {
+                        JavaScriptSerializer ser = new JavaScriptSerializer();
+                        Dictionary<string, object> d = ser.Deserialize<Dictionary<string, object>>(raw);
+                        if (d == null)
                         {
-                            JavaScriptSerializer ser = new JavaScriptSerializer();
-                            Dictionary<string, object> d = ser.Deserialize<Dictionary<string, object>>(raw);
-                            if (d != null && d.ContainsKey("message"))
-                            {
-                                _statusNote.Text = Convert.ToString(d["message"]) ?? "Запрос отправлен";
-                            }
-                            bool running = d != null && d.ContainsKey("running") && Convert.ToBoolean(d["running"]);
-                            if (running)
-                            {
-                                _geoPollTicks = 0;
-                                if (_geoPollTimer == null)
-                                {
-                                    _geoPollTimer = new DispatcherTimer();
-                                    _geoPollTimer.Interval = TimeSpan.FromMilliseconds(3500);
-                                    _geoPollTimer.Tick += delegate
-                                    {
-                                        _geoPollTicks++;
-                                        RunLeakCheckAsync();
-                                        if (_geoPollTicks >= 6 && _geoPollTimer != null) _geoPollTimer.Stop();
-                                    };
-                                }
-                                _geoPollTimer.Start();
-                            }
+                            _statusNote.Text = "Некорректный ответ службы при обновлении баз РФ.";
+                            _statusNote.Foreground = MainWindow.BrushFromHex("#D4A19C");
+                            return;
                         }
-                        catch { }
+                        if (d.ContainsKey("message"))
+                        {
+                            _statusNote.Text = Convert.ToString(d["message"]) ?? "Запрос отправлен";
+                        }
+                        bool running = d.ContainsKey("running") && Convert.ToBoolean(d["running"]);
+                        if (running)
+                        {
+                            _geoPollTicks = 0;
+                            if (_geoPollTimer == null)
+                            {
+                                _geoPollTimer = new DispatcherTimer();
+                                _geoPollTimer.Interval = TimeSpan.FromMilliseconds(3500);
+                                _geoPollTimer.Tick += delegate
+                                {
+                                    _geoPollTicks++;
+                                    RunLeakCheckAsync();
+                                    if (_geoPollTicks >= 6 && _geoPollTimer != null) _geoPollTimer.Stop();
+                                };
+                            }
+                            _geoPollTimer.Start();
+                        }
+                    }
+                    catch
+                    {
+                        _statusNote.Text = "Ошибка обработки ответа службы при обновлении баз РФ.";
+                        _statusNote.Foreground = MainWindow.BrushFromHex("#D4A19C");
                     }
                 }));
             });
@@ -2090,6 +2112,7 @@ namespace UnityMeshVPNApp
         private string _preferredProfileId = "";
         private string _selectedSubId = "";
         private volatile bool _busy;
+        private bool _closed = false;
 
         private WpfTextBox _urlBox;
         private WpfTextBox _searchBox;
@@ -2360,6 +2383,7 @@ namespace UnityMeshVPNApp
             outer.Child = card;
             this.Content = outer;
 
+            this.Closed += delegate { _closed = true; };
             this.Loaded += delegate
             {
                 if (_apiCall != null && Subscriptions.Count == 0)
@@ -2521,7 +2545,7 @@ namespace UnityMeshVPNApp
 
         private void RunSubsApi(string method, string path, string bodyJson, string waitMsg, string okMsg)
         {
-            if (_busy || _apiCall == null) return;
+            if (_busy || _closed || _apiCall == null) return;
             SetBusy(true, waitMsg, "#C2A679");
             Task.Factory.StartNew(delegate()
             {
@@ -2530,6 +2554,7 @@ namespace UnityMeshVPNApp
             {
                 this.Dispatcher.BeginInvoke(new Action(delegate()
                 {
+                    if (_closed) return;
                     string raw = (t.Exception == null) ? t.Result : "";
                     SetBusy(false, "", "#8E9299");
                     if (string.IsNullOrEmpty(raw))
@@ -2577,11 +2602,28 @@ namespace UnityMeshVPNApp
             RunSubsApi("POST", "/subscriptions/probe", "{\"sub_id\":\"" + MainWindow.EscapeJson(cur.Id) + "\"}", "Замеряем задержку до серверов...", "Пинг серверов обновлён");
         }
 
+        private bool IsSubAffected(SubscriptionItem cur)
+        {
+            if (cur == null) return false;
+            string prefix = "sub_" + cur.Id + "_";
+            if (_activeProfileId.StartsWith(prefix, StringComparison.Ordinal) ||
+                _preferredProfileId.StartsWith(prefix, StringComparison.Ordinal) ||
+                _preferredProfileId == ("sub_auto_" + cur.Id))
+            {
+                return true;
+            }
+            foreach (SubNodeItem n in cur.Nodes)
+            {
+                if (n.Id == _activeProfileId || n.Id == _preferredProfileId) return true;
+            }
+            return false;
+        }
+
         private void DeleteActiveSub()
         {
             SubscriptionItem cur = GetCurrentSub();
             if (cur == null) return;
-            ProfileChanged = true;
+            if (IsSubAffected(cur)) ProfileChanged = true;
             RunSubsApi("POST", "/subscriptions/delete", "{\"id\":\"" + MainWindow.EscapeJson(cur.Id) + "\"}", "Удаляем подписку...", "Подписка удалена");
         }
 
@@ -2604,7 +2646,21 @@ namespace UnityMeshVPNApp
                 sb.Append("\"").Append(MainWindow.EscapeJson(keys[i])).Append("\"");
             }
             sb.Append("]}");
-            ProfileChanged = true;
+            HashSet<string> keySet = new HashSet<string>(keys, StringComparer.Ordinal);
+            bool affected = false;
+            foreach (SubNodeItem n in cur.Nodes)
+            {
+                if (keySet.Contains(n.Key) && (n.Id == _activeProfileId || n.Id == _preferredProfileId))
+                {
+                    affected = true;
+                    break;
+                }
+            }
+            if (!affected && keys.Count >= cur.Nodes.Count && _preferredProfileId == ("sub_auto_" + cur.Id))
+            {
+                affected = true;
+            }
+            if (affected) ProfileChanged = true;
             RunSubsApi("POST", "/subscriptions/nodes/exclude", sb.ToString(), waitMsg, doneMsg);
         }
 
@@ -2630,7 +2686,7 @@ namespace UnityMeshVPNApp
 
         private void ActivateProfileId(string profileId, string waitMsg, string okMsg)
         {
-            if (_busy || _apiCall == null) return;
+            if (_busy || _closed || _apiCall == null) return;
             SetBusy(true, waitMsg, "#C2A679");
             string body = "{\"profile\":\"" + MainWindow.EscapeJson(profileId) + "\",\"auto_connect\":true}";
             Task.Factory.StartNew(delegate()
@@ -2640,6 +2696,7 @@ namespace UnityMeshVPNApp
             {
                 this.Dispatcher.BeginInvoke(new Action(delegate()
                 {
+                    if (_closed) return;
                     SetBusy(false, "", "#8E9299");
                     string raw = (t.Exception == null) ? t.Result : "";
                     if (!string.IsNullOrEmpty(raw))
@@ -2771,6 +2828,17 @@ namespace UnityMeshVPNApp
             int exclCount = (cur != null) ? cur.ExcludedCount : 0;
             _restoreBtnText.Text = "Вернуть скрытые (" + exclCount + ")";
             _restoreBtn.Visibility = (exclCount > 0) ? Visibility.Visible : Visibility.Collapsed;
+
+            if (_selectAllBox != null)
+            {
+                List<SubNodeItem> vis = GetVisibleNodes(cur);
+                bool allVis = (vis.Count > 0);
+                foreach (SubNodeItem n in vis)
+                {
+                    if (!_selectedKeys.Contains(n.Key)) { allVis = false; break; }
+                }
+                _selectAllBox.IsChecked = allVis;
+            }
         }
 
         private void RebuildNodesList()
@@ -2779,6 +2847,7 @@ namespace UnityMeshVPNApp
             SubscriptionItem cur = GetCurrentSub();
             if (cur == null)
             {
+                if (_selectAllBox != null) _selectAllBox.IsChecked = false;
                 _subMetaCard.Visibility = Visibility.Collapsed;
                 TextBlock empty = new TextBlock { Text = "Пока нет добавленных подписок. Вставьте ссылку сверху и нажмите «+ Добавить».", Foreground = MainWindow.BrushFromHex("#8E9299"), FontSize = 11.2, Margin = new Thickness(6, 12, 6, 12), TextWrapping = TextWrapping.Wrap };
                 _nodesStack.Children.Add(empty);
@@ -2799,6 +2868,7 @@ namespace UnityMeshVPNApp
             List<SubNodeItem> vis = GetVisibleNodes(cur);
             if (vis.Count == 0)
             {
+                if (_selectAllBox != null) _selectAllBox.IsChecked = false;
                 _nodesStack.Children.Add(new TextBlock { Text = "Нет серверов по текущему фильтру.", Foreground = MainWindow.BrushFromHex("#8E9299"), FontSize = 11.0, Margin = new Thickness(6, 10, 6, 10) });
                 UpdateBulkButtonsState();
                 return;
@@ -3240,6 +3310,7 @@ namespace UnityMeshVPNApp
             public double Lat;
             public double Lon;
             public long SavedTicks;
+            public bool IsFallback;
         }
 
         private const double MapWorldWidth = 1440.0;
@@ -3464,6 +3535,10 @@ namespace UnityMeshVPNApp
         private System.Drawing.Icon _icoWarn;
         private System.Drawing.Icon _winIconBig;
         private System.Drawing.Icon _winIconSmall;
+        private System.Drawing.Font _trayMenuFont;
+        private System.Drawing.Font _trayOpenItemFont;
+        private System.Drawing.Font _trayDropDownFont;
+        private ScrollViewer _popoverScroll;
         private IntPtr _hIcoOn = IntPtr.Zero;
         private IntPtr _hIcoOff = IntPtr.Zero;
         private IntPtr _hIcoWarn = IntPtr.Zero;
@@ -3481,6 +3556,8 @@ namespace UnityMeshVPNApp
         private volatile bool _fullVpnInFlight;
         private volatile bool _bypassRuInFlight;
         private volatile bool _pollInFlight;
+        private volatile bool _subsRefreshInFlight;
+        private int _statusEpoch = 0;
         private int _consecutiveOfflinePolls;
         private bool _updatingUi;
         private bool _autoSyncTriggered;
@@ -4349,7 +4426,7 @@ namespace UnityMeshVPNApp
             return double.TryParse(Convert.ToString(obj, CultureInfo.InvariantCulture), NumberStyles.Float, CultureInfo.InvariantCulture, out val);
         }
 
-        private void ApplyResolvedDestGeo(string city, double lat, double lon, string destKey)
+        private void ApplyResolvedDestGeo(string city, double lat, double lon, string destKey, bool isFallback)
         {
             _resolvedDestKey = destKey ?? "";
             _destGeoCache[_resolvedDestKey] = new DestGeoEntry
@@ -4357,7 +4434,8 @@ namespace UnityMeshVPNApp
                 City = city,
                 Lat = lat,
                 Lon = lon,
-                SavedTicks = DateTime.UtcNow.Ticks
+                SavedTicks = DateTime.UtcNow.Ticks,
+                IsFallback = isFallback
             };
 
             _switchRequestedByAction = false;
@@ -4438,6 +4516,24 @@ namespace UnityMeshVPNApp
         private void RefreshOriginGeoAsync(bool force)
         {
             if (_geoInFlight || _allowClose) return;
+            if (_lastStatus != null && _lastStatus.VpnEnabled && _lastStatus.FullVpn)
+            {
+                if (!_hasOriginGeo)
+                {
+                    _originCity = "Москва";
+                    _originLat = 55.7558;
+                    _originLon = 37.6173;
+                    if (!_mapAnimActive && !_mapSwitchActive)
+                    {
+                        double w = (_mapCanvas != null && _mapCanvas.ActualWidth > 60.0) ? _mapCanvas.ActualWidth : 394.0;
+                        double h = (_mapCanvas != null && _mapCanvas.ActualHeight > 60.0) ? _mapCanvas.ActualHeight : 170.0;
+                        ComputeRouteCameraTarget(_originLat, _originLon, _dispDestLat, _dispDestLon, w, h, !_mapTargetShowRoute, out _camCx, out _camCy, out _camLogScale);
+                        _camInitialized = true;
+                    }
+                    RenderRouteMap();
+                }
+                return;
+            }
             if (!force && _hasOriginGeo)
             {
                 long elapsed = DateTime.UtcNow.Ticks - _lastGeoSuccessTicks;
@@ -4461,7 +4557,8 @@ namespace UnityMeshVPNApp
                 {
                     _geoInFlight = false;
                     if (_allowClose) return;
-                    if (ok)
+                    bool fullVpnNow = (_lastStatus != null && _lastStatus.VpnEnabled && _lastStatus.FullVpn);
+                    if (ok && !fullVpnNow)
                     {
                         _originIp = foundIp;
                         _originCity = foundCity;
@@ -4492,14 +4589,23 @@ namespace UnityMeshVPNApp
         {
             if (_allowClose) return;
             string destKey = (vpnEnabled ? "on|" : "off|") + (activeProfileId ?? "") + "|" + (serverHost ?? "");
-            if (!force && destKey == _resolvedDestKey) return;
+            if (!force && destKey == _resolvedDestKey)
+            {
+                DestGeoEntry curCached;
+                if (!_destGeoCache.TryGetValue(destKey, out curCached) || !curCached.IsFallback ||
+                    (DateTime.UtcNow.Ticks - curCached.SavedTicks) < TimeSpan.FromSeconds(30).Ticks)
+                {
+                    return;
+                }
+            }
 
             DestGeoEntry cached;
             if (!force && _destGeoCache.TryGetValue(destKey, out cached))
             {
-                if ((DateTime.UtcNow.Ticks - cached.SavedTicks) < TimeSpan.FromMinutes(10).Ticks)
+                long ttlTicks = cached.IsFallback ? TimeSpan.FromSeconds(30).Ticks : TimeSpan.FromMinutes(10).Ticks;
+                if ((DateTime.UtcNow.Ticks - cached.SavedTicks) < ttlTicks)
                 {
-                    ApplyResolvedDestGeo(cached.City, cached.Lat, cached.Lon, destKey);
+                    ApplyResolvedDestGeo(cached.City, cached.Lat, cached.Lon, destKey, cached.IsFallback);
                     return;
                 }
             }
@@ -4518,6 +4624,7 @@ namespace UnityMeshVPNApp
                 double outDestLat = 0.0;
                 double outDestLon = 0.0;
                 bool hasDest = false;
+                bool isFallback = false;
 
                 if (vpnEnabled)
                 {
@@ -4544,6 +4651,7 @@ namespace UnityMeshVPNApp
                         outDestLat = 60.1699;
                         outDestLon = 24.9384;
                         hasDest = true;
+                        if (vpnEnabled) isFallback = true;
                     }
                     else
                     {
@@ -4578,6 +4686,7 @@ namespace UnityMeshVPNApp
                                 outDestLat = gLat;
                                 outDestLon = gLon;
                                 hasDest = true;
+                                isFallback = true;
                             }
                         }
                     }
@@ -4589,7 +4698,7 @@ namespace UnityMeshVPNApp
                     if (_allowClose) return;
                     if (hasDest)
                     {
-                        ApplyResolvedDestGeo(outDestCity, outDestLat, outDestLon, destKey);
+                        ApplyResolvedDestGeo(outDestCity, outDestLat, outDestLon, destKey, isFallback);
                     }
                     if (!string.IsNullOrEmpty(_pendingDestKey) && _pendingDestKey != destKey && _lastStatus != null)
                     {
@@ -5098,6 +5207,7 @@ namespace UnityMeshVPNApp
 
             long nowStamp = Stopwatch.GetTimestamp();
             double freq = Math.Max(1.0, (double)Stopwatch.Frequency);
+            bool mapSwitchFrame = _mapSwitchActive;
 
             if (_mapSwitchActive)
             {
@@ -5320,7 +5430,7 @@ namespace UnityMeshVPNApp
                 }
             }
 
-            if (_mapAnimActive || _mapRippleActive || _mapColorBlendActive || _mapConnectingPulseActive || _powerOrbitActive || _powerOrbitOpacity > 0.005)
+            if (_mapAnimActive || _mapSwitchActive || mapSwitchFrame || _mapRippleActive || _mapColorBlendActive || _mapConnectingPulseActive || _powerOrbitActive || _powerOrbitOpacity > 0.005)
             {
                 RenderRouteMap();
             }
@@ -6274,7 +6384,8 @@ namespace UnityMeshVPNApp
             ApplyMatteScrollBarStyle(this);
             this.Title = "UnityMesh VPN";
             this.Width = 396;
-            this.Height = 636;
+            double workH = SystemParameters.WorkArea.Height;
+            this.Height = (workH > 120.0) ? Math.Min(636.0, workH - 24.0) : 636.0;
             this.SizeToContent = SizeToContent.Manual;
             this.ResizeMode = ResizeMode.CanMinimize;
             this.WindowStyle = WindowStyle.None;
@@ -6799,6 +6910,7 @@ namespace UnityMeshVPNApp
             mapHeroWrap.Height = 198;
             mapHeroWrap.VerticalAlignment = VerticalAlignment.Top;
             mapHeroWrap.ClipToBounds = false;
+            Panel.SetZIndex(mapHeroWrap, 2);
 
             Border mapBg = new Border();
             mapBg.Height = 170;
@@ -7233,7 +7345,7 @@ namespace UnityMeshVPNApp
 
             // Bottom Architectural Stack (flat hairlines, zero card nesting)
             StackPanel homeBody = new StackPanel();
-            homeBody.Margin = new Thickness(18, 4, 18, 4);
+            homeBody.Margin = new Thickness(18, 4, 18, 6);
 
             // A. Status & Quick Channel Selector
             Grid statusRowGrid = new Grid();
@@ -7481,8 +7593,14 @@ namespace UnityMeshVPNApp
             actionGrid.Children.Add(_reconnectBtn);
             homeBody.Children.Add(actionGrid);
 
-            Grid.SetRow(homeBody, 1);
-            homeGrid.Children.Add(homeBody);
+            ScrollViewer homeScroll = new ScrollViewer();
+            homeScroll.VerticalScrollBarVisibility = ScrollBarVisibility.Auto;
+            homeScroll.HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled;
+            ApplyMatteScrollBarStyle(homeScroll);
+            homeScroll.Content = homeBody;
+
+            Grid.SetRow(homeScroll, 1);
+            homeGrid.Children.Add(homeScroll);
 
             _tabHomePanel = homeGrid;
             tabHost.Children.Add(_tabHomePanel);
@@ -7996,7 +8114,12 @@ namespace UnityMeshVPNApp
 
             _popoverContentGrid.Children.Add(_popoverHoverPill);
             _popoverContentGrid.Children.Add(_popoverItemsHost);
-            _popoverCard.Child = _popoverContentGrid;
+            _popoverScroll = new ScrollViewer();
+            _popoverScroll.VerticalScrollBarVisibility = ScrollBarVisibility.Auto;
+            _popoverScroll.HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled;
+            ApplyMatteScrollBarStyle(_popoverScroll);
+            _popoverScroll.Content = _popoverContentGrid;
+            _popoverCard.Child = _popoverScroll;
             _popoverCanvas.Children.Add(_popoverCard);
             _popoverLayer.Children.Add(_popoverCanvas);
             rootGrid.Children.Add(_popoverLayer);
@@ -8522,9 +8645,15 @@ namespace UnityMeshVPNApp
 
             double hostW = (_rootGrid.ActualWidth > 100.0) ? _rootGrid.ActualWidth : 388.0;
             double hostH = (_rootGrid.ActualHeight > 100.0) ? _rootGrid.ActualHeight : 594.0;
-            _popoverCard.Measure(new System.Windows.Size(hostW - 28.0, hostH - 80.0));
+            if (_popoverScroll != null)
+            {
+                _popoverScroll.ScrollToVerticalOffset(0.0);
+            }
+            double maxPopH = Math.Max(160.0, hostH - 92.0);
+            _popoverCard.MaxHeight = maxPopH;
+            _popoverCard.Measure(new System.Windows.Size(hostW - 28.0, maxPopH));
             double popW = _popoverCard.DesiredSize.Width;
-            double popH = _popoverCard.DesiredSize.Height;
+            double popH = Math.Min(maxPopH, _popoverCard.DesiredSize.Height);
 
             double ax = hostW * 0.5;
             double ay = hostH * 0.5;
@@ -8544,8 +8673,8 @@ namespace UnityMeshVPNApp
 
             double left = Math.Max(14.0, Math.Min(hostW - popW - 14.0, ax));
             double top = opensUpward
-                ? Math.Max(40.0, ay - popH - 6.0)
-                : Math.Min(hostH - popH - 54.0, ay + ah + 6.0);
+                ? Math.Max(36.0, Math.Min(hostH - popH - 14.0, ay - popH - 6.0))
+                : Math.Max(36.0, Math.Min(hostH - popH - 50.0, ay + ah + 6.0));
 
             Canvas.SetLeft(_popoverCard, left);
             Canvas.SetTop(_popoverCard, top);
@@ -8737,17 +8866,19 @@ namespace UnityMeshVPNApp
 
         private void RefreshCachedSubscriptionsAsync()
         {
+            if (_subsRefreshInFlight || _allowClose) return;
+            _subsRefreshInFlight = true;
             Task.Factory.StartNew(delegate()
             {
                 return CallDaemonRawJson("GET", "/subscriptions", null, 5000);
             }).ContinueWith(delegate(Task<string> t)
             {
                 string raw = (t.Exception == null) ? t.Result : "";
-                if (string.IsNullOrEmpty(raw)) return;
-                List<SubscriptionItem> items = SubscriptionsDialog.ParseSubscriptionsListJson(raw);
+                List<SubscriptionItem> items = string.IsNullOrEmpty(raw) ? null : SubscriptionsDialog.ParseSubscriptionsListJson(raw);
                 this.Dispatcher.BeginInvoke(new Action(delegate()
                 {
-                    if (_allowClose) return;
+                    _subsRefreshInFlight = false;
+                    if (_allowClose || items == null) return;
                     _cachedSubs = items;
                 }));
             });
@@ -8763,7 +8894,14 @@ namespace UnityMeshVPNApp
                 _flatBtnTemplate,
                 actId,
                 prefId,
-                delegate(string m, string p, string b, int t) { return CallDaemonRawJson(m, p, b, t); },
+                delegate(string m, string p, string b, int t)
+                {
+                    if (string.Equals(m, "POST", StringComparison.OrdinalIgnoreCase))
+                    {
+                        Interlocked.Increment(ref _statusEpoch);
+                    }
+                    return CallDaemonRawJson(m, p, b, t);
+                },
                 delegate { PollStatusAsync(); RefreshCachedSubscriptionsAsync(); });
             _modalDialogOpen = true;
             _queuedSwitchPending = false;
@@ -8948,6 +9086,7 @@ namespace UnityMeshVPNApp
         private void GeodataBtn_Click(object sender, RoutedEventArgs e)
         {
             if (_actionInFlight || _lastStatus == null || !_lastStatus.Online) return;
+            Interlocked.Increment(ref _statusEpoch);
             _geodataBtn.IsEnabled = false;
             _diagText.Text = "Загружаем свежие базы РФ (geosite / geoip)...";
             _diagText.Foreground = BrushFromHex("#C2A679");
@@ -8994,6 +9133,7 @@ namespace UnityMeshVPNApp
                     { "proxy", dlg.ResultProxyText ?? "" }
                 });
                 _actionInFlight = true;
+                Interlocked.Increment(ref _statusEpoch);
                 _domainsBtn.IsEnabled = false;
                 _diagText.Text = "Применяем правила доменов...";
                 _diagText.Foreground = BrushFromHex("#C2A679");
@@ -9259,6 +9399,7 @@ namespace UnityMeshVPNApp
         {
             if (_actionInFlight || _lastStatus == null || !_lastStatus.Online) return;
             _actionInFlight = true;
+            Interlocked.Increment(ref _statusEpoch);
             _rescanBrowsersBtn.IsEnabled = false;
             _addAppBtn.IsEnabled = false;
             _diagText.Text = "Ищем и настраиваем установленные браузеры...";
@@ -9312,6 +9453,7 @@ namespace UnityMeshVPNApp
                 });
 
                 _actionInFlight = true;
+                Interlocked.Increment(ref _statusEpoch);
                 _rescanBrowsersBtn.IsEnabled = false;
                 _addAppBtn.IsEnabled = false;
                 _diagText.Text = "Добавляем " + reqName + "...";
@@ -9380,6 +9522,7 @@ namespace UnityMeshVPNApp
             else
             {
                 _actionInFlight = true;
+                Interlocked.Increment(ref _statusEpoch);
                 Task.Factory.StartNew(delegate()
                 {
                     return CallDaemonApi("POST", "/apps/toggle", body, 45000);
@@ -9421,6 +9564,7 @@ namespace UnityMeshVPNApp
             }
 
             _actionInFlight = true;
+            Interlocked.Increment(ref _statusEpoch);
             Task.Factory.StartNew(delegate()
             {
                 return CallDaemonApi("POST", "/apps/remove", body, 45000);
@@ -9621,6 +9765,7 @@ namespace UnityMeshVPNApp
                         delegate() { return CallAppDiagnose(appId); },
                         delegate()
                         {
+                            Interlocked.Increment(ref _statusEpoch);
                             AppAutoFixResult fix = CallAppAutoFix(appId);
                             if (fix == null || !fix.Ok)
                             {
@@ -9857,10 +10002,12 @@ namespace UnityMeshVPNApp
             menu.ForeColor = trayFg;
             menu.ShowImageMargin = true;
             menu.Padding = new WinForms.Padding(3, 4, 3, 4);
-            menu.Font = new System.Drawing.Font("Segoe UI", 9.2f);
+            _trayMenuFont = new System.Drawing.Font("Segoe UI", 9.2f);
+            menu.Font = _trayMenuFont;
 
             WinForms.ToolStripMenuItem openItem = new WinForms.ToolStripMenuItem("Открыть UnityMesh VPN");
-            openItem.Font = new System.Drawing.Font("Segoe UI", 9.2f, System.Drawing.FontStyle.Bold);
+            _trayOpenItemFont = new System.Drawing.Font("Segoe UI", 9.2f, System.Drawing.FontStyle.Bold);
+            openItem.Font = _trayOpenItemFont;
             openItem.Click += delegate { Dispatcher.BeginInvoke(new Action(ShowAndActivate)); };
 
             _trayToggleItem = new WinForms.ToolStripMenuItem("Включить VPN");
@@ -9874,7 +10021,8 @@ namespace UnityMeshVPNApp
             _trayChannelMenu.DropDown.BackColor = trayBg;
             _trayChannelMenu.DropDown.ForeColor = trayFg;
             _trayChannelMenu.DropDown.Padding = new WinForms.Padding(3, 4, 3, 4);
-            _trayChannelMenu.DropDown.Font = new System.Drawing.Font("Segoe UI", 9.2f);
+            _trayDropDownFont = new System.Drawing.Font("Segoe UI", 9.2f);
+            _trayChannelMenu.DropDown.Font = _trayDropDownFont;
             _trayChannelItems.Clear();
             string[,] trayChans = new string[,]
             {
@@ -9895,7 +10043,7 @@ namespace UnityMeshVPNApp
                 {
                     Dispatcher.BeginInvoke(new Action(delegate()
                     {
-                        if (_actionInFlight || _lastStatus == null || !_lastStatus.Online) return;
+                        if (_exiting || _allowClose || _actionInFlight || _lastStatus == null || !_lastStatus.Online) return;
                         string payload = "{\"profile\":\"" + EscapeJson(cid) + "\"}";
                         RunActionPost("/config/profile", payload, "Смена канала...", "Применяем канал подключения...");
                     }));
@@ -9909,7 +10057,7 @@ namespace UnityMeshVPNApp
             {
                 Dispatcher.BeginInvoke(new Action(delegate()
                 {
-                    if (_actionInFlight || _fullVpnInFlight || _lastStatus == null || !_lastStatus.Online) return;
+                    if (_exiting || _allowClose || _actionInFlight || _fullVpnInFlight || _lastStatus == null || !_lastStatus.Online) return;
                     bool nextFull = !_lastStatus.FullVpn;
                     RunActionPost(nextFull ? "/config/full_vpn/on" : "/config/full_vpn/off", null,
                         nextFull ? "Включаем Полный VPN..." : "Выключаем Полный VPN...",
@@ -9922,7 +10070,7 @@ namespace UnityMeshVPNApp
             {
                 Dispatcher.BeginInvoke(new Action(delegate()
                 {
-                    if (_actionInFlight || _bypassRuInFlight || _lastStatus == null || !_lastStatus.Online) return;
+                    if (_exiting || _allowClose || _actionInFlight || _bypassRuInFlight || _lastStatus == null || !_lastStatus.Online) return;
                     bool nextBypass = !_lastStatus.BypassRu;
                     RunActionPost(nextBypass ? "/config/bypass_ru/on" : "/config/bypass_ru/off", null,
                         nextBypass ? "Обход РФ..." : "Отключаем обход РФ...",
@@ -9931,7 +10079,14 @@ namespace UnityMeshVPNApp
             };
 
             WinForms.ToolStripMenuItem updateItem = new WinForms.ToolStripMenuItem("Обновить UnityMesh VPN");
-            updateItem.Click += delegate { Dispatcher.BeginInvoke(new Action(LaunchUpdater)); };
+            updateItem.Click += delegate
+            {
+                Dispatcher.BeginInvoke(new Action(delegate()
+                {
+                    if (_exiting || _allowClose) return;
+                    LaunchUpdater();
+                }));
+            };
 
             WinForms.ToolStripMenuItem exitItem = new WinForms.ToolStripMenuItem("Выключить VPN и выйти");
             exitItem.Click += delegate { Dispatcher.BeginInvoke(new Action(ExitApplication)); };
@@ -9953,6 +10108,7 @@ namespace UnityMeshVPNApp
             _trayIcon.Visible = true;
             _trayIcon.MouseClick += delegate(object sender, WinForms.MouseEventArgs e)
             {
+                if (_exiting || _allowClose) return;
                 if (e.Button == WinForms.MouseButtons.Left)
                 {
                     Dispatcher.BeginInvoke(new Action(ShowAndActivate));
@@ -10168,6 +10324,7 @@ namespace UnityMeshVPNApp
             if (msg == WM_HOTKEY && wParam.ToInt32() == HOTKEY_TOGGLE_ID)
             {
                 handled = true;
+                if (_exiting || _allowClose) return IntPtr.Zero;
                 Dispatcher.BeginInvoke(new Action(ToggleVpnFromTrayOrHotkey));
             }
             return IntPtr.Zero;
@@ -10180,7 +10337,20 @@ namespace UnityMeshVPNApp
             {
                 while (!_allowClose)
                 {
-                    if (_showEvent.WaitOne(500))
+                    bool signaled = false;
+                    try
+                    {
+                        signaled = _showEvent.WaitOne(500);
+                    }
+                    catch (ObjectDisposedException)
+                    {
+                        break;
+                    }
+                    catch
+                    {
+                        break;
+                    }
+                    if (signaled)
                     {
                         if (_allowClose) break;
                         try
@@ -10197,6 +10367,7 @@ namespace UnityMeshVPNApp
 
         public void ShowAndActivate()
         {
+            if (_exiting || _allowClose) return;
             bool wasHidden = !IsWindowActivelyShown();
             this.ShowInTaskbar = true;
             if (!this.IsVisible)
@@ -10351,6 +10522,9 @@ namespace UnityMeshVPNApp
                     try { cms.Dispose(); } catch { }
                 }
             }
+            if (_trayMenuFont != null) { _trayMenuFont.Dispose(); _trayMenuFont = null; }
+            if (_trayOpenItemFont != null) { _trayOpenItemFont.Dispose(); _trayOpenItemFont = null; }
+            if (_trayDropDownFont != null) { _trayDropDownFont.Dispose(); _trayDropDownFont = null; }
             if (_icoOn != null) { _icoOn.Dispose(); _icoOn = null; }
             if (_icoOff != null) { _icoOff.Dispose(); _icoOff = null; }
             if (_icoWarn != null) { _icoWarn.Dispose(); _icoWarn = null; }
@@ -10375,6 +10549,17 @@ namespace UnityMeshVPNApp
             if (_exiting) return;
             _exiting = true;
             _allowClose = true;
+            _actionInFlight = true;
+            if (_hotkeyHwnd != IntPtr.Zero)
+            {
+                try { if (_hotkeyRegistered) UnregisterHotKey(_hotkeyHwnd, HOTKEY_TOGGLE_ID); } catch { }
+                _hotkeyRegistered = false;
+            }
+            if (_hwndSource != null)
+            {
+                try { _hwndSource.RemoveHook(WndProc); } catch { }
+                _hwndSource = null;
+            }
 
             bool needDisable = (_lastStatus != null && _lastStatus.Online && _lastStatus.VpnEnabled);
             if (!needDisable)
@@ -10421,8 +10606,9 @@ namespace UnityMeshVPNApp
 
         private void PollStatusAsync()
         {
-            if (_actionInFlight || _pollInFlight) return;
+            if (_actionInFlight || _pollInFlight || _allowClose || _exiting) return;
             _pollInFlight = true;
+            int capturedEpoch = Thread.VolatileRead(ref _statusEpoch);
             bool pollTrafficNow = IsWindowActivelyShown();
             Task.Factory.StartNew(delegate()
             {
@@ -10440,11 +10626,14 @@ namespace UnityMeshVPNApp
             }).ContinueWith(delegate(Task<DaemonStatus> t)
             {
                 _pollInFlight = false;
-                if (_actionInFlight) return;
+                if (_actionInFlight || Thread.VolatileRead(ref _statusEpoch) != capturedEpoch) return;
                 DaemonStatus st = (t.Exception == null) ? t.Result : new DaemonStatus();
                 this.Dispatcher.BeginInvoke(new Action(delegate()
                 {
-                    if (!_allowClose && !_actionInFlight) ApplyStatus(st);
+                    if (!_allowClose && !_actionInFlight && Thread.VolatileRead(ref _statusEpoch) == capturedEpoch)
+                    {
+                        ApplyStatus(st);
+                    }
                 }));
             });
         }
@@ -10851,6 +11040,12 @@ namespace UnityMeshVPNApp
                 int offlineLimit = portBusy ? 8 : 3;
                 if (_lastStatus != null && _lastStatus.Online && _consecutiveOfflinePolls < offlineLimit)
                 {
+                    if (_lastHeroVisualState == "transition")
+                    {
+                        int savedConsec = _consecutiveOfflinePolls;
+                        ApplyStatus(_lastStatus);
+                        _consecutiveOfflinePolls = savedConsec;
+                    }
                     return;
                 }
                 _lastStatus = st;
@@ -10859,6 +11054,8 @@ namespace UnityMeshVPNApp
                     _lastHeroVisualState = "offline";
                     _daemonBanner.Visibility = Visibility.Visible;
                     _powerButton.IsEnabled = false;
+                    if (_swFullVpn != null) _swFullVpn.IsEnabled = false;
+                    if (_swBypassRu != null) _swBypassRu.IsEnabled = false;
                     if (_homeChannelBtn != null) _homeChannelBtn.IsEnabled = false;
                     if (_homeChannelBtnText != null) _homeChannelBtnText.Text = "\u2014";
                     if (_domainsBtn != null) _domainsBtn.IsEnabled = false;
@@ -10980,6 +11177,7 @@ namespace UnityMeshVPNApp
                     if (!_cachedRegAutostart && st.AutostartVpn && !_autoSyncTriggered)
                     {
                         _autoSyncTriggered = true;
+                        Interlocked.Increment(ref _statusEpoch);
                         Task.Factory.StartNew(delegate()
                         {
                             CallDaemonApi("POST", "/config/autostart_vpn/off", null, 5000);
@@ -11312,6 +11510,8 @@ namespace UnityMeshVPNApp
             _actionInFlight = true;
             _lastHeroVisualState = "transition";
             _powerButton.IsEnabled = false;
+            if (_swFullVpn != null) _swFullVpn.IsEnabled = false;
+            if (_swBypassRu != null) _swBypassRu.IsEnabled = false;
             if (_homeChannelBtn != null) _homeChannelBtn.IsEnabled = false;
             if (_domainsBtn != null) _domainsBtn.IsEnabled = false;
             if (_subsBtn != null) _subsBtn.IsEnabled = false;
@@ -11347,12 +11547,16 @@ namespace UnityMeshVPNApp
                 _trayIcon.Icon = _icoWarn;
                 _trayToggleItem.Enabled = false;
                 _trayReconnectItem.Enabled = false;
+                if (_trayChannelMenu != null) _trayChannelMenu.Enabled = false;
+                if (_trayFullVpnItem != null) _trayFullVpnItem.Enabled = false;
+                if (_trayBypassRuItem != null) _trayBypassRuItem.Enabled = false;
             }
         }
 
         private void RunActionPost(string path, string jsonBody, string title, string sub)
         {
-            if (_actionInFlight) return;
+            if (_actionInFlight || _exiting || _allowClose) return;
+            Interlocked.Increment(ref _statusEpoch);
             bool showRoute = (path == "/vpn/on" || path == "/vpn/reconnect")
                 ? true
                 : ((path == "/vpn/off") ? false : (_lastStatus != null && _lastStatus.VpnEnabled));
@@ -11374,6 +11578,7 @@ namespace UnityMeshVPNApp
                     SetHeroDotPulse(false);
                     if (_allowClose) return;
                     DaemonStatus st = (t.Exception == null) ? t.Result : new DaemonStatus();
+                    bool hadOnline = (_lastStatus != null && _lastStatus.Online);
                     if (!st.Online || !st.VpnEnabled)
                     {
                         _switchRequestedByAction = false;
@@ -11382,6 +11587,11 @@ namespace UnityMeshVPNApp
                     ApplyStatus(st);
                     if (!st.Online && !_allowClose)
                     {
+                        if (hadOnline && _lastStatus != null && _lastStatus.Online && _diagText != null)
+                        {
+                            _diagText.Text = "Служба не ответила на команду \u2014 проверяем состояние...";
+                            _diagText.Foreground = BrushFromHex("#C2A679");
+                        }
                         DispatcherTimer retryTimer = new DispatcherTimer();
                         retryTimer.Interval = TimeSpan.FromMilliseconds(1500);
                         retryTimer.Tick += delegate
@@ -11400,7 +11610,7 @@ namespace UnityMeshVPNApp
 
         private void PowerButton_Click(object sender, RoutedEventArgs e)
         {
-            if (_lastStatus == null || !_lastStatus.Online) return;
+            if (_exiting || _allowClose || _actionInFlight || _lastStatus == null || !_lastStatus.Online) return;
             if (_lastStatus.VpnEnabled)
             {
                 RunActionPost("/vpn/off", null, "Отключение...", "Останавливаем Xray, Sing-Box, NRPT и прокси-политики");
@@ -11413,12 +11623,13 @@ namespace UnityMeshVPNApp
 
         private void ToggleVpnFromMenu()
         {
+            if (_exiting || _allowClose) return;
             PowerButton_Click(this, new RoutedEventArgs());
         }
 
         private void ToggleVpnFromTrayOrHotkey()
         {
-            if (_actionInFlight || _lastStatus == null || !_lastStatus.Online) return;
+            if (_exiting || _allowClose || _actionInFlight || _lastStatus == null || !_lastStatus.Online) return;
             if (!IsWindowActivelyShown() && _trayIcon != null)
             {
                 string tip = _lastStatus.VpnEnabled ? "Выключаем UnityMesh VPN..." : "Подключаем UnityMesh VPN...";
@@ -11429,7 +11640,7 @@ namespace UnityMeshVPNApp
 
         private void TriggerReconnect()
         {
-            if (_lastStatus == null || !_lastStatus.Online) return;
+            if (_exiting || _allowClose || _actionInFlight || _lastStatus == null || !_lastStatus.Online) return;
             RunActionPost("/vpn/reconnect", null, "Переключение канала...", "Ищем лучший рабочий канал...");
         }
 
@@ -11440,7 +11651,7 @@ namespace UnityMeshVPNApp
 
         private void RepairBtn_Click(object sender, RoutedEventArgs e)
         {
-            if (_lastStatus == null || !_lastStatus.Online || _actionInFlight) return;
+            if (_exiting || _allowClose || _lastStatus == null || !_lastStatus.Online || _actionInFlight) return;
             RunActionPost("/service/repair", null, "Восстановление...", "Сбрасываем NRPT/DNS, политики и перезапускаем службу");
         }
 
@@ -11449,23 +11660,48 @@ namespace UnityMeshVPNApp
             StringBuilder sb = new StringBuilder();
             sb.AppendLine("param([switch]$PauseOnEnd)");
             sb.AppendLine("$ErrorActionPreference = 'Continue'");
-            sb.AppendLine("try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch {}");
+            sb.AppendLine("try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8; $OutputEncoding = [System.Text.Encoding]::UTF8 } catch {}");
             sb.AppendLine("$base = 'C:\\Users\\Public\\Documents\\UnityMeshVPN'");
+            sb.AppendLine("$utf8NoBom = New-Object System.Text.UTF8Encoding($false)");
             sb.AppendLine("Get-Process -Name 'UnityMeshVPN' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue");
+            sb.AppendLine("$svc = Get-Service -Name 'UnityMeshVPN' -ErrorAction SilentlyContinue");
+            sb.AppendLine("if ($svc) { if ($svc.Status -ne 'Stopped') { Stop-Service -Name 'UnityMeshVPN' -Force -ErrorAction SilentlyContinue; try { $svc.WaitForStatus('Stopped', [TimeSpan]::FromSeconds(8)) } catch {} }; & sc.exe delete UnityMeshVPN | Out-Null }");
             sb.AppendLine("$t = Get-ScheduledTask -TaskName 'UnityMeshVPN' -ErrorAction SilentlyContinue");
             sb.AppendLine("if ($t) { Stop-ScheduledTask -TaskName 'UnityMeshVPN' -ErrorAction SilentlyContinue; Unregister-ScheduledTask -TaskName 'UnityMeshVPN' -Confirm:$false -ErrorAction SilentlyContinue }");
-            sb.AppendLine("Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { $_.ExecutablePath -like '*UnityMeshVPN*' -or ($_.CommandLine -and $_.CommandLine -like '*UnityMeshVPN*') } | ForEach-Object { if ($_.ProcessId -ne $PID) { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue } }");
+            sb.AppendLine("Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { $_.ExecutablePath -eq \"$base\\UnityMeshService.exe\" -or $_.ExecutablePath -eq \"$base\\bin\\xray.exe\" -or $_.ExecutablePath -eq \"$base\\bin\\sing-box.exe\" -or $_.ExecutablePath -like '*UnityMeshVPN*' -or ($_.CommandLine -and $_.CommandLine -like '*UnityMeshVPN*') } | ForEach-Object { if ($_.ProcessId -ne $PID) { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue } }");
+            sb.AppendLine("foreach ($pn in @('UnityMeshService','xray','sing-box')) { Get-Process -Name $pn -ErrorAction SilentlyContinue | Where-Object { $_.Path -and $_.Path -like '*UnityMeshVPN*' } | Stop-Process -Force -ErrorAction SilentlyContinue }");
             sb.AppendLine("Get-DnsClientNrptRule -ErrorAction SilentlyContinue | Where-Object { $_.Comment -eq 'UnityMeshDiscord' } | Remove-DnsClientNrptRule -Force -ErrorAction SilentlyContinue");
             sb.AppendLine("foreach ($pk in @('HKLM:\\SOFTWARE\\Policies\\Microsoft\\Edge','HKLM:\\SOFTWARE\\Policies\\Google\\Chrome','HKLM:\\SOFTWARE\\Policies\\BraveSoftware\\Brave','HKLM:\\SOFTWARE\\Policies\\Vivaldi','HKLM:\\SOFTWARE\\Policies\\Chromium')) {");
             sb.AppendLine("  $o = Get-ItemProperty -Path $pk -Name 'ProxySettings' -ErrorAction SilentlyContinue");
             sb.AppendLine("  if ($o -and ([string]$o.ProxySettings -match '127\\.0\\.0\\.1:108\\d\\d')) { Remove-ItemProperty -Path $pk -Name 'ProxySettings','WebRtcIPHandling','WebRtcLocalhostIpHandling','DnsOverHttpsMode' -ErrorAction SilentlyContinue }");
             sb.AppendLine("}");
+            sb.AppendLine("$wvKey = 'HKLM:\\SOFTWARE\\Policies\\Microsoft\\Edge\\WebView2\\AdditionalBrowserArguments'");
+            sb.AppendLine("if (Test-Path -LiteralPath $wvKey) { $wv = Get-Item -LiteralPath $wvKey -ErrorAction SilentlyContinue; if ($wv) { foreach ($pn in @($wv.GetValueNames())) { if (-not [string]::IsNullOrWhiteSpace($pn)) { $wvVal = [string]$wv.GetValue($pn); if ($wvVal -match '127\\.0\\.0\\.1:10[89]\\d\\d') { Remove-ItemProperty -LiteralPath $wvKey -Name $pn -ErrorAction SilentlyContinue } } } } }");
+            sb.AppendLine("try {");
+            sb.AppendLine("  $wsh = New-Object -ComObject WScript.Shell");
+            sb.AppendLine("  $scDirs = @('C:\\Users\\Public\\Desktop','C:\\ProgramData\\Microsoft\\Windows\\Start Menu\\Programs')");
+            sb.AppendLine("  Get-ChildItem 'C:\\Users' -Directory -ErrorAction SilentlyContinue | ForEach-Object { $u = $_.FullName; $scDirs += \"$u\\Desktop\"; $scDirs += \"$u\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs\"; $scDirs += \"$u\\AppData\\Roaming\\Microsoft\\Internet Explorer\\Quick Launch\\User Pinned\\TaskBar\" }");
+            sb.AppendLine("  foreach ($sd in $scDirs) { if (-not (Test-Path -LiteralPath $sd)) { continue }; Get-ChildItem -Path $sd -Filter '*.lnk' -Recurse -ErrorAction SilentlyContinue | ForEach-Object { try { $sc = $wsh.CreateShortcut($_.FullName); $m = [regex]::Match([string]$sc.Arguments, '^--launch-proxy\\s+\\d+\\s+\\d+\\s+\"([^\"]+)\"(?:\\s+(.*))?$'); if ([string]$sc.TargetPath -match '(?i)\\\\UnityMeshVPN\\.exe$' -and $m.Success) { $origExe = $m.Groups[1].Value.Trim().Trim('\"'); $origArgs = $m.Groups[2].Value.Trim(); $sc.TargetPath = $origExe; $sc.Arguments = $origArgs; $wDir = [System.IO.Path]::GetDirectoryName($origExe); if (-not [string]::IsNullOrWhiteSpace($wDir)) { $sc.WorkingDirectory = $wDir }; if (Test-Path -LiteralPath $origExe) { $sc.IconLocation = \"$origExe,0\" }; $sc.Save() } elseif ([string]$sc.Arguments -match '--proxy-server=\"socks5://127\\.0\\.0\\.1:108\\d\\d\"') { $cl = [regex]::Replace([string]$sc.Arguments, '--proxy-server=\"socks5://127\\.0\\.0\\.1:108\\d\\d\"\\s*', ''); $cl = [regex]::Replace($cl, '--proxy-bypass-list=\"[^\"]*\"\\s*', ''); $cl = [regex]::Replace($cl, '--force-webrtc-ip-handling-policy=\\S+\\s*', ''); $sc.Arguments = $cl.Trim(); $sc.Save() } } catch {} } }");
+            sb.AppendLine("} catch {}");
+            sb.AppendLine("Get-ChildItem 'C:\\Users' -Directory -ErrorAction SilentlyContinue | ForEach-Object {");
+            sb.AppendLine("  $u = $_.FullName");
+            sb.AppendLine("  foreach ($gRoot in @(\"$u\\AppData\\Roaming\\zen\\Profiles\",\"$u\\AppData\\Roaming\\Mozilla\\Firefox\\Profiles\",\"$u\\AppData\\Roaming\\librewolf\\Profiles\",\"$u\\AppData\\Roaming\\Waterfox\\Profiles\",\"$u\\AppData\\Roaming\\Floorp\\Profiles\")) {");
+            sb.AppendLine("    Get-ChildItem \"$gRoot\\*\\user.js\" -ErrorAction SilentlyContinue | ForEach-Object { try { $rawJs = [System.IO.File]::ReadAllText($_.FullName, $utf8NoBom); if ($rawJs -and $rawJs.Contains('// --- UnityMeshVPN Start ---')) { $cl = [regex]::Replace($rawJs, '(?s)(\\r?\\n)?// --- UnityMeshVPN Start ---.*?// --- UnityMeshVPN End ---(\\r?\\n)?', { param($m); if ($m.Groups[1].Success -and $m.Groups[2].Success) { return $m.Groups[1].Value }; if ((-not $m.Groups[1].Success) -and $m.Groups[2].Success -and $m.Index -gt 0 -and ($m.Index + $m.Length) -lt $rawJs.Length) { return $m.Groups[2].Value }; return '' }); if ([string]::IsNullOrWhiteSpace($cl)) { Remove-Item -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue } else { [System.IO.File]::WriteAllText($_.FullName, $cl, $utf8NoBom) } } elseif ($rawJs -and ($rawJs -match 'UnityMeshVPN|network\\.proxy\\.socks_port.*10808')) { $lines = @(Get-Content -LiteralPath $_.FullName -Encoding UTF8 -ErrorAction SilentlyContinue); $kept = @($lines | Where-Object { $_ -notmatch '^// UnityMeshVPN:' -and $_ -notmatch '^user_pref\\(\"network\\.proxy\\.' }); if ($kept.Count -eq 0) { Remove-Item -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue } else { [System.IO.File]::WriteAllLines($_.FullName, [string[]]$kept, $utf8NoBom) } } } catch {} }");
+            sb.AppendLine("    Get-ChildItem \"$gRoot\\*\\prefs.js\" -ErrorAction SilentlyContinue | ForEach-Object { try { $rawPr = [System.IO.File]::ReadAllText($_.FullName, $utf8NoBom); if ($rawPr -and ($rawPr -match 'network\\.proxy\\.socks\",\\s*\"127\\.0\\.0\\.1\"') -and ($rawPr -match 'network\\.proxy\\.socks_port\",\\s*108\\d\\d')) { $pLines = @(Get-Content -LiteralPath $_.FullName -Encoding UTF8 -ErrorAction SilentlyContinue); $pKept = @($pLines | Where-Object { $_ -notmatch '^user_pref\\(\"network\\.proxy\\.(type|socks|socks_port|socks_version|socks_remote_dns|no_proxies_on)\"' -and $_ -notmatch '^user_pref\\(\"media\\.peerconnection\\.ice\\.(default_address_only|no_host|proxy_only_if_behind_proxy)\"' -and $_ -notmatch '^user_pref\\(\"network\\.trr\\.mode\"' }); if ($pKept.Count -ne $pLines.Count) { [System.IO.File]::WriteAllLines($_.FullName, [string[]]$pKept, $utf8NoBom) } } } catch {} }");
+            sb.AppendLine("  }");
+            sb.AppendLine("  $spPaths = @(\"$u\\AppData\\Roaming\\Spotify\\prefs\")");
+            sb.AppendLine("  Get-ChildItem \"$u\\AppData\\Local\\Packages\\SpotifyAB.SpotifyMusic_*\\LocalState\\Spotify\\prefs\" -ErrorAction SilentlyContinue | ForEach-Object { $spPaths += $_.FullName }");
+            sb.AppendLine("  foreach ($sp in $spPaths) { if (Test-Path -LiteralPath $sp) { try { $lines = @(Get-Content -LiteralPath $sp -Encoding UTF8 -ErrorAction SilentlyContinue); $filt = @($lines | Where-Object { $_ -notmatch '^network\\.proxy\\.(mode|addr|type)=.*(10808|10811)' -and $_ -notmatch '^network\\.proxy\\.mode=4$' }); if ($filt.Count -ne $lines.Count) { [System.IO.File]::WriteAllLines($sp, [string[]]$filt, $utf8NoBom) } } catch {} } }");
+            sb.AppendLine("  foreach ($lnk in @(\"$u\\Desktop\\UnityMesh VPN.lnk\",\"$u\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs\\UnityMesh VPN.lnk\",\"$u\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs\\Обновить UnityMesh VPN.lnk\",\"$u\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs\\Удалить UnityMesh VPN.lnk\")) { if (Test-Path -LiteralPath $lnk) { Remove-Item -LiteralPath $lnk -Force -ErrorAction SilentlyContinue } }");
+            sb.AppendLine("  foreach ($ud in @(\"$u\\AppData\\Local\\UnityMeshVPN-Updater\", \"$u\\AppData\\Local\\UnityMeshVPN-Setup\")) { if (Test-Path -LiteralPath $ud) { Remove-Item -LiteralPath $ud -Recurse -Force -ErrorAction SilentlyContinue } }");
+            sb.AppendLine("}");
             sb.AppendLine("Remove-Item -LiteralPath 'HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\UnityMeshVPN' -Recurse -Force -ErrorAction SilentlyContinue");
-            sb.AppendLine("Get-ChildItem 'C:\\Users' -Directory -ErrorAction SilentlyContinue | ForEach-Object { $u = $_.FullName; foreach ($ud in @(\"$u\\AppData\\Local\\UnityMeshVPN-Updater\", \"$u\\AppData\\Local\\UnityMeshVPN-Setup\")) { if (Test-Path -LiteralPath $ud) { Remove-Item -LiteralPath $ud -Recurse -Force -ErrorAction SilentlyContinue } } }");
+            sb.AppendLine("Remove-ItemProperty -Path 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run' -Name 'UnityMeshVPN' -ErrorAction SilentlyContinue");
+            sb.AppendLine("Remove-ItemProperty -Path 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run' -Name 'UnityMeshVPN' -ErrorAction SilentlyContinue");
             sb.AppendLine("if (Test-Path -LiteralPath $base) { Start-Sleep -Milliseconds 400; Remove-Item -LiteralPath $base -Recurse -Force -ErrorAction SilentlyContinue }");
             sb.AppendLine("ipconfig /flushdns | Out-Null");
             sb.AppendLine("Write-Output 'UnityMeshVPN uninstalled cleanly.'");
-            sb.AppendLine("if ($PSCommandPath -and (Test-Path -LiteralPath $PSCommandPath)) { Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue }");
+            sb.AppendLine("if ($PSCommandPath -and (Test-Path -LiteralPath $PSCommandPath)) { try { [System.IO.File]::Delete($PSCommandPath) } catch { Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue } }");
             sb.AppendLine("if ($PauseOnEnd) { Write-Host 'Готово! Нажмите Enter для закрытия...'; try { [void](Read-Host) } catch { Start-Sleep -Seconds 3 } }");
             return sb.ToString();
         }
@@ -11577,6 +11813,7 @@ namespace UnityMeshVPNApp
             string diagHost = _vpnServerHost;
             int diagPort = (_lastStatus != null && _lastStatus.ActivePort > 0) ? _lastStatus.ActivePort : _vpnServerPort;
             bool vpnOn = (_lastStatus != null && _lastStatus.Online && _lastStatus.VpnEnabled);
+            bool fullVpn = (vpnOn && _lastStatus.FullVpn);
 
             Task.Factory.StartNew(delegate()
             {
@@ -11611,6 +11848,15 @@ namespace UnityMeshVPNApp
                 }
 
                 directIp = FetchIpString(null, 8000);
+                if (fullVpn)
+                {
+                    if (directIp == "ошибка")
+                    {
+                        string pIp = FetchIpString("http://127.0.0.1:10813", 8000);
+                        if (pIp != "ошибка" && pIp != "выкл") directIp = pIp + " (прокси)";
+                    }
+                    return string.Format("Весь трафик (Full VPN): {0}  \u2022  Пинг: {1}", directIp, pingStr);
+                }
                 if (vpnOn)
                 {
                     proxyIp = FetchIpString("http://127.0.0.1:10813", 10000);
@@ -12212,8 +12458,20 @@ namespace UnityMeshVPNApp
                         p.Start();
                         p.BeginOutputReadLine();
                         p.BeginErrorReadLine();
-                        p.WaitForExit();
-                        exitCode = p.ExitCode;
+                        if (!p.WaitForExit(180000))
+                        {
+                            try { p.Kill(); } catch { }
+                            if (string.IsNullOrEmpty(lastErr))
+                            {
+                                lastErr = "Превышено время ожидания обновления (180 с)";
+                            }
+                            exitCode = -1;
+                        }
+                        else
+                        {
+                            p.WaitForExit();
+                            exitCode = p.ExitCode;
+                        }
                     }
                 }
                 catch (Exception ex)
@@ -12224,6 +12482,11 @@ namespace UnityMeshVPNApp
                 this.Dispatcher.BeginInvoke(new Action(delegate()
                 {
                     _silentUpdateInFlight = false;
+                    if (_rootCard != null)
+                    {
+                        _rootCard.BeginAnimation(UIElement.OpacityProperty, null);
+                        _rootCard.Opacity = 1.0;
+                    }
                     if (_allowClose) return;
                     _updateBtn.IsEnabled = true;
                     if (exitCode == 0 || !string.IsNullOrEmpty(doneVer))
@@ -12416,6 +12679,7 @@ namespace UnityMeshVPNApp
             if (_updatingUi) return;
             bool enable = (_swAutostart.IsChecked == true);
             _autostartInFlight = true;
+            Interlocked.Increment(ref _statusEpoch);
             _swAutostart.IsEnabled = false;
             _cachedRegAutostart = enable;
             SetRegistryAutostart(enable);
@@ -12462,10 +12726,19 @@ namespace UnityMeshVPNApp
 
         private void SwFullVpn_Changed(object sender, RoutedEventArgs e)
         {
-            if (_updatingUi || _fullVpnInFlight || _actionInFlight) return;
+            if (_updatingUi) return;
             bool enable = (_swFullVpn.IsChecked == true);
+            if (_actionInFlight || _fullVpnInFlight || _bypassRuInFlight)
+            {
+                _updatingUi = true;
+                _swFullVpn.IsChecked = !enable;
+                _updatingUi = false;
+                return;
+            }
             _fullVpnInFlight = true;
+            Interlocked.Increment(ref _statusEpoch);
             _swFullVpn.IsEnabled = false;
+            if (_swBypassRu != null) _swBypassRu.IsEnabled = false;
             string apiPath = enable ? "/config/full_vpn/on" : "/config/full_vpn/off";
             Task.Factory.StartNew(delegate()
             {
@@ -12475,7 +12748,6 @@ namespace UnityMeshVPNApp
                 this.Dispatcher.BeginInvoke(new Action(delegate()
                 {
                     _fullVpnInFlight = false;
-                    _swFullVpn.IsEnabled = true;
                     if (_allowClose) return;
                     DaemonStatus st = (t.Exception == null) ? t.Result : new DaemonStatus();
                     if (st.Online)
@@ -12491,6 +12763,12 @@ namespace UnityMeshVPNApp
                         _updatingUi = true;
                         _swFullVpn.IsChecked = !enable;
                         _updatingUi = false;
+                        if (!_actionInFlight)
+                        {
+                            bool canCtrl = (_lastStatus != null && _lastStatus.Online && !_lastStatus.Starting);
+                            _swFullVpn.IsEnabled = canCtrl;
+                            if (_swBypassRu != null) _swBypassRu.IsEnabled = canCtrl;
+                        }
                         _diagText.Text = "Не удалось переключить Полный VPN: служба не ответила";
                         _diagText.Foreground = BrushFromHex("#C2A679");
                     }
@@ -12500,10 +12778,19 @@ namespace UnityMeshVPNApp
 
         private void SwBypassRu_Changed(object sender, RoutedEventArgs e)
         {
-            if (_updatingUi || _bypassRuInFlight) return;
+            if (_updatingUi) return;
             bool enable = (_swBypassRu.IsChecked == true);
+            if (_actionInFlight || _fullVpnInFlight || _bypassRuInFlight)
+            {
+                _updatingUi = true;
+                _swBypassRu.IsChecked = !enable;
+                _updatingUi = false;
+                return;
+            }
             _bypassRuInFlight = true;
+            Interlocked.Increment(ref _statusEpoch);
             _swBypassRu.IsEnabled = false;
+            if (_swFullVpn != null) _swFullVpn.IsEnabled = false;
             string apiPath = enable ? "/config/bypass_ru/on" : "/config/bypass_ru/off";
             Task.Factory.StartNew(delegate()
             {
@@ -12513,7 +12800,6 @@ namespace UnityMeshVPNApp
                 this.Dispatcher.BeginInvoke(new Action(delegate()
                 {
                     _bypassRuInFlight = false;
-                    _swBypassRu.IsEnabled = true;
                     if (_allowClose) return;
                     DaemonStatus st = (t.Exception == null) ? t.Result : new DaemonStatus();
                     if (st.Online)
@@ -12526,6 +12812,15 @@ namespace UnityMeshVPNApp
                     }
                     else
                     {
+                        _updatingUi = true;
+                        _swBypassRu.IsChecked = !enable;
+                        _updatingUi = false;
+                        if (!_actionInFlight)
+                        {
+                            bool canCtrl = (_lastStatus != null && _lastStatus.Online && !_lastStatus.Starting);
+                            _swBypassRu.IsEnabled = canCtrl;
+                            if (_swFullVpn != null) _swFullVpn.IsEnabled = canCtrl;
+                        }
                         _diagText.Text = "Не удалось применить настройку: служба не ответила";
                         _diagText.Foreground = BrushFromHex("#C2A679");
                     }
@@ -12700,13 +12995,21 @@ namespace UnityMeshVPNApp
             try
             {
                 if (string.IsNullOrEmpty(targetExe) || !File.Exists(targetExe)) return;
-                bool proxyListening = IsLocalPortOpen(httpPort, 100) || IsLocalPortOpen(socksPort, 100);
+                bool proxyListening = IsLocalPortOpen(httpPort, 80) || IsLocalPortOpen(socksPort, 80);
                 if (!proxyListening && File.Exists(StateJsonPath))
                 {
-                    for (int retry = 0; retry < 8 && !proxyListening; retry++)
+                    string statusRaw = CallDaemonRawJson("GET", "/status", null, 250);
+                    if (!string.IsNullOrEmpty(statusRaw))
                     {
-                        Thread.Sleep(150);
-                        proxyListening = IsLocalPortOpen(httpPort, 100) || IsLocalPortOpen(socksPort, 100);
+                        DaemonStatus quickSt = ParseStatusJsonPublic(statusRaw);
+                        if (quickSt != null && quickSt.Online && (quickSt.VpnEnabled || quickSt.Starting))
+                        {
+                            for (int retry = 0; retry < 8 && !proxyListening; retry++)
+                            {
+                                Thread.Sleep(150);
+                                proxyListening = IsLocalPortOpen(httpPort, 80) || IsLocalPortOpen(socksPort, 80);
+                            }
+                        }
                     }
                 }
                 ProcessStartInfo psi = new ProcessStartInfo();
@@ -12903,7 +13206,12 @@ namespace UnityMeshVPNApp
             }
             app.Run();
 
-            if (showEvent != null) { try { showEvent.Close(); } catch { } }
+            try { win.PrepareForSessionEnd(); } catch { }
+            if (showEvent != null)
+            {
+                try { showEvent.Set(); } catch { }
+                try { showEvent.Close(); } catch { }
+            }
             if (mutex != null) { try { mutex.ReleaseMutex(); mutex.Close(); } catch { } }
         }
     }

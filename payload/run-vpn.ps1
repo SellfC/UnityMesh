@@ -78,12 +78,32 @@ $tokenPath      = "$base\auth.token"
 $script:hy2Proc = $null
 $script:nativeServerHost = ""
 
+function Get-MonoSec {
+    return ([double][System.Diagnostics.Stopwatch]::GetTimestamp()) / ([double][System.Diagnostics.Stopwatch]::Frequency)
+}
+
+function Set-AdminOnlyFileAcl([string]$filePath) {
+    if ([string]::IsNullOrWhiteSpace($filePath) -or (-not (Test-Path -LiteralPath $filePath))) { return }
+    try {
+        $fs = New-Object System.Security.AccessControl.FileSecurity
+        $fs.SetAccessRuleProtection($true, $false)
+        $sysSid = New-Object System.Security.Principal.SecurityIdentifier("S-1-5-18")
+        $admSid = New-Object System.Security.Principal.SecurityIdentifier("S-1-5-32-544")
+        $rights = [System.Security.AccessControl.FileSystemRights]::FullControl
+        $allow  = [System.Security.AccessControl.AccessControlType]::Allow
+        $fs.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($sysSid, $rights, $allow)))
+        $fs.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($admSid, $rights, $allow)))
+        [System.IO.File]::SetAccessControl($filePath, $fs)
+    } catch {}
+}
+
 try { [System.Diagnostics.Process]::GetCurrentProcess().PriorityClass = [System.Diagnostics.ProcessPriorityClass]::Normal } catch {}
 
 if (-not ("UnityMeshHttpProxyShield" -as [type])) {
     $watcherCs = @'
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.Net;
 using System.Net.NetworkInformation;
@@ -109,6 +129,18 @@ public static class UnityMeshHttpProxyShield {
     private static int _backendReady = 0;
     private static int _backendPort = 10894;
     private static int _listenPort = 10813;
+    private static int _poolConfigured = 0;
+
+    private static void EnsureThreadPool() {
+        if (Interlocked.Exchange(ref _poolConfigured, 1) != 0) return;
+        try {
+            int minW, minIO;
+            ThreadPool.GetMinThreads(out minW, out minIO);
+            if (minW < 128 || minIO < 64) {
+                ThreadPool.SetMinThreads(Math.Max(minW, 128), Math.Max(minIO, 64));
+            }
+        } catch {}
+    }
 
     public static bool IsVpnActive {
         get { return Thread.VolatileRead(ref _vpnActive) != 0; }
@@ -127,12 +159,12 @@ public static class UnityMeshHttpProxyShield {
     }
 
     public static void Start(int listenPort, int backendPort) {
+        EnsureThreadPool();
         if (Interlocked.Exchange(ref _running, 1) != 0) return;
         _listenPort = listenPort;
         _backendPort = backendPort;
         try {
             _listener = new TcpListener(IPAddress.Loopback, _listenPort);
-            try { _listener.Server.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, true); } catch {}
             _listener.Start(64);
             _acceptThread = new Thread(AcceptLoop);
             _acceptThread.IsBackground = true;
@@ -158,6 +190,9 @@ public static class UnityMeshHttpProxyShield {
     public static void SetVpnActive(bool active) {
         if (active) {
             Interlocked.Exchange(ref _vpnActive, 1);
+            if (Thread.VolatileRead(ref _backendReady) == 0) {
+                try { _readyGate.Reset(); } catch {}
+            }
         } else {
             Interlocked.Exchange(ref _vpnActive, 0);
             Interlocked.Exchange(ref _backendReady, 0);
@@ -219,7 +254,8 @@ public static class UnityMeshHttpProxyShield {
         TcpClient client = state as TcpClient;
         if (client == null) return;
         TcpClient backend = null;
-        TcpSession sess = null;
+        TcpSession sess = new TcpSession { Client = client, Backend = null };
+        bool tracked = false;
         try {
             try { client.NoDelay = true; } catch {}
 
@@ -227,13 +263,18 @@ public static class UnityMeshHttpProxyShield {
                 return;
             }
 
-            int waited = 0;
+            lock (_sessLock) {
+                if (Thread.VolatileRead(ref _running) == 0 || Thread.VolatileRead(ref _vpnActive) == 0) return;
+                _sessions.Add(sess);
+                tracked = true;
+            }
+
+            Stopwatch waitSw = Stopwatch.StartNew();
             while (Thread.VolatileRead(ref _running) != 0 &&
                    Thread.VolatileRead(ref _vpnActive) != 0 &&
                    Thread.VolatileRead(ref _backendReady) == 0 &&
-                   waited < 10000) {
+                   waitSw.ElapsedMilliseconds < 10000) {
                 try { _readyGate.Wait(200); } catch {}
-                waited += 200;
             }
 
             if (Thread.VolatileRead(ref _running) == 0 ||
@@ -244,32 +285,35 @@ public static class UnityMeshHttpProxyShield {
 
             for (int attempt = 0; attempt < 5; attempt++) {
                 if (Thread.VolatileRead(ref _running) == 0 || Thread.VolatileRead(ref _vpnActive) == 0) return;
+                TcpClient b = null;
                 try {
-                    TcpClient b = new TcpClient();
+                    b = new TcpClient();
                     b.NoDelay = true;
                     b.Connect(IPAddress.Loopback, _backendPort);
                     backend = b;
                     break;
                 } catch {
+                    CloseClientQuiet(b);
                     Thread.Sleep(80);
                 }
             }
             if (backend == null) return;
 
-            sess = new TcpSession { Client = client, Backend = backend };
             lock (_sessLock) {
                 if (Thread.VolatileRead(ref _running) == 0 ||
                     Thread.VolatileRead(ref _vpnActive) == 0 ||
                     Thread.VolatileRead(ref _backendReady) == 0) {
                     CloseClientQuiet(backend);
+                    backend = null;
                     return;
                 }
-                _sessions.Add(sess);
+                sess.Backend = backend;
             }
 
             NetworkStream cStream = client.GetStream();
             NetworkStream bStream = backend.GetStream();
             ManualResetEventSlim c2bDone = new ManualResetEventSlim(false);
+            int remaining = 2;
 
             ThreadPool.QueueUserWorkItem(delegate(object _) {
                 try {
@@ -287,6 +331,9 @@ public static class UnityMeshHttpProxyShield {
                     CloseClientQuiet(backend);
                 } finally {
                     try { c2bDone.Set(); } catch {}
+                    if (Interlocked.Decrement(ref remaining) == 0) {
+                        try { c2bDone.Dispose(); } catch {}
+                    }
                 }
             });
 
@@ -305,11 +352,16 @@ public static class UnityMeshHttpProxyShield {
                 CloseClientQuiet(backend);
             }
 
-            try { c2bDone.Wait(15000); } catch {}
-            try { c2bDone.Dispose(); } catch {}
+            try { cStream.ReadTimeout = 1500; } catch {}
+            try { c2bDone.Wait(1500); } catch {}
+            CloseClientQuiet(client);
+            CloseClientQuiet(backend);
+            if (Interlocked.Decrement(ref remaining) == 0) {
+                try { c2bDone.Dispose(); } catch {}
+            }
         } catch {
         } finally {
-            if (sess != null) {
+            if (tracked) {
                 lock (_sessLock) { _sessions.Remove(sess); }
             }
             CloseClientQuiet(backend);
@@ -323,6 +375,7 @@ public static class UnityMeshAppProxyShield {
         public int ListenPort;
         public int BackendPort;
         public bool IsSocks;
+        public bool StrictVpnOnly;
         public TcpListener Listener;
         public Thread AcceptThread;
         public volatile bool Active;
@@ -338,7 +391,8 @@ public static class UnityMeshAppProxyShield {
     private static readonly Dictionary<int, PortSlot> _ports = new Dictionary<int, PortSlot>();
     private static readonly object _sessLock = new object();
     private static readonly HashSet<TcpSession> _sessions = new HashSet<TcpSession>();
-    private static readonly ManualResetEventSlim _readyGate = new ManualResetEventSlim(true);
+    private static readonly ManualResetEventSlim _readyGate = new ManualResetEventSlim(false);
+    private static readonly Encoding HttpHdrEncoding = Encoding.GetEncoding(28591);
     private static int _running = 1;
     private static int _vpnActive = 0;
     private static int _backendReady = 0;
@@ -379,11 +433,22 @@ public static class UnityMeshAppProxyShield {
     }
 
     public static int SyncPorts(int[] listenPorts, int[] backendPorts, bool[] isSocksFlags) {
+        if (listenPorts == null || backendPorts == null || isSocksFlags == null) {
+            return ListeningPortCount;
+        }
+        int len = Math.Min(listenPorts.Length, Math.Min(backendPorts.Length, isSocksFlags.Length));
+        return SyncPorts(listenPorts, backendPorts, isSocksFlags, new bool[len]);
+    }
+
+    public static int SyncPorts(int[] listenPorts, int[] backendPorts, bool[] isSocksFlags, bool[] strictVpnFlags) {
         EnsureThreadPool();
         if (listenPorts == null || backendPorts == null || isSocksFlags == null) {
             return ListeningPortCount;
         }
         int len = Math.Min(listenPorts.Length, Math.Min(backendPorts.Length, isSocksFlags.Length));
+        if (strictVpnFlags != null) {
+            len = Math.Min(len, strictVpnFlags.Length);
+        }
         List<int> removedPorts = new List<int>();
         lock (_portLock) {
             Interlocked.Exchange(ref _running, 1);
@@ -409,12 +474,14 @@ public static class UnityMeshAppProxyShield {
                 int lp = listenPorts[i];
                 int bp = backendPorts[i];
                 bool isSocks = isSocksFlags[i];
+                bool strictVpn = (strictVpnFlags != null) && strictVpnFlags[i];
                 if (lp <= 0 || bp <= 0) continue;
 
                 PortSlot existing;
                 if (_ports.TryGetValue(lp, out existing) && existing != null && existing.Active && existing.Listener != null) {
                     existing.BackendPort = bp;
                     existing.IsSocks = isSocks;
+                    existing.StrictVpnOnly = strictVpn;
                     continue;
                 }
 
@@ -427,12 +494,12 @@ public static class UnityMeshAppProxyShield {
                 TcpListener listener = null;
                 try {
                     listener = new TcpListener(IPAddress.Loopback, lp);
-                    try { listener.Server.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, true); } catch {}
                     listener.Start(128);
                     PortSlot slot = new PortSlot {
                         ListenPort = lp,
                         BackendPort = bp,
                         IsSocks = isSocks,
+                        StrictVpnOnly = strictVpn,
                         Listener = listener,
                         Active = true
                     };
@@ -475,6 +542,9 @@ public static class UnityMeshAppProxyShield {
     public static void SetVpnActive(bool active) {
         if (active) {
             Interlocked.Exchange(ref _vpnActive, 1);
+            if (Thread.VolatileRead(ref _backendReady) == 0) {
+                try { _readyGate.Reset(); } catch {}
+            }
         } else {
             Interlocked.Exchange(ref _vpnActive, 0);
             Interlocked.Exchange(ref _backendReady, 0);
@@ -544,16 +614,20 @@ public static class UnityMeshAppProxyShield {
     private static void AcceptLoop(object state) {
         PortSlot slot = state as PortSlot;
         if (slot == null) return;
-        while (Thread.VolatileRead(ref _running) != 0 && slot.Active) {
-            try {
-                TcpListener l = slot.Listener;
-                if (l == null) break;
-                TcpClient client = l.AcceptTcpClient();
-                ThreadPool.QueueUserWorkItem(new WaitCallback(HandleClient), new object[] { slot, client });
-            } catch {
-                if (Thread.VolatileRead(ref _running) == 0 || !slot.Active) break;
-                Thread.Sleep(25);
+        try {
+            while (Thread.VolatileRead(ref _running) != 0 && slot.Active) {
+                try {
+                    TcpListener l = slot.Listener;
+                    if (l == null) break;
+                    TcpClient client = l.AcceptTcpClient();
+                    ThreadPool.QueueUserWorkItem(new WaitCallback(HandleClient), new object[] { slot, client });
+                } catch {
+                    if (Thread.VolatileRead(ref _running) == 0 || !slot.Active) break;
+                    Thread.Sleep(25);
+                }
             }
+        } finally {
+            slot.Active = false;
         }
     }
 
@@ -564,75 +638,86 @@ public static class UnityMeshAppProxyShield {
         TcpClient client = args[1] as TcpClient;
         if (slot == null || client == null) return;
 
+        TcpSession sess = new TcpSession { ListenPort = slot.ListenPort, Client = client, Remote = null };
+        bool tracked = false;
         try {
             try { client.NoDelay = true; } catch {}
-            if (Thread.VolatileRead(ref _running) == 0 || !slot.Active) return;
+            lock (_sessLock) {
+                if (Thread.VolatileRead(ref _running) == 0 || !slot.Active) return;
+                _sessions.Add(sess);
+                tracked = true;
+            }
 
             if (Thread.VolatileRead(ref _vpnActive) != 0) {
-                int waited = 0;
+                Stopwatch waitSw = Stopwatch.StartNew();
                 while (Thread.VolatileRead(ref _running) != 0 &&
                        slot.Active &&
                        Thread.VolatileRead(ref _vpnActive) != 0 &&
                        Thread.VolatileRead(ref _backendReady) == 0 &&
-                       waited < 10000) {
+                       waitSw.ElapsedMilliseconds < 10000) {
                     try { _readyGate.Wait(200); } catch {}
-                    waited += 200;
                 }
                 if (Thread.VolatileRead(ref _running) == 0 || !slot.Active) return;
 
                 if (Thread.VolatileRead(ref _vpnActive) != 0) {
                     if (Thread.VolatileRead(ref _backendReady) == 0) return;
-                    HandleVpnBackend(slot, client);
+                    HandleVpnBackend(slot, client, sess);
                     return;
                 }
             }
 
+            if (slot.StrictVpnOnly) {
+                return;
+            }
+
             if (slot.IsSocks) {
-                HandleDirectSocks5(slot, client);
+                HandleDirectSocks5(slot, client, sess);
             } else {
-                HandleDirectHttp(slot, client);
+                HandleDirectHttp(slot, client, sess);
             }
         } catch {
         } finally {
+            if (tracked) {
+                lock (_sessLock) { _sessions.Remove(sess); }
+            }
+            CloseClientQuiet(sess.Remote);
             CloseClientQuiet(client);
         }
     }
 
-    private static void HandleVpnBackend(PortSlot slot, TcpClient client) {
+    private static void HandleVpnBackend(PortSlot slot, TcpClient client, TcpSession sess) {
         TcpClient backend = null;
-        TcpSession sess = null;
         try {
             int bp = Thread.VolatileRead(ref slot.BackendPort);
             for (int attempt = 0; attempt < 5; attempt++) {
                 if (Thread.VolatileRead(ref _running) == 0 || !slot.Active || Thread.VolatileRead(ref _vpnActive) == 0) return;
+                TcpClient b = null;
                 try {
-                    TcpClient b = new TcpClient();
+                    b = new TcpClient();
                     b.NoDelay = true;
                     b.Connect(IPAddress.Loopback, bp);
                     backend = b;
                     break;
                 } catch {
+                    CloseClientQuiet(b);
                     Thread.Sleep(80);
                 }
             }
             if (backend == null) return;
 
-            sess = new TcpSession { ListenPort = slot.ListenPort, Client = client, Remote = backend };
             lock (_sessLock) {
                 if (Thread.VolatileRead(ref _running) == 0 ||
                     !slot.Active ||
                     Thread.VolatileRead(ref _vpnActive) == 0 ||
                     Thread.VolatileRead(ref _backendReady) == 0) {
                     CloseClientQuiet(backend);
+                    backend = null;
                     return;
                 }
-                _sessions.Add(sess);
+                sess.Remote = backend;
             }
             PumpBidirectional(client, backend);
         } finally {
-            if (sess != null) {
-                lock (_sessLock) { _sessions.Remove(sess); }
-            }
             CloseClientQuiet(backend);
         }
     }
@@ -654,16 +739,31 @@ public static class UnityMeshAppProxyShield {
             cleanHost = cleanHost.Substring(1, cleanHost.Length - 2);
         }
 
+        Stopwatch totalSw = Stopwatch.StartNew();
         List<IPAddress> candidates = new List<IPAddress>();
         IPAddress literalIp;
         if (IPAddress.TryParse(cleanHost, out literalIp)) {
             candidates.Add(literalIp);
         } else {
-            IPAddress[] all;
+            IPAddress[] all = null;
+            IAsyncResult dnsIar = null;
             try {
-                all = Dns.GetHostAddresses(cleanHost);
+                dnsIar = Dns.BeginGetHostAddresses(cleanHost, null, null);
+                while (!dnsIar.IsCompleted) {
+                    if (Thread.VolatileRead(ref _running) == 0 || Thread.VolatileRead(ref _vpnActive) != 0) return null;
+                    int remDns = totalTimeoutMs - (int)totalSw.ElapsedMilliseconds;
+                    if (remDns <= 0) return null;
+                    try { dnsIar.AsyncWaitHandle.WaitOne(Math.Min(100, remDns)); } catch { break; }
+                }
+                if (dnsIar.IsCompleted) {
+                    all = Dns.EndGetHostAddresses(dnsIar);
+                }
             } catch {
                 return null;
+            } finally {
+                if (dnsIar != null) {
+                    try { dnsIar.AsyncWaitHandle.Close(); } catch {}
+                }
             }
             if (all == null || all.Length == 0) return null;
             for (int i = 0; i < all.Length && candidates.Count < 4; i++) {
@@ -679,28 +779,28 @@ public static class UnityMeshAppProxyShield {
         }
         if (candidates.Count == 0) return null;
 
-        DateTime totalDeadline = DateTime.UtcNow.AddMilliseconds(totalTimeoutMs);
         for (int idx = 0; idx < candidates.Count; idx++) {
             if (Thread.VolatileRead(ref _running) == 0 || Thread.VolatileRead(ref _vpnActive) != 0) return null;
-            int remMs = (int)(totalDeadline - DateTime.UtcNow).TotalMilliseconds;
+            int remMs = totalTimeoutMs - (int)totalSw.ElapsedMilliseconds;
             if (remMs <= 0) break;
 
             int attemptBudget = (candidates.Count > 1 && idx < candidates.Count - 1) ? Math.Min(remMs, 3500) : remMs;
             IPAddress ip = candidates[idx];
             TcpClient tcp = null;
+            IAsyncResult iar = null;
             try {
                 tcp = new TcpClient(ip.AddressFamily);
                 try { tcp.NoDelay = true; } catch {}
-                IAsyncResult iar = tcp.BeginConnect(ip, port, null, null);
-                DateTime attemptDeadline = DateTime.UtcNow.AddMilliseconds(attemptBudget);
+                iar = tcp.BeginConnect(ip, port, null, null);
+                Stopwatch attSw = Stopwatch.StartNew();
                 while (!iar.IsCompleted) {
                     if (Thread.VolatileRead(ref _running) == 0 || Thread.VolatileRead(ref _vpnActive) != 0) {
                         CloseClientQuiet(tcp);
                         return null;
                     }
-                    int left = (int)(attemptDeadline - DateTime.UtcNow).TotalMilliseconds;
+                    int left = attemptBudget - (int)attSw.ElapsedMilliseconds;
                     if (left <= 0) break;
-                    try { iar.AsyncWaitHandle.WaitOne(Math.Min(150, left)); } catch { break; }
+                    try { iar.AsyncWaitHandle.WaitOne(Math.Min(120, left)); } catch { break; }
                 }
                 if (iar.IsCompleted) {
                     tcp.EndConnect(iar);
@@ -713,14 +813,17 @@ public static class UnityMeshAppProxyShield {
                 CloseClientQuiet(tcp);
             } catch {
                 CloseClientQuiet(tcp);
+            } finally {
+                if (iar != null) {
+                    try { iar.AsyncWaitHandle.Close(); } catch {}
+                }
             }
         }
         return null;
     }
 
-    private static void HandleDirectSocks5(PortSlot slot, TcpClient client) {
+    private static void HandleDirectSocks5(PortSlot slot, TcpClient client, TcpSession sess) {
         TcpClient remote = null;
-        TcpSession sess = null;
         try {
             NetworkStream cStream = client.GetStream();
             cStream.ReadTimeout = 15000;
@@ -773,7 +876,6 @@ public static class UnityMeshAppProxyShield {
                 return;
             }
 
-            sess = new TcpSession { ListenPort = slot.ListenPort, Client = client, Remote = remote };
             lock (_sessLock) {
                 if (Thread.VolatileRead(ref _running) == 0 ||
                     !slot.Active ||
@@ -783,16 +885,13 @@ public static class UnityMeshAppProxyShield {
                     remote = null;
                     return;
                 }
-                _sessions.Add(sess);
+                sess.Remote = remote;
             }
 
             cStream.Write(new byte[] { 0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0 }, 0, 10);
             cStream.ReadTimeout = Timeout.Infinite;
             PumpBidirectional(client, remote);
         } finally {
-            if (sess != null) {
-                lock (_sessLock) { _sessions.Remove(sess); }
-            }
             CloseClientQuiet(remote);
         }
     }
@@ -806,7 +905,8 @@ public static class UnityMeshAppProxyShield {
             int rb = s.IndexOf(']');
             if (rb <= 1) return false;
             host = s.Substring(1, rb - 1);
-            if (rb + 1 < s.Length && s[rb + 1] == ':') {
+            if (rb + 1 < s.Length) {
+                if (s[rb + 1] != ':') return false;
                 int p;
                 if (!int.TryParse(s.Substring(rb + 2), out p) || p <= 0 || p > 65535) return false;
                 port = p;
@@ -836,14 +936,13 @@ public static class UnityMeshAppProxyShield {
 
     private static void SendHttpError(NetworkStream cStream, string statusLine) {
         try {
-            byte[] b = Encoding.ASCII.GetBytes(statusLine + "\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            byte[] b = HttpHdrEncoding.GetBytes(statusLine + "\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
             cStream.Write(b, 0, b.Length);
         } catch {}
     }
 
-    private static void HandleDirectHttp(PortSlot slot, TcpClient client) {
+    private static void HandleDirectHttp(PortSlot slot, TcpClient client, TcpSession sess) {
         TcpClient remote = null;
-        TcpSession sess = null;
         try {
             NetworkStream cStream = client.GetStream();
             cStream.ReadTimeout = 15000;
@@ -860,7 +959,7 @@ public static class UnityMeshAppProxyShield {
             }
             if (hdrEnd <= 4) return;
 
-            string rawHeader = Encoding.ASCII.GetString(buf, 0, hdrEnd - 4);
+            string rawHeader = HttpHdrEncoding.GetString(buf, 0, hdrEnd - 4);
             string[] lines = rawHeader.Split(new string[] { "\r\n" }, StringSplitOptions.None);
             if (lines.Length == 0) return;
 
@@ -871,6 +970,7 @@ public static class UnityMeshAppProxyShield {
             }
             string method = reqParts[0].Trim();
             string target = reqParts[1].Trim();
+            string httpVer = (reqParts.Length >= 3 && reqParts[2].StartsWith("HTTP/1.0", StringComparison.OrdinalIgnoreCase)) ? "HTTP/1.0" : "HTTP/1.1";
             int extraLen = totalRead - hdrEnd;
 
             if (string.Equals(method, "CONNECT", StringComparison.OrdinalIgnoreCase)) {
@@ -885,7 +985,6 @@ public static class UnityMeshAppProxyShield {
                     SendHttpError(cStream, "HTTP/1.1 502 Bad Gateway");
                     return;
                 }
-                sess = new TcpSession { ListenPort = slot.ListenPort, Client = client, Remote = remote };
                 lock (_sessLock) {
                     if (Thread.VolatileRead(ref _running) == 0 ||
                         !slot.Active ||
@@ -894,9 +993,9 @@ public static class UnityMeshAppProxyShield {
                         remote = null;
                         return;
                     }
-                    _sessions.Add(sess);
+                    sess.Remote = remote;
                 }
-                byte[] okResp = Encoding.ASCII.GetBytes("HTTP/1.1 200 Connection Established\r\n\r\n");
+                byte[] okResp = HttpHdrEncoding.GetBytes("HTTP/1.1 200 Connection Established\r\n\r\n");
                 cStream.Write(okResp, 0, okResp.Length);
                 if (extraLen > 0) {
                     remote.GetStream().Write(buf, hdrEnd, extraLen);
@@ -906,18 +1005,25 @@ public static class UnityMeshAppProxyShield {
                 return;
             }
 
+            if (target.StartsWith("https://", StringComparison.OrdinalIgnoreCase)) {
+                SendHttpError(cStream, "HTTP/1.1 501 Not Implemented");
+                return;
+            }
+
             string hostHdr = null;
+            bool hasUpgrade = false;
             for (int i = 1; i < lines.Length; i++) {
                 if (lines[i].StartsWith("Host:", StringComparison.OrdinalIgnoreCase)) {
                     hostHdr = lines[i].Substring(5).Trim();
-                    break;
+                } else if (lines[i].StartsWith("Upgrade:", StringComparison.OrdinalIgnoreCase)) {
+                    hasUpgrade = true;
                 }
             }
 
             string httpHost = null;
             int httpPort = 80;
             string pathAndQuery = target;
-            if (target.StartsWith("http://", StringComparison.OrdinalIgnoreCase) || target.StartsWith("https://", StringComparison.OrdinalIgnoreCase)) {
+            if (target.StartsWith("http://", StringComparison.OrdinalIgnoreCase)) {
                 try {
                     Uri u = new Uri(target, UriKind.Absolute);
                     httpHost = u.DnsSafeHost;
@@ -940,26 +1046,31 @@ public static class UnityMeshAppProxyShield {
             }
 
             StringBuilder sb = new StringBuilder();
-            sb.Append(method).Append(" ").Append(pathAndQuery).Append(" HTTP/1.1\r\n");
+            sb.Append(method).Append(" ").Append(pathAndQuery).Append(" ").Append(httpVer).Append("\r\n");
             bool sawHost = false;
             for (int i = 1; i < lines.Length; i++) {
                 string ln = lines[i];
                 if (string.IsNullOrEmpty(ln)) continue;
-                if (ln.StartsWith("Proxy-Connection:", StringComparison.OrdinalIgnoreCase) ||
-                    ln.StartsWith("Connection:", StringComparison.OrdinalIgnoreCase)) {
+                if (ln.StartsWith("Proxy-Connection:", StringComparison.OrdinalIgnoreCase)) {
+                    continue;
+                }
+                if (!hasUpgrade && ln.StartsWith("Connection:", StringComparison.OrdinalIgnoreCase)) {
                     continue;
                 }
                 if (ln.StartsWith("Host:", StringComparison.OrdinalIgnoreCase)) sawHost = true;
                 sb.Append(ln).Append("\r\n");
             }
             if (!sawHost) {
-                string hostLine = (httpPort == 80) ? httpHost : (httpHost + ":" + httpPort);
+                string hostFmt = httpHost.Contains(":") ? ("[" + httpHost + "]") : httpHost;
+                string hostLine = (httpPort == 80) ? hostFmt : (hostFmt + ":" + httpPort);
                 sb.Append("Host: ").Append(hostLine).Append("\r\n");
             }
-            sb.Append("Connection: close\r\n\r\n");
-            byte[] forwardHdr = Encoding.ASCII.GetBytes(sb.ToString());
+            if (!hasUpgrade) {
+                sb.Append("Connection: close\r\n");
+            }
+            sb.Append("\r\n");
+            byte[] forwardHdr = HttpHdrEncoding.GetBytes(sb.ToString());
 
-            sess = new TcpSession { ListenPort = slot.ListenPort, Client = client, Remote = remote };
             lock (_sessLock) {
                 if (Thread.VolatileRead(ref _running) == 0 ||
                     !slot.Active ||
@@ -968,7 +1079,7 @@ public static class UnityMeshAppProxyShield {
                     remote = null;
                     return;
                 }
-                _sessions.Add(sess);
+                sess.Remote = remote;
             }
 
             NetworkStream rStream = remote.GetStream();
@@ -976,21 +1087,84 @@ public static class UnityMeshAppProxyShield {
             if (extraLen > 0) {
                 rStream.Write(buf, hdrEnd, extraLen);
             }
-            cStream.ReadTimeout = Timeout.Infinite;
-            PumpBidirectional(client, remote);
-        } finally {
-            if (sess != null) {
-                lock (_sessLock) { _sessions.Remove(sess); }
+
+            if (hasUpgrade) {
+                cStream.ReadTimeout = Timeout.Infinite;
+                PumpBidirectional(client, remote);
+                return;
             }
+
+            cStream.ReadTimeout = Timeout.Infinite;
+            PumpState ps = StartC2RPump(client, remote, cStream, rStream);
+            try {
+                rStream.ReadTimeout = 15000;
+                byte[] rBuf = new byte[65536];
+                int rTotal = 0;
+                int rHdrEnd = -1;
+                while (rTotal < rBuf.Length) {
+                    int n = rStream.Read(rBuf, rTotal, rBuf.Length - rTotal);
+                    if (n <= 0) break;
+                    rTotal += n;
+                    rHdrEnd = FindHeaderEnd(rBuf, rTotal);
+                    if (rHdrEnd > 0) break;
+                }
+                rStream.ReadTimeout = Timeout.Infinite;
+                if (rHdrEnd > 4) {
+                    string rawResp = HttpHdrEncoding.GetString(rBuf, 0, rHdrEnd - 4);
+                    string[] rLines = rawResp.Split(new string[] { "\r\n" }, StringSplitOptions.None);
+                    bool is101 = (rLines.Length > 0 && rLines[0].IndexOf(" 101 ", StringComparison.Ordinal) >= 0);
+                    if (!is101) {
+                        StringBuilder rsb = new StringBuilder();
+                        rsb.Append(rLines[0]).Append("\r\n");
+                        for (int i = 1; i < rLines.Length; i++) {
+                            string rln = rLines[i];
+                            if (string.IsNullOrEmpty(rln)) continue;
+                            if (rln.StartsWith("Connection:", StringComparison.OrdinalIgnoreCase) ||
+                                rln.StartsWith("Proxy-Connection:", StringComparison.OrdinalIgnoreCase) ||
+                                rln.StartsWith("Keep-Alive:", StringComparison.OrdinalIgnoreCase)) {
+                                continue;
+                            }
+                            rsb.Append(rln).Append("\r\n");
+                        }
+                        rsb.Append("Connection: close\r\n\r\n");
+                        byte[] outHdr = HttpHdrEncoding.GetBytes(rsb.ToString());
+                        cStream.Write(outHdr, 0, outHdr.Length);
+                        int remBody = rTotal - rHdrEnd;
+                        if (remBody > 0) {
+                            cStream.Write(rBuf, rHdrEnd, remBody);
+                        }
+                    } else {
+                        cStream.Write(rBuf, 0, rTotal);
+                    }
+                } else if (rTotal > 0) {
+                    cStream.Write(rBuf, 0, rTotal);
+                } else {
+                    try { client.Client.Shutdown(SocketShutdown.Send); } catch {}
+                    WaitAndCleanupPump(ps, client, remote, cStream);
+                    return;
+                }
+            } catch {
+                CloseClientQuiet(client);
+                CloseClientQuiet(remote);
+                WaitAndCleanupPump(ps, client, remote, cStream);
+                return;
+            }
+            FinishR2C(ps, client, remote, cStream, rStream);
+        } finally {
             CloseClientQuiet(remote);
         }
     }
 
-    private static void PumpBidirectional(TcpClient client, TcpClient remote) {
-        NetworkStream cStream = client.GetStream();
-        NetworkStream rStream = remote.GetStream();
-        ManualResetEventSlim c2rDone = new ManualResetEventSlim(false);
+    private sealed class PumpState {
+        public ManualResetEventSlim Done;
+        public int Remaining;
+    }
 
+    private static PumpState StartC2RPump(TcpClient client, TcpClient remote, NetworkStream cStream, NetworkStream rStream) {
+        PumpState ps = new PumpState {
+            Done = new ManualResetEventSlim(false),
+            Remaining = 2
+        };
         ThreadPool.QueueUserWorkItem(delegate(object _) {
             try {
                 byte[] buf = new byte[32768];
@@ -1006,10 +1180,26 @@ public static class UnityMeshAppProxyShield {
                 CloseClientQuiet(client);
                 CloseClientQuiet(remote);
             } finally {
-                try { c2rDone.Set(); } catch {}
+                try { ps.Done.Set(); } catch {}
+                if (Interlocked.Decrement(ref ps.Remaining) == 0) {
+                    try { ps.Done.Dispose(); } catch {}
+                }
             }
         });
+        return ps;
+    }
 
+    private static void WaitAndCleanupPump(PumpState ps, TcpClient client, TcpClient remote, NetworkStream cStream) {
+        try { cStream.ReadTimeout = 1500; } catch {}
+        try { ps.Done.Wait(1500); } catch {}
+        CloseClientQuiet(client);
+        CloseClientQuiet(remote);
+        if (Interlocked.Decrement(ref ps.Remaining) == 0) {
+            try { ps.Done.Dispose(); } catch {}
+        }
+    }
+
+    private static void FinishR2C(PumpState ps, TcpClient client, TcpClient remote, NetworkStream cStream, NetworkStream rStream) {
         try {
             byte[] buf = new byte[32768];
             while (true) {
@@ -1024,9 +1214,14 @@ public static class UnityMeshAppProxyShield {
             CloseClientQuiet(client);
             CloseClientQuiet(remote);
         }
+        WaitAndCleanupPump(ps, client, remote, cStream);
+    }
 
-        try { c2rDone.Wait(15000); } catch {}
-        try { c2rDone.Dispose(); } catch {}
+    private static void PumpBidirectional(TcpClient client, TcpClient remote) {
+        NetworkStream cStream = client.GetStream();
+        NetworkStream rStream = remote.GetStream();
+        PumpState ps = StartC2RPump(client, remote, cStream, rStream);
+        FinishR2C(ps, client, remote, cStream, rStream);
     }
 }
 
@@ -1040,20 +1235,7 @@ public static class UnityMeshNetWatcher {
     private static long _lastNetTicks = 0;
 
     private static void OnPowerMode(object s, PowerModeChangedEventArgs e) {
-        if (e.Mode == PowerModes.Suspend) {
-            if (UnityMeshHttpProxyShield.IsVpnActive) {
-                UnityMeshHttpProxyShield.BeginRecovery();
-            }
-            if (UnityMeshAppProxyShield.IsVpnActive) {
-                UnityMeshAppProxyShield.BeginRecovery();
-            }
-        } else if (e.Mode == PowerModes.Resume) {
-            if (UnityMeshHttpProxyShield.IsVpnActive) {
-                UnityMeshHttpProxyShield.BeginRecovery();
-            }
-            if (UnityMeshAppProxyShield.IsVpnActive) {
-                UnityMeshAppProxyShield.BeginRecovery();
-            }
+        if (e.Mode == PowerModes.Resume) {
             Interlocked.Exchange(ref _wakePending, 1);
         }
     }
@@ -1362,8 +1544,13 @@ function Parse-UriQueryMap([string]$qStr) {
     foreach ($pair in ($qStr -split '&')) {
         if ([string]::IsNullOrWhiteSpace($pair)) { continue }
         $kv = $pair -split '=', 2
-        $k = ([Uri]::UnescapeDataString($kv[0])).Trim().ToLowerInvariant()
-        $v = if ($kv.Count -gt 1) { [Uri]::UnescapeDataString($kv[1]) } else { "" }
+        $kRaw = [string]$kv[0]
+        try { $k = ([Uri]::UnescapeDataString($kRaw)).Trim().ToLowerInvariant() } catch { $k = $kRaw.Trim().ToLowerInvariant() }
+        $v = ""
+        if ($kv.Count -gt 1) {
+            $vRaw = [string]$kv[1]
+            try { $v = [Uri]::UnescapeDataString($vRaw) } catch { $v = $vRaw }
+        }
         if ($k) { $map[$k] = $v }
     }
     return $map
@@ -1397,26 +1584,31 @@ function Detect-NodeCountry([string]$name, [bool]$isRu) {
             }
         }
     }
-    if ($n -match '(?i)(нидерланд|netherland|amsterdam|\bnl\b)') { return "NL" }
-    if ($n -match '(?i)(герман|german|frankfurt|\bde\b)') { return "DE" }
-    if ($n -match '(?i)(польш|poland|warsaw|\bpl\b)') { return "PL" }
-    if ($n -match '(?i)(финлянд|finland|helsinki|\bfi\b)') { return "FI" }
-    if ($n -match '(?i)(швец|sweden|stockholm|\bse\b)') { return "SE" }
-    if ($n -match '(?i)(инди|india|bangalore|mumbai|\bin\b)') { return "IN" }
-    if ($n -match '(?i)(франц|france|paris|\bfr\b)') { return "FR" }
-    if ($n -match '(?i)(великобр|london|\buk\b|\bgb\b)') { return "GB" }
-    if ($n -match '(?i)(сша|usa|united states|\bus\b)') { return "US" }
-    if ($n -match '(?i)(сингапур|singapore|\bsg\b)') { return "SG" }
-    if ($n -match '(?i)(турц|turkey|istanbul|\btr\b)') { return "TR" }
-    if ($n -match '(?i)(казах|kazakh|almaty|\bkz\b)') { return "KZ" }
-    if ($n -match '(?i)(украин|ukraine|\bua\b)') { return "UA" }
-    if ($n -match '(?i)(швейцар|switzerland|zurich|\bch\b)') { return "CH" }
-    if ($n -match '(?i)(австр|austria|vienna|\bat\b)') { return "AT" }
-    if ($n -match '(?i)(эстон|estonia|tallinn|\bee\b)') { return "EE" }
-    if ($n -match '(?i)(латв|latvia|riga|\blv\b)') { return "LV" }
-    if ($n -match '(?i)(литв|lithuania|vilnius|\blt\b)') { return "LT" }
-    if ($n -match '(?i)(чех|czech|prague|\bcz\b)') { return "CZ" }
-    if ($n -match '(?i)(евро|euro|\beu\b)') { return "EU" }
+    if ($n -match '(?i)(нидерланд|netherland|amsterdam)') { return "NL" }
+    if ($n -match '(?i)(герман|german|frankfurt)') { return "DE" }
+    if ($n -match '(?i)(польш|poland|warsaw)') { return "PL" }
+    if ($n -match '(?i)(финлянд|finland|helsinki)') { return "FI" }
+    if ($n -match '(?i)(швец|sweden|stockholm)') { return "SE" }
+    if ($n -match '(?i)(инди|india|bangalore|mumbai)') { return "IN" }
+    if ($n -match '(?i)(франц|france|paris)') { return "FR" }
+    if ($n -match '(?i)(великобр|london|britain|england)') { return "GB" }
+    if ($n -match '(?i)(сша|usa|united states)') { return "US" }
+    if ($n -match '(?i)(сингапур|singapore)') { return "SG" }
+    if ($n -match '(?i)(турц|turkey|istanbul)') { return "TR" }
+    if ($n -match '(?i)(казах|kazakh|almaty)') { return "KZ" }
+    if ($n -match '(?i)(украин|ukraine)') { return "UA" }
+    if ($n -match '(?i)(швейцар|switzerland|zurich)') { return "CH" }
+    if ($n -match '(?i)(австр|austria|vienna)') { return "AT" }
+    if ($n -match '(?i)(эстон|estonia|tallinn)') { return "EE" }
+    if ($n -match '(?i)(латв|latvia|riga)') { return "LV" }
+    if ($n -match '(?i)(литв|lithuania|vilnius)') { return "LT" }
+    if ($n -match '(?i)(чех|czech|prague)') { return "CZ" }
+    if ($n -match '(?i)(евро|euro)') { return "EU" }
+    if ($n -match '(?-i)\b(NL|DE|PL|FI|SE|IN|FR|UK|GB|US|SG|TR|KZ|UA|CH|AT|EE|LV|LT|CZ|EU)\b') {
+        $cc = $matches[1]
+        if ($cc -eq "UK") { return "GB" }
+        return $cc
+    }
     return "WW"
 }
 
@@ -1462,17 +1654,34 @@ function Parse-SubscriptionUri([string]$uriLine, [string]$subId, [int]$idx) {
             $isRu = Test-IsRuNode $nm $vmHost
             $cCode = Detect-NodeCountry $nm $isRu
             $nKey = Get-NodeStableKey "vmess" $vmHost $vmPort $nm
+            $vmNet = if ($vm.net) { ([string]$vm.net).ToLowerInvariant() } else { "tcp" }
+            $vmTlsRaw = ""
+            if ($vm.tls -is [bool]) {
+                $vmTlsRaw = if ([bool]$vm.tls) { "tls" } else { "none" }
+            } elseif ($null -ne $vm.tls) {
+                $vmTlsRaw = ([string]$vm.tls).Trim().ToLowerInvariant()
+                if ($vmTlsRaw -eq "true" -or $vmTlsRaw -eq "1") { $vmTlsRaw = "tls" }
+                elseif ([string]::IsNullOrWhiteSpace($vmTlsRaw)) { $vmTlsRaw = "none" }
+            } else {
+                $vmTlsRaw = "none"
+            }
+            $vmInsec = ""
+            if ($null -ne $vm.allowInsecure -and ([string]$vm.allowInsecure -in @("True", "true", "1"))) { $vmInsec = "1" }
+            elseif ($null -ne $vm.'skip-cert-verify' -and ([string]$vm.'skip-cert-verify' -in @("True", "true", "1"))) { $vmInsec = "1" }
             $qMap = @{
-                uuid = [string]$vm.id
-                aid  = $(if ($null -ne $vm.aid) { [int]$vm.aid } else { 0 })
-                scy  = $(if ($vm.scy) { [string]$vm.scy } else { "auto" })
-                type = $(if ($vm.net) { ([string]$vm.net).ToLowerInvariant() } else { "tcp" })
-                security = $(if ($vm.tls) { ([string]$vm.tls).ToLowerInvariant() } else { "none" })
-                path = [string]$vm.path
-                host = [string]$vm.host
-                sni  = $(if ($vm.sni) { [string]$vm.sni } else { [string]$vm.host })
-                fp   = [string]$vm.fp
-                alpn = [string]$vm.alpn
+                uuid          = [string]$vm.id
+                aid           = $(if ($null -ne $vm.aid) { [int]$vm.aid } else { 0 })
+                scy           = $(if ($vm.scy) { [string]$vm.scy } else { "auto" })
+                type          = $vmNet
+                security      = $vmTlsRaw
+                path          = [string]$vm.path
+                host          = [string]$vm.host
+                sni           = $(if ($vm.sni) { [string]$vm.sni } else { [string]$vm.host })
+                fp            = [string]$vm.fp
+                alpn          = [string]$vm.alpn
+                servicename   = $(if ($vmNet -eq "grpc") { [string]$vm.path } else { "" })
+                mode          = $(if ($vmNet -eq "grpc") { [string]$vm.type } else { "" })
+                allowinsecure = $vmInsec
             }
             return @{
                 id       = ("sub_" + $subId + "_" + $nKey)
@@ -1497,15 +1706,21 @@ function Parse-SubscriptionUri([string]$uriLine, [string]$subId, [int]$idx) {
     }
 
     if ($scheme -eq "ss" -and ($body -notmatch '@')) {
-        $decSs = ConvertFrom-SafeBase64 $body
-        if ($decSs) { $body = $decSs }
+        $ssSplit = $body -split '\?', 2
+        $ssMain = $ssSplit[0].TrimEnd('/')
+        $decSs = ConvertFrom-SafeBase64 $ssMain
+        if ($decSs) {
+            $body = if ($ssSplit.Count -gt 1 -and $ssSplit[1]) { $decSs + "?" + $ssSplit[1] } else { $decSs }
+        }
     }
 
-    if ($body -notmatch '^([^@]+)@(\[[^\]]+\]|[^:/?#]+):(\d+)(?:[^?#]*)(?:\?(.*))?$') { return $null }
+    if ($body -notmatch '^(.+)@(\[[^\]]+\]|[^:/?#]+)(?::(\d+))?(?:[^?#]*)(?:\?(.*))?$') { return $null }
     $userRaw = $matches[1]
     $hostStr = $matches[2].Trim('[', ']')
-    $portVal = 0
-    if (-not [int]::TryParse($matches[3], [ref]$portVal)) { return $null }
+    $portVal = 443
+    if ($matches[3]) {
+        if (-not [int]::TryParse($matches[3], [ref]$portVal)) { return $null }
+    }
     $qStr = if ($matches[4]) { $matches[4] } else { "" }
 
     if ([string]::IsNullOrWhiteSpace($hostStr) -or ($hostStr -in @("127.0.0.1", "0.0.0.0", "localhost")) -or $portVal -le 0 -or $portVal -gt 65535) {
@@ -1565,7 +1780,12 @@ function Rebuild-SubscriptionNodes($sub, $oldRttByKey) {
     $seenKeys = @{}
     $idx = 0
     foreach ($u in @($sub.raw_uris)) {
-        $parsed = Parse-SubscriptionUri ([string]$u) ([string]$sub.id) $idx
+        $parsed = $null
+        try {
+            $parsed = Parse-SubscriptionUri ([string]$u) ([string]$sub.id) $idx
+        } catch {
+            $parsed = $null
+        }
         $idx++
         if ($null -eq $parsed) { continue }
         if ($seenKeys.ContainsKey($parsed.key)) { continue }
@@ -1704,6 +1924,7 @@ function Save-Subscriptions {
         }
         $json = $payloadObj | ConvertTo-Json -Depth 8 -Compress
         [System.IO.File]::WriteAllText($subsPath, $json, $utf8NoBom)
+        Set-AdminOnlyFileAcl $subsPath
     } catch {
         Write-DaemonLog "ERROR saving subscriptions.json: $_"
     }
@@ -2664,58 +2885,50 @@ function Update-GeckoProfiles([string]$geckoRel, [int]$port, [bool]$enable, [boo
         $profRoot = Join-Path $_.FullName ("AppData\Roaming\" + $geckoRel)
         if (-not (Test-Path $profRoot)) { return }
         Get-ChildItem -Path $profRoot -Directory -ErrorAction SilentlyContinue | ForEach-Object {
-            $profDir = $_.FullName
-            $userJs = Join-Path $profDir "user.js"
-            $existing = if (Test-Path $userJs) { Get-Content -Path $userJs -Raw -Encoding UTF8 -ErrorAction SilentlyContinue } else { "" }
-            if ($null -eq $existing) { $existing = "" }
-            if ($isZenBuiltin -and $enable -and ($existing -match 'network\.proxy\.socks_port",\s*10808') -and ($existing -match 'media\.peerconnection\.ice\.proxy_only_if_behind_proxy')) {
-                return
-            }
-            $cleaned = [regex]::Replace($existing, '(?s)\r?\n?// --- UnityMeshVPN Start ---.*?// --- UnityMeshVPN End ---\r?\n?', '')
-            if ($enable -and $port -gt 0) {
-                $prefix = if (-not [string]::IsNullOrEmpty($cleaned) -and -not $cleaned.EndsWith("`n")) { "`r`n" } else { "" }
-                $block = $prefix +
-                    "// --- UnityMeshVPN Start ---`r`n" +
-                    "user_pref(`"network.proxy.type`", 1);`r`n" +
-                    "user_pref(`"network.proxy.socks`", `"127.0.0.1`");`r`n" +
-                    "user_pref(`"network.proxy.socks_port`", $port);`r`n" +
-                    "user_pref(`"network.proxy.socks_version`", 5);`r`n" +
-                    "user_pref(`"network.proxy.socks_remote_dns`", true);`r`n" +
-                    "user_pref(`"network.proxy.no_proxies_on`", `"localhost, 127.0.0.1, 192.168.0.0/16, 10.0.0.0/8`");`r`n" +
-                    "user_pref(`"media.peerconnection.ice.default_address_only`", true);`r`n" +
-                    "user_pref(`"media.peerconnection.ice.no_host`", true);`r`n" +
-                    "user_pref(`"media.peerconnection.ice.proxy_only_if_behind_proxy`", true);`r`n" +
-                    "user_pref(`"network.trr.mode`", 5);`r`n" +
-                    "// --- UnityMeshVPN End ---`r`n"
-                $targetContent = $cleaned + $block
-                if ($targetContent -ne $existing) {
-                    [System.IO.File]::WriteAllText($userJs, $targetContent, $utf8NoBom)
-                    Write-DaemonLog "Configured Gecko user.js (port=$port): $userJs"
+            try {
+                $profDir = $_.FullName
+                $userJs = Join-Path $profDir "user.js"
+                $existing = if (Test-Path $userJs) { Get-Content -Path $userJs -Raw -Encoding UTF8 -ErrorAction SilentlyContinue } else { "" }
+                if ($null -eq $existing) { $existing = "" }
+                if ($isZenBuiltin -and $enable -and ($existing -match 'network\.proxy\.socks_port",\s*10808') -and ($existing -match 'media\.peerconnection\.ice\.proxy_only_if_behind_proxy')) {
+                    return
                 }
-            } else {
-                Clean-GeckoPrefsJs $profDir
-                if ($ResetToSystem) {
-                    $prefix = if (-not [string]::IsNullOrEmpty($cleaned) -and -not $cleaned.EndsWith("`n")) { "`r`n" } else { "" }
-                    $resetBlock = $prefix +
+                $cleaned = [regex]::Replace($existing, '(?s)\r?\n?// --- UnityMeshVPN Start ---.*?// --- UnityMeshVPN End ---\r?\n?', "`r`n")
+                $cleaned = $cleaned.Trim("`r", "`n")
+                if ($enable -and $port -gt 0) {
+                    $prefix = if (-not [string]::IsNullOrEmpty($cleaned)) { $cleaned + "`r`n" } else { "" }
+                    $block =
                         "// --- UnityMeshVPN Start ---`r`n" +
-                        "user_pref(`"network.proxy.type`", 5);`r`n" +
-                        "user_pref(`"network.proxy.socks`", `"`");`r`n" +
-                        "user_pref(`"network.proxy.socks_port`", 0);`r`n" +
+                        "user_pref(`"network.proxy.type`", 1);`r`n" +
+                        "user_pref(`"network.proxy.socks`", `"127.0.0.1`");`r`n" +
+                        "user_pref(`"network.proxy.socks_port`", $port);`r`n" +
+                        "user_pref(`"network.proxy.socks_version`", 5);`r`n" +
+                        "user_pref(`"network.proxy.socks_remote_dns`", true);`r`n" +
+                        "user_pref(`"network.proxy.no_proxies_on`", `"localhost, 127.0.0.1, 192.168.0.0/16, 10.0.0.0/8`");`r`n" +
+                        "user_pref(`"media.peerconnection.ice.default_address_only`", true);`r`n" +
+                        "user_pref(`"media.peerconnection.ice.no_host`", true);`r`n" +
+                        "user_pref(`"media.peerconnection.ice.proxy_only_if_behind_proxy`", true);`r`n" +
+                        "user_pref(`"network.trr.mode`", 5);`r`n" +
                         "// --- UnityMeshVPN End ---`r`n"
-                    $targetContent = $cleaned + $resetBlock
+                    $targetContent = $prefix + $block
                     if ($targetContent -ne $existing) {
                         [System.IO.File]::WriteAllText($userJs, $targetContent, $utf8NoBom)
-                        Write-DaemonLog "Reset Gecko user.js to system proxy: $userJs"
+                        Write-DaemonLog "Configured Gecko user.js (port=$port): $userJs"
                     }
-                } elseif (Test-Path $userJs) {
-                    if ([string]::IsNullOrWhiteSpace($cleaned)) {
-                        Remove-Item -Path $userJs -Force -ErrorAction SilentlyContinue
-                        Write-DaemonLog "Removed UnityMeshVPN Gecko user.js: $userJs"
-                    } elseif ($cleaned -ne $existing) {
-                        [System.IO.File]::WriteAllText($userJs, $cleaned, $utf8NoBom)
-                        Write-DaemonLog "Cleaned UnityMeshVPN block from Gecko user.js: $userJs"
+                } else {
+                    Clean-GeckoPrefsJs $profDir
+                    if (Test-Path $userJs) {
+                        if ([string]::IsNullOrWhiteSpace($cleaned)) {
+                            Remove-Item -Path $userJs -Force -ErrorAction SilentlyContinue
+                            Write-DaemonLog "Removed UnityMeshVPN Gecko user.js: $userJs"
+                        } elseif ($cleaned -ne $existing.Trim("`r", "`n") -or $existing.Contains("// --- UnityMeshVPN Start ---")) {
+                            [System.IO.File]::WriteAllText($userJs, ($cleaned + "`r`n"), $utf8NoBom)
+                            Write-DaemonLog "Cleaned UnityMeshVPN block from Gecko user.js: $userJs"
+                        }
                     }
                 }
+            } catch {
+                Write-DaemonLog "WARNING: Update-GeckoProfiles error in $($_.FullName): $_"
             }
         }
     }
@@ -2848,12 +3061,16 @@ function Suspend-AllProxyHooks {
         $spec = Resolve-BrowserSpec ([string]$a.exe) ""
         if ($spec) {
             if ($spec.mode -eq "gecko") {
-                Update-GeckoProfiles $spec.gecko_rel 0 $false $false -ResetToSystem
+                Update-GeckoProfiles $spec.gecko_rel 0 $false $false
             } elseif ($spec.mode -eq "chromium_lnk") {
                 Update-BrowserShortcuts $spec.exe 0 $false
             }
-        } elseif (-not [bool]$a.builtin -and ($a.mode -eq "chromium" -or (Test-IsChromiumApp ([string]$a.exe)))) {
-            Update-BrowserShortcuts ([string]$a.exe) 0 $false
+        } elseif (-not [bool]$a.builtin) {
+            if ($a.mode -eq "chromium" -or (Test-IsChromiumApp ([string]$a.exe))) {
+                Update-BrowserShortcuts ([string]$a.exe) 0 $false
+            } elseif ($a.mode -eq "proxy_env") {
+                Update-ProxyEnvShortcuts ([string]$a.exe) 0 0 $false
+            }
         }
     }
 }
@@ -2948,6 +3165,10 @@ function Sync-InstalledBrowsers([switch]$ClearIgnored) {
             $httpPort = 10809
         } else {
             $port = Allocate-CustomPort
+            if ($port -le 0) {
+                Write-DaemonLog "WARNING: Port pool exhausted while syncing browser '$($spec.name)'; skipping."
+                continue
+            }
             $httpPort = $port + 100
         }
         $safeKey = ($spec.key -replace '[^a-z0-9_-]', '')
@@ -2989,11 +3210,19 @@ function Sync-AppProxyShieldPorts {
     $listenList = New-Object System.Collections.Generic.List[int]
     $backendList = New-Object System.Collections.Generic.List[int]
     $socksList = New-Object System.Collections.Generic.List[bool]
+    $strictList = New-Object System.Collections.Generic.List[bool]
 
     $seen[10808] = $true
     $listenList.Add(10808)
     $backendList.Add(20808)
     $socksList.Add($true)
+    $strictList.Add($false)
+
+    $seen[10812] = $true
+    $listenList.Add(10812)
+    $backendList.Add(20812)
+    $socksList.Add($true)
+    $strictList.Add($true)
 
     foreach ($a in $script:state.apps) {
         $p = [int]$a.port
@@ -3002,6 +3231,7 @@ function Sync-AppProxyShieldPorts {
             $listenList.Add($p)
             $backendList.Add($p + 10000)
             $socksList.Add($true)
+            $strictList.Add($false)
         }
         $hp = [int]$a.http_port
         if ($hp -gt 0 -and (-not $seen.ContainsKey($hp))) {
@@ -3009,12 +3239,13 @@ function Sync-AppProxyShieldPorts {
             $listenList.Add($hp)
             $backendList.Add($hp + 10000)
             $socksList.Add($false)
+            $strictList.Add($false)
         }
     }
 
     try {
         $prevCount = [UnityMeshAppProxyShield]::ListeningPortCount
-        $newCount = [UnityMeshAppProxyShield]::SyncPorts($listenList.ToArray(), $backendList.ToArray(), $socksList.ToArray())
+        $newCount = [UnityMeshAppProxyShield]::SyncPorts($listenList.ToArray(), $backendList.ToArray(), $socksList.ToArray(), $strictList.ToArray())
         if ($newCount -ne $prevCount) {
             Write-DaemonLog "Synced AppProxyShield ports ($newCount listening: $($listenList.ToArray() -join ','))"
         }
@@ -3291,47 +3522,61 @@ $script:xrayMode       = "stopped"
 $script:connectedAt    = $null
 $script:vpnServerHost  = ""
 $script:vpnServerPort  = 0
-$script:lastXrayStartedAt = [DateTime]::MinValue
-$script:lastWakeAt        = [DateTime]::MinValue
-$script:lastClockSyncAt   = [DateTime]::MinValue
-$script:lastHasNet        = $false
-$script:lastNetFingerprint = ""
-$script:healthProbeReq    = $null
-$script:healthProbeIar    = $null
-$script:healthProbeResp   = $null
-$script:healthProbeStream = $null
-$script:healthProbeReadIar = $null
-$script:healthProbeBuf    = $null
-$script:healthProbeBytes  = 0
+$script:lastXrayStartedAt    = [DateTime]::MinValue
+$script:lastXrayStartedMono  = 0.0
+$script:lastWakeAt           = [DateTime]::MinValue
+$script:lastWakeMono         = -10000.0
+$script:lastClockSyncAt      = [DateTime]::MinValue
+$script:lastClockSyncMono    = -10000.0
+$script:lastHasNet           = $false
+$script:lastNetFingerprint   = ""
+$script:healthProbeReq       = $null
+$script:healthProbeIar       = $null
+$script:healthProbeResp      = $null
+$script:healthProbeStream    = $null
+$script:healthProbeReadIar   = $null
+$script:healthProbeBuf       = $null
+$script:healthProbeBytes     = 0
 $script:healthProbeIsPayload = $false
-$script:healthProbeCounter = 0
+$script:lastHealthProbeFailedPayload = $false
+$script:healthProbeCounter   = 0
 $script:healthProbeStartedAt = [DateTime]::MinValue
-$script:probe36kPrimaryUrl  = "https://unitymesh.bond/probe-36k.bin"
-$script:probe36kFallbackUrl = "https://speed.cloudflare.com/__down?bytes=36864"
-$script:probe36kMinBytes    = 32768
+$script:healthProbeStartedMono = 0.0
+$script:probe36kPrimaryUrl   = "https://unitymesh.bond/probe-36k.bin"
+$script:probe36kFallbackUrl  = "https://speed.cloudflare.com/__down?bytes=36864"
+$script:probe36kMinBytes     = 32768
 $script:domCaptureActive      = $false
 $script:domCaptureStartedAt   = [DateTime]::MinValue
 $script:domCaptureStartOffset = [int64]0
 $script:lastAccessLogTrimAt   = [DateTime]::MinValue
-$script:healthFailCount      = 0
-$script:failoverStreak       = 0
-$script:healthProbeToggle    = $false
-$script:lastHealthProbeAt    = [DateTime]::MinValue
-$script:healthIntervalSec    = 15
+$script:lastAccessLogTrimMono = 0.0
+$script:healthFailCount       = 0
+$script:failoverStreak        = 0
+$script:healthProbeToggle     = $false
+$script:lastHealthProbeAt     = [DateTime]::MinValue
+$script:lastHealthProbeMono   = -10000.0
+$script:healthIntervalSec     = 15
 $script:healthRetryIntervalSec = 1
-$script:healthProbeTimeoutMs = 3500
-$script:lastProbeRttMs       = -1
-$script:lastLiveProbeRttMs   = -1
-$script:highRttStreak        = 0
-$script:lastDegradeSwitchAt  = [DateTime]::MinValue
+$script:healthProbeTimeoutMs  = 3500
+$script:lastProbeRttMs        = -1
+$script:lastLiveProbeRttMs    = -1
+$script:highRttStreak         = 0
+$script:lastDegradeSwitchAt   = [DateTime]::MinValue
+$script:lastDegradeSwitchMono = -10000.0
 $script:degradeRttThresholdMs = 420
 $script:degradeStreakRequired = 2
-$script:degradeCooldownSec   = 90
-$script:socksDeadStreak      = 0
-$script:profileFailStreak    = @{}
-$script:profilePenaltyUntil  = @{}
-$script:profileQuality       = @{}
-$script:profileStableSince   = [DateTime]::MinValue
+$script:degradeCooldownSec    = 90
+$script:socksDeadStreak       = 0
+$script:profileFailStreak     = @{}
+$script:profilePenaltyUntil   = @{}
+$script:profilePenaltyUntilMono = @{}
+$script:profileQuality        = @{}
+$script:profileStableSince    = [DateTime]::MinValue
+$script:profileStableSinceMono = -1.0
+$script:cachedSpotifyIps      = @()
+$script:sbFailStreak          = 0
+$script:sbNextRetryMono       = 0.0
+$script:lastTunCleanMono      = 0.0
 
 function Mark-ProfileFailed([string]$profileId) {
     if ([string]::IsNullOrWhiteSpace($profileId)) { return }
@@ -3342,15 +3587,17 @@ function Mark-ProfileFailed([string]$profileId) {
     $script:profileFailStreak[$profileId] = $cnt
     $penSec = if ($cnt -eq 1) { 90 } elseif ($cnt -eq 2) { 180 } else { 360 }
     $script:profilePenaltyUntil[$profileId] = (Get-Date).AddSeconds($penSec)
+    $script:profilePenaltyUntilMono[$profileId] = (Get-MonoSec) + [double]$penSec
     $script:profileStableSince = [DateTime]::MinValue
+    $script:profileStableSinceMono = -1.0
     Record-ProfileProbeResult $profileId $false -1
     Write-DaemonLog "Profile penalty ($profileId): fail#$cnt -> ${penSec}s cooldown"
 }
 
 function Test-ProfilePenalized([string]$profileId) {
     if ([string]::IsNullOrWhiteSpace($profileId)) { return $false }
-    if ($script:profilePenaltyUntil.ContainsKey($profileId)) {
-        if ((Get-Date) -lt $script:profilePenaltyUntil[$profileId]) {
+    if ($script:profilePenaltyUntilMono.ContainsKey($profileId)) {
+        if ((Get-MonoSec) -lt [double]$script:profilePenaltyUntilMono[$profileId]) {
             return $true
         }
     }
@@ -3360,13 +3607,16 @@ function Test-ProfilePenalized([string]$profileId) {
 function Clear-ProfilePenalty([string]$profileId) {
     if ([string]::IsNullOrWhiteSpace($profileId)) { return }
     if ($script:profilePenaltyUntil.ContainsKey($profileId)) { $script:profilePenaltyUntil.Remove($profileId) }
+    if ($script:profilePenaltyUntilMono.ContainsKey($profileId)) { $script:profilePenaltyUntilMono.Remove($profileId) }
     if ($script:profileFailStreak.ContainsKey($profileId)) { $script:profileFailStreak.Remove($profileId) }
 }
 
 function Clear-AllProfilePenalties {
     $script:profileFailStreak.Clear()
     $script:profilePenaltyUntil.Clear()
+    $script:profilePenaltyUntilMono.Clear()
     $script:profileStableSince = [DateTime]::MinValue
+    $script:profileStableSinceMono = -1.0
 }
 
 function Record-ProfileProbeResult([string]$profileId, [bool]$ok, [int]$rttMs) {
@@ -3441,6 +3691,7 @@ $script:geodataIntervalDays   = 7
 $script:geodataManualPending  = $false
 
 $script:cacheLastAt    = [DateTime]::MinValue
+$script:cacheLastMono  = -10000.0
 $script:cachedTunUp    = $false
 $script:cachedTunMet   = 0
 $script:cachedDefIface = ""
@@ -3450,7 +3701,7 @@ $script:activeSingBoxLocalDns = ""
 
 function Refresh-NetCache([switch]$Force) {
     if (-not $Force) {
-        if (((Get-Date) - $script:cacheLastAt).TotalSeconds -lt 15) {
+        if (((Get-MonoSec) - $script:cacheLastMono) -lt 15.0) {
             return
         }
         try {
@@ -3473,6 +3724,7 @@ function Refresh-NetCache([switch]$Force) {
             }
         } catch {}
         $script:cacheLastAt = Get-Date
+        $script:cacheLastMono = Get-MonoSec
         return
     }
 
@@ -3485,7 +3737,7 @@ function Refresh-NetCache([switch]$Force) {
     $defRoute = $allDefRoutes | Select-Object -First 1
     $script:cachedDefIface = if ($defRoute) { [string]$defRoute.InterfaceAlias } else { "" }
 
-    $physRoute = $allDefRoutes | Where-Object { $_.InterfaceAlias -notmatch '(?i)(unitymesh|wintun|wireguard|happ|tap|loopback)' } | Select-Object -First 1
+    $physRoute = $allDefRoutes | Where-Object { $_.InterfaceAlias -notmatch '(?i)(unitymesh|wintun|wireguard|happ|tap|loopback|vethernet)' } | Select-Object -First 1
     if ($null -eq $physRoute) { $physRoute = $defRoute }
     if ($physRoute) {
         $dnsObj = Get-DnsClientServerAddress -InterfaceIndex $physRoute.InterfaceIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue
@@ -3509,10 +3761,23 @@ function Refresh-NetCache([switch]$Force) {
     $nrptRule = Get-DnsClientNrptRule -ErrorAction SilentlyContinue | Where-Object { $_.Comment -eq "UnityMeshDiscord" } | Select-Object -First 1
     $script:cachedNrpt = ($null -ne $nrptRule)
     $script:cacheLastAt = Get-Date
+    $script:cacheLastMono = Get-MonoSec
 }
 
 function Get-NetFingerprint {
     try {
+        $routeMetricByIdx = @{}
+        try {
+            $defRoutes = @(Get-NetRoute -DestinationPrefix "0.0.0.0/0" -AddressFamily IPv4 -ErrorAction SilentlyContinue)
+            foreach ($rt in $defRoutes) {
+                $rIdx = [int]$rt.InterfaceIndex
+                $rMet = [int]$rt.RouteMetric + [int]$rt.InterfaceMetric
+                if (-not $routeMetricByIdx.ContainsKey($rIdx) -or $rMet -lt [int]$routeMetricByIdx[$rIdx]) {
+                    $routeMetricByIdx[$rIdx] = $rMet
+                }
+            }
+        } catch {}
+
         $nics = [System.Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces()
         $candidates = New-Object System.Collections.Generic.List[object]
         foreach ($nic in $nics) {
@@ -3551,15 +3816,18 @@ function Get-NetFingerprint {
             }
             if ([string]::IsNullOrEmpty($dns)) { $dns = $gw }
 
-            $prio = 1000
-            if ($script:cachedDefIface -and ([string]$nic.Name -eq $script:cachedDefIface)) {
-                $prio = -1
-            } else {
-                try {
-                    $v4p = $props.GetIPv4Properties()
-                    if ($null -ne $v4p) { $prio = [int]$v4p.Index }
-                } catch {}
-            }
+            $prio = 100000
+            try {
+                $v4p = $props.GetIPv4Properties()
+                if ($null -ne $v4p) {
+                    $ifIdx = [int]$v4p.Index
+                    if ($routeMetricByIdx.ContainsKey($ifIdx)) {
+                        $prio = [int]$routeMetricByIdx[$ifIdx]
+                    } else {
+                        $prio = 50000 + $ifIdx
+                    }
+                }
+            } catch {}
 
             $candidates.Add([ordered]@{
                 prio        = $prio
@@ -3650,7 +3918,7 @@ function Remember-NetworkProfile([string]$profileId) {
 function Build-XrayInboundsInfo {
     $inbounds = @()
     # Internal dedicated inbounds (always follow global VPN state)
-    $inbounds += '{"tag":"in-singbox","listen":"127.0.0.1","port":10812,"protocol":"socks","settings":{"auth":"noauth","udp":true,"ip":"127.0.0.1"},"sniffing":{"enabled":true,"destOverride":["http","tls"],"routeOnly":true}}'
+    $inbounds += '{"tag":"in-singbox","listen":"127.0.0.1","port":20812,"protocol":"socks","settings":{"auth":"noauth","udp":true,"ip":"127.0.0.1"},"sniffing":{"enabled":true,"destOverride":["http","tls","quic"],"routeOnly":true}}'
     $inbounds += '{"tag":"in-diag-http","listen":"127.0.0.1","port":10894,"protocol":"http"}'
 
     $proxyTags = @("in-singbox", "in-diag-http")
@@ -3669,7 +3937,7 @@ function Build-XrayInboundsInfo {
         if ([int]$a.port -le 0) { continue }
         $tagSocks = "in-" + $a.id
         $inbounds += ('{{"tag":"{0}","listen":"127.0.0.1","port":{1},"protocol":"socks","settings":{{"auth":"noauth","udp":true,"ip":"127.0.0.1"}},"sniffing":{{"enabled":true,"destOverride":["http","tls","quic"],"routeOnly":true}}}}' -f (Escape-JsonAscii $tagSocks), ([int]$a.port + 10000))
-        if ([bool]$a.enabled) { $proxyTags += $tagSocks } else { $directTags += $tagSocks }
+        if ([bool]$a.enabled -or ([int]$a.port -eq 10808)) { $proxyTags += $tagSocks } else { $directTags += $tagSocks }
 
         if ([int]$a.http_port -gt 0) {
             $tagHttp = "in-" + $a.id + "-http"
@@ -3690,7 +3958,7 @@ function Build-XrayRoutingRules([string[]]$proxyTags, [string[]]$directTags, [bo
     if ($includeApiRule) {
         $rules += '{"ruleTag":"api-rule","type":"field","inboundTag":["api-in"],"outboundTag":"api"}'
     }
-    $rules += '{"type":"field","ip":["127.0.0.0/8","10.0.0.0/8","172.16.0.0/12","192.168.0.0/16"],"outboundTag":"direct"}'
+    $rules += '{"type":"field","ip":["127.0.0.0/8","10.0.0.0/8","172.16.0.0/12","192.168.0.0/16","169.254.0.0/16","100.64.0.0/10","::1/128","fe80::/10","fc00::/7"],"outboundTag":"direct"}'
     if ($directTags.Count -gt 0) {
         $rules += ('{{"type":"field","inboundTag":{0},"outboundTag":"direct"}}' -f (Format-JsonStringArray $directTags))
     }
@@ -3772,13 +4040,15 @@ function Build-SubXrayStreamSettings($qMap, [string]$defaultHost, [string]$schem
     }
 
     if ($sec -eq "reality") {
+        $spxVal = if ($qMap["spx"]) { [string]$qMap["spx"] } else { "/" }
+        if ($spxVal -match '%(?![0-9A-Fa-f]{2})') { $spxVal = "/" }
         $ss.security = "reality"
         $ss.realitySettings = [ordered]@{
             fingerprint = $(if ($qMap["fp"]) { $qMap["fp"] } else { "chrome" })
             serverName  = $(if ($qMap["sni"]) { $qMap["sni"] } else { $defaultHost })
             publicKey   = [string]$qMap["pbk"]
             shortId     = [string]$qMap["sid"]
-            spiderX     = $(if ($qMap["spx"]) { $qMap["spx"] } else { "/" })
+            spiderX     = $spxVal
         }
     } elseif ($sec -eq "tls") {
         $ss.security = "tls"
@@ -3818,7 +4088,8 @@ function Build-XrayOutboundsForProfile($prof) {
             $qMap = $parsedNode.info.query
             $encStr = if ($qMap["encryption"]) { $qMap["encryption"] } else { "none" }
             $userObj = [ordered]@{ id = [string]$parsedNode.info.user; encryption = $encStr }
-            if ($qMap["flow"]) { $userObj.flow = [string]$qMap["flow"] }
+            $flowVal = if ($qMap["flow"]) { ([string]$qMap["flow"]).Trim() } else { "" }
+            if (-not [string]::IsNullOrWhiteSpace($flowVal) -and $flowVal.ToLowerInvariant() -ne "none") { $userObj.flow = $flowVal }
             $ob = [ordered]@{
                 tag            = "proxy"
                 protocol       = "vless"
@@ -3835,11 +4106,21 @@ function Build-XrayOutboundsForProfile($prof) {
             }
         } elseif ($prof.scheme -eq "vmess") {
             $vm = $parsedNode.info
-            $qMap = @{ type = $vm.type; security = $vm.security; path = $vm.path; host = $vm.host; sni = $vm.sni; fp = $vm.fp; alpn = $vm.alpn }
+            if ($vm.ContainsKey("uuid")) {
+                $qMap = @{ type = $vm.type; security = $vm.security; path = $vm.path; host = $vm.host; sni = $vm.sni; fp = $vm.fp; alpn = $vm.alpn; servicename = $vm.servicename; mode = $vm.mode; allowinsecure = $vm.allowinsecure }
+                $vmId = [string]$vm.uuid
+                $vmAid = [int]$vm.aid
+                $vmScy = if ($vm.scy) { [string]$vm.scy } else { "auto" }
+            } else {
+                $qMap = $vm.query
+                $vmId = [string]$vm.user
+                $vmAid = if ($qMap -and $qMap["aid"]) { [int]$qMap["aid"] } else { 0 }
+                $vmScy = if ($qMap -and $qMap["scy"]) { [string]$qMap["scy"] } else { "auto" }
+            }
             $ob = [ordered]@{
                 tag            = "proxy"
                 protocol       = "vmess"
-                settings       = [ordered]@{ vnext = @( [ordered]@{ address = $pHost; port = $pPort; users = @( [ordered]@{ id = [string]$vm.uuid; alterId = [int]$vm.aid; security = [string]$vm.scy } ) } ) }
+                settings       = [ordered]@{ vnext = @( [ordered]@{ address = $pHost; port = $pPort; users = @( [ordered]@{ id = $vmId; alterId = $vmAid; security = $vmScy } ) } ) }
                 streamSettings = (Build-SubXrayStreamSettings $qMap $pHost "vmess")
             }
         } elseif ($prof.scheme -eq "ss") {
@@ -3941,6 +4222,7 @@ function Prepare-XrayRuntimeConfig([bool]$vpnOn) {
             $inboundsJson = "[" + ($inbounds -join ",") + "]"
             $json = '{{"log":{{"loglevel":"warning","access":"none"}},"inbounds":{0},"outbounds":[{{"tag":"direct","protocol":"freedom"}}]}}' -f $inboundsJson
             [System.IO.File]::WriteAllText($xrayRuntimeCfg, $json, $utf8NoBom)
+            Set-AdminOnlyFileAcl $xrayRuntimeCfg
             return $xrayRuntimeCfg
         }
 
@@ -3969,6 +4251,7 @@ function Prepare-XrayRuntimeConfig([bool]$vpnOn) {
             $inboundsJson, $built.outboundsJson, $routingJson, $accessLogEsc, $dnsJson
 
         [System.IO.File]::WriteAllText($xrayRuntimeCfg, $json, $utf8NoBom)
+        Set-AdminOnlyFileAcl $xrayRuntimeCfg
         Write-DaemonLog "Prepared xray runtime config (vpn=$vpnOn, profile=$($prof.id), port=$($prof.port), proxyTags=$($info.proxyTags.Count), directTags=$($info.directTags.Count))"
         return $xrayRuntimeCfg
     } catch {
@@ -3986,6 +4269,7 @@ function Hot-UpdateXrayRouting {
         $routingJson = Build-XrayRoutingRules $info.proxyTags $info.directTags $true
         $rulesPayload = '{{"routing":{0}}}' -f $routingJson
         [System.IO.File]::WriteAllText($xrayRulesCfg, $rulesPayload, $utf8NoBom)
+        Set-AdminOnlyFileAcl $xrayRulesCfg
         $apiOut = & $xrayExe api adrules -s 127.0.0.1:10819 -t 3 $xrayRulesCfg 2>&1
         if ($LASTEXITCODE -eq 0) {
             Write-DaemonLog "Hot-updated xray routing rules (proxyTags=$($info.proxyTags.Count), directTags=$($info.directTags.Count))"
@@ -4025,8 +4309,10 @@ function Build-Hy2SingBoxConfigJson($prof, [int]$socksPort, [int]$httpPort) {
             password    = [string]$parsedNode.info.user
             tls         = $tlsObj
         }
-        if ($qMap["obfs"]) {
-            $hy2Ob.obfs = [ordered]@{ type = [string]$qMap["obfs"]; password = [string]$qMap["obfs-password"] }
+        $obfsType = if ($qMap["obfs"]) { ([string]$qMap["obfs"]).Trim().ToLowerInvariant() } else { "" }
+        $obfsPwd  = if ($qMap["obfs-password"]) { [string]$qMap["obfs-password"] } else { "" }
+        if (-not [string]::IsNullOrWhiteSpace($obfsType) -and $obfsType -ne "none" -and (-not [string]::IsNullOrWhiteSpace($obfsPwd))) {
+            $hy2Ob.obfs = [ordered]@{ type = $obfsType; password = $obfsPwd }
         }
         return ([ordered]@{ log = [ordered]@{ level = "warn" }; inbounds = $inbs; outbounds = @( $hy2Ob ); route = [ordered]@{ final = "hy2" } } | ConvertTo-Json -Depth 10 -Compress)
     }
@@ -4068,6 +4354,11 @@ function Stop-Hy2Relay {
         }
     } catch {}
     $script:hy2Proc = $null
+    $hy2Dl = (Get-MonoSec) + 1.5
+    while ((Get-MonoSec) -lt $hy2Dl) {
+        if (-not (Test-PortListening 10895)) { break }
+        Start-Sleep -Milliseconds 30
+    }
 }
 
 function Start-Hy2Relay($prof) {
@@ -4076,6 +4367,7 @@ function Start-Hy2Relay($prof) {
     Rotate-LogFile "$logDir\hy2.err.log" 1048576
     $json = Build-Hy2SingBoxConfigJson $prof 10895 0
     [System.IO.File]::WriteAllText($hy2Cfg, $json, $utf8NoBom)
+    Set-AdminOnlyFileAcl $hy2Cfg
     $p = Start-Process -FilePath $sbExe `
         -ArgumentList @("run", "-c", $hy2Cfg) `
         -WorkingDirectory $binDir `
@@ -4086,10 +4378,11 @@ function Start-Hy2Relay($prof) {
     try { $p.PriorityClass = [System.Diagnostics.ProcessPriorityClass]::AboveNormal } catch {}
     $script:hy2Proc = $p
     Write-DaemonLog "Started Hysteria2 relay PID=$($p.Id) on 127.0.0.1:10895"
-    $deadline = (Get-Date).AddSeconds(5)
-    while ((Get-Date) -lt $deadline) {
+    $deadlineMono = (Get-MonoSec) + 5.0
+    while ((Get-MonoSec) -lt $deadlineMono) {
         if ($p.HasExited) {
             Write-DaemonLog "ERROR: Hysteria2 relay exited prematurely with code $($p.ExitCode)"
+            $script:hy2Proc = $null
             return $null
         }
         if (Test-PortListening 10895) {
@@ -4097,8 +4390,10 @@ function Start-Hy2Relay($prof) {
         }
         Start-Sleep -Milliseconds 60
     }
-    Write-DaemonLog "WARNING: Timed out waiting for Hysteria2 relay 127.0.0.1:10895"
-    return $p
+    Write-DaemonLog "WARNING: Timed out waiting for Hysteria2 relay 127.0.0.1:10895; stopping hung process."
+    try { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue } catch {}
+    $script:hy2Proc = $null
+    return $null
 }
 
 function Test-ProxyPayload36K([string]$proxyUrl, [int]$timeoutMs = 4500, [bool]$preferGlobal = $false) {
@@ -4269,7 +4564,12 @@ function Invoke-LeakAndIpCheckJson {
         }
     }
 
-    $splitOk = ($script:vpnEnabled -and (-not [string]::IsNullOrWhiteSpace($vpnIp)) -and (-not [string]::IsNullOrWhiteSpace($directIp)) -and ($vpnIp -ne $directIp))
+    $isFullVpn = [bool]$script:state.full_vpn
+    $splitOk = if ($isFullVpn) {
+        ($script:vpnEnabled -and (-not [string]::IsNullOrWhiteSpace($vpnIp)))
+    } else {
+        ($script:vpnEnabled -and (-not [string]::IsNullOrWhiteSpace($vpnIp)) -and (-not [string]::IsNullOrWhiteSpace($directIp)) -and ($vpnIp -ne $directIp))
+    }
 
     $xrayDohOk = $false
     if (Test-Path -LiteralPath $xrayRuntimeCfg) {
@@ -4278,11 +4578,13 @@ function Invoke-LeakAndIpCheckJson {
             $xrayDohOk = $xrRaw.Contains("1.1.1.1/dns-query")
         } catch {}
     }
-    $sbDohOk = $true
-    if ($null -ne $script:sbProc -and (-not $script:sbProc.HasExited) -and (Test-Path -LiteralPath $sbRuntimeCfg)) {
+    $sbPlan = Get-ActiveTunPlan
+    $sbRunning = ($null -ne $script:sbProc -and (-not $script:sbProc.HasExited))
+    $sbDohOk = -not [bool]$sbPlan.need_singbox
+    if ($sbRunning -and (Test-Path -LiteralPath $sbRuntimeCfg)) {
         try {
             $sbRaw = [System.IO.File]::ReadAllText($sbRuntimeCfg, $utf8NoBom)
-            $sbDohOk = $sbRaw.Contains("dns-remote")
+            $sbDohOk = $sbRaw.Contains("dns-remote") -and $sbRaw.Contains('"final":"dns-remote"')
         } catch { $sbDohOk = $false }
     }
     $dohOk = ($script:vpnEnabled -and $xrayDohOk -and $sbDohOk)
@@ -4322,7 +4624,7 @@ function Invoke-LeakAndIpCheckJson {
     }
 
     $b = { param([bool]$v) if ($v) { "true" } else { "false" } }
-    return ('{{"vpn_enabled":{0},"vpn_ip":"{1}","vpn_loc":"{2}","direct_ip":"{3}","split_ok":{4},"doh_ok":{5},"ipv6_state":"{6}","ipv6_note":"{7}","geosite_date":"{8}","geoip_date":"{9}","geodata_updating":{10},"geodata_result":"{11}"}}' -f `
+    return ('{{"vpn_enabled":{0},"full_vpn":{12},"vpn_ip":"{1}","vpn_loc":"{2}","direct_ip":"{3}","split_ok":{4},"doh_ok":{5},"ipv6_state":"{6}","ipv6_note":"{7}","geosite_date":"{8}","geoip_date":"{9}","geodata_updating":{10},"geodata_result":"{11}"}}' -f `
         (& $b ([bool]$script:vpnEnabled)),
         (Escape-JsonAscii $vpnIp),
         (Escape-JsonAscii $vpnLoc),
@@ -4334,7 +4636,8 @@ function Invoke-LeakAndIpCheckJson {
         (Escape-JsonAscii $gsDate),
         (Escape-JsonAscii $giDate),
         (& $b $geoUpdating),
-        (Escape-JsonAscii $geoRes))
+        (Escape-JsonAscii $geoRes),
+        (& $b $isFullVpn))
 }
 
 function Test-ProfileLive($prof) {
@@ -4432,9 +4735,16 @@ function Select-FastestProfileParallel([array]$candidates, [int]$timeoutMs = 550
     $validCands = @($candidates | Where-Object { $null -ne $_ })
     if ($validCands.Count -eq 0) { return $null }
     if ($validCands.Count -eq 1) {
-        if (Test-ProfileLive $validCands[0]) {
-            return @{ prof = $validCands[0]; rtt = [int]$script:lastLiveProbeRttMs }
+        $onlyCand = $validCands[0]
+        if (Test-ProfileLive $onlyCand) {
+            $rtt1 = [int]$script:lastLiveProbeRttMs
+            Record-ProfileProbeResult $onlyCand.id $true $rtt1
+            if ($onlyCand.is_sub -eq $true) { $onlyCand.rtt_ms = $rtt1 }
+            $t1 = Get-ProfileTier $onlyCand
+            $s1 = Get-SmartProfileScore $onlyCand $rtt1
+            return @{ prof = $onlyCand; rtt = $rtt1; tier = $t1; score = $s1 }
         }
+        Record-ProfileProbeResult $onlyCand.id $false -1
         return $null
     }
 
@@ -4456,26 +4766,30 @@ function Select-FastestProfileParallel([array]$candidates, [int]$timeoutMs = 550
 
             $cfgPath = "$logDir\probe_$($cand.id).json"
             if ($cand.network -eq "hy2_udp") {
-                $cfgJson = Build-Hy2SingBoxConfigJson $cand 0 $probePort
-                [System.IO.File]::WriteAllText($cfgPath, $cfgJson, $utf8NoBom)
-                $proc = Start-Process -FilePath $sbExe `
-                    -ArgumentList @("run", "-c", $cfgPath) `
-                    -WorkingDirectory $binDir `
-                    -WindowStyle Hidden `
-                    -PassThru
+                try {
+                    $cfgJson = Build-Hy2SingBoxConfigJson $cand 0 $probePort
+                    [System.IO.File]::WriteAllText($cfgPath, $cfgJson, $utf8NoBom)
+                    $proc = Start-Process -FilePath $sbExe `
+                        -ArgumentList @("run", "-c", $cfgPath) `
+                        -WorkingDirectory $binDir `
+                        -WindowStyle Hidden `
+                        -PassThru
+                } catch { continue }
             } else {
-                $built = Build-XrayOutboundsForProfile $cand
-                if ([string]$built.prof.id -ne [string]$cand.id) { continue }
+                try {
+                    $built = Build-XrayOutboundsForProfile $cand
+                    if ([string]$built.prof.id -ne [string]$cand.id) { continue }
 
-                $cfgJson = '{{"log":{{"loglevel":"none"}},"inbounds":[{{"tag":"probe-http","listen":"127.0.0.1","port":{0},"protocol":"http"}}],"outbounds":{1},"routing":{{"domainStrategy":"AsIs","rules":[{{"type":"field","inboundTag":["probe-http"],"outboundTag":"proxy"}}]}} }}' -f `
-                    $probePort, $built.outboundsJson
-                [System.IO.File]::WriteAllText($cfgPath, $cfgJson, $utf8NoBom)
+                    $cfgJson = '{{"log":{{"loglevel":"none"}},"inbounds":[{{"tag":"probe-http","listen":"127.0.0.1","port":{0},"protocol":"http"}}],"outbounds":{1},"routing":{{"domainStrategy":"AsIs","rules":[{{"type":"field","inboundTag":["probe-http"],"outboundTag":"proxy"}}]}} }}' -f `
+                        $probePort, $built.outboundsJson
+                    [System.IO.File]::WriteAllText($cfgPath, $cfgJson, $utf8NoBom)
 
-                $proc = Start-Process -FilePath $xrayExe `
-                    -ArgumentList @("run", "-c", $cfgPath) `
-                    -WorkingDirectory $binDir `
-                    -WindowStyle Hidden `
-                    -PassThru
+                    $proc = Start-Process -FilePath $xrayExe `
+                        -ArgumentList @("run", "-c", $cfgPath) `
+                        -WorkingDirectory $binDir `
+                        -WindowStyle Hidden `
+                        -PassThru
+                } catch { continue }
             }
 
             $slots.Add(@{
@@ -4739,8 +5053,9 @@ function Probe-AllProfilesParallel([int]$timeoutMs = 5500) {
 }
 
 function Sync-SystemClockIfSkewed {
-    if (((Get-Date) - $script:lastClockSyncAt).TotalSeconds -lt 120) { return $false }
+    if (((Get-MonoSec) - $script:lastClockSyncMono) -lt 120.0) { return $false }
     $script:lastClockSyncAt = Get-Date
+    $script:lastClockSyncMono = Get-MonoSec
     foreach ($url in @("http://www.gstatic.com/generate_204", "http://cp.cloudflare.com/generate_204")) {
         $resp = $null
         try {
@@ -4762,6 +5077,7 @@ function Sync-SystemClockIfSkewed {
                     if ($diffSec -gt 30 -and $srvUtc.Year -ge 2025) {
                         $newLocal = $srvUtc.ToLocalTime()
                         Set-Date -Date $newLocal | Out-Null
+                        $script:lastClockSyncMono = Get-MonoSec
                         Write-DaemonLog ("Fixed system clock skew (${diffSec:F0}s): " + $locUtc.ToString("o") + " -> " + $srvUtc.ToString("o"))
                         return $true
                     }
@@ -4782,22 +5098,32 @@ function Test-NodesTcpFast([array]$nodes, [int]$timeoutMs = 1400) {
     $slots = New-Object System.Collections.ArrayList
     foreach ($n in $nodes) {
         if ($n.network -eq "hy2_udp") {
-            if ([int]$n.rtt_ms -le 0) { $n.rtt_ms = 65 }
+            if ($null -eq $n.rtt_ms -or [int]$n.rtt_ms -eq 0) { $n.rtt_ms = -1 }
             $res[$n.id] = [int]$n.rtt_ms
             continue
         }
+        $tcp = $null
         try {
-            $tcp = New-Object System.Net.Sockets.TcpClient
+            $hClean = ([string]$n.host).Trim('[', ']')
+            [System.Net.IPAddress]$ipParsed = $null
+            if ([System.Net.IPAddress]::TryParse($hClean, [ref]$ipParsed)) {
+                $tcp = New-Object System.Net.Sockets.TcpClient($ipParsed.AddressFamily)
+                $iar = $tcp.BeginConnect($ipParsed, [int]$n.port, $null, $null)
+            } else {
+                $tcp = New-Object System.Net.Sockets.TcpClient([System.Net.Sockets.AddressFamily]::InterNetworkV6)
+                try { $tcp.Client.DualMode = $true } catch {}
+                $iar = $tcp.BeginConnect($hClean, [int]$n.port, $null, $null)
+            }
             $sw = [System.Diagnostics.Stopwatch]::StartNew()
-            $iar = $tcp.BeginConnect([string]$n.host, [int]$n.port, $null, $null)
             [void]$slots.Add(@{ node = $n; tcp = $tcp; iar = $iar; sw = $sw; done = $false })
         } catch {
+            if ($null -ne $tcp) { try { $tcp.Close() } catch {} }
             $n.rtt_ms = -1
             $res[$n.id] = -1
         }
     }
-    $deadline = (Get-Date).AddMilliseconds($timeoutMs)
-    while ((Get-Date) -lt $deadline) {
+    $deadlineMono = (Get-MonoSec) + ([double]$timeoutMs / 1000.0)
+    while ((Get-MonoSec) -lt $deadlineMono) {
         $pending = 0
         foreach ($s in $slots) {
             if ($s.done) { continue }
@@ -4813,6 +5139,7 @@ function Test-NodesTcpFast([array]$nodes, [int]$timeoutMs = 1400) {
                     $s.node.rtt_ms = -1
                     $res[$s.node.id] = -1
                 } finally {
+                    try { $s.iar.AsyncWaitHandle.Close() } catch {}
                     try { $s.tcp.Close() } catch {}
                 }
             } else {
@@ -4826,6 +5153,7 @@ function Test-NodesTcpFast([array]$nodes, [int]$timeoutMs = 1400) {
         if (-not $s.done) {
             $s.node.rtt_ms = -1
             $res[$s.node.id] = -1
+            try { $s.iar.AsyncWaitHandle.Close() } catch {}
             try { $s.tcp.Close() } catch {}
         }
     }
@@ -4960,6 +5288,7 @@ function Select-WorkingSubAutoProfile([string]$subId, [string]$reason, [string]$
         $script:lastProbeRttMs = [int]$win.rtt
         Clear-ProfilePenalty $win.prof.id
         $script:profileStableSince = Get-Date
+        $script:profileStableSinceMono = Get-MonoSec
         $script:state.active_profile = $win.prof.id
         if ($win.prof.host) { $script:vpnServerHost = [string]$win.prof.host }
         Save-State
@@ -4972,6 +5301,7 @@ function Select-WorkingSubAutoProfile([string]$subId, [string]$reason, [string]$
 function Select-WorkingProfile([string]$reason, [bool]$preferDifferent, [bool]$allowSameFirst = $false, [bool]$ignoreRemembered = $false) {
     if ($ignoreRemembered) {
         $script:profilePenaltyUntil = @{}
+        $script:profilePenaltyUntilMono = @{}
         $script:profileFailStreak = @{}
     }
     $cur = Get-ActiveProfile
@@ -4979,7 +5309,8 @@ function Select-WorkingProfile([string]$reason, [bool]$preferDifferent, [bool]$a
     if ($pref -and $pref -ne "auto") {
         if ($pref.StartsWith("sub_auto_")) {
             $subId = $pref.Substring(9)
-            $exclId = if ($preferDifferent -and $cur -and $cur.sub_id -eq $subId) { [string]$cur.id } else { "" }
+            $subObjCheck = Get-SubscriptionById $subId
+            $exclId = if ($preferDifferent -and $cur -and $cur.sub_id -eq $subId -and $subObjCheck -and $subObjCheck.nodes.Count -gt 1) { [string]$cur.id } else { "" }
             if (Select-WorkingSubAutoProfile $subId $reason $exclId) {
                 return $true
             }
@@ -5027,6 +5358,7 @@ function Select-WorkingProfile([string]$reason, [bool]$preferDifferent, [bool]$a
                     $script:lastProbeRttMs = [int]$altWin.rtt
                     Clear-ProfilePenalty $altWin.prof.id
                     $script:profileStableSince = Get-Date
+                    $script:profileStableSinceMono = Get-MonoSec
                     if ($script:state.active_profile -ne $altWin.prof.id) {
                         $script:state.active_profile = $altWin.prof.id
                         Save-State
@@ -5044,7 +5376,7 @@ function Select-WorkingProfile([string]$reason, [bool]$preferDifferent, [bool]$a
         }
     }
 
-    $curIdx = 0
+    $curIdx = -1
     for ($i = 0; $i -lt $script:vpnProfiles.Count; $i++) {
         if ($script:vpnProfiles[$i].id -eq $cur.id) {
             $curIdx = $i
@@ -5055,10 +5387,10 @@ function Select-WorkingProfile([string]$reason, [bool]$preferDifferent, [bool]$a
     $memProf = $null
     $candidates = @()
     if ($preferDifferent) {
-        if ($allowSameFirst) {
-            $candidates += $cur
+        if ($allowSameFirst -or $curIdx -lt 0) {
+            if ($curIdx -ge 0) { $candidates += $cur }
             foreach ($p in $script:vpnProfiles) {
-                if ($p.id -ne $cur.id) { $candidates += $p }
+                if ($curIdx -lt 0 -or $p.id -ne $cur.id) { $candidates += $p }
             }
         } else {
             for ($offset = 1; $offset -lt $script:vpnProfiles.Count; $offset++) {
@@ -5094,6 +5426,7 @@ function Select-WorkingProfile([string]$reason, [bool]$preferDifferent, [bool]$a
                 $script:lastProbeRttMs = $script:lastLiveProbeRttMs
                 Clear-ProfilePenalty $memProf.id
                 $script:profileStableSince = Get-Date
+                $script:profileStableSinceMono = Get-MonoSec
                 if ($memProf.id -ne $cur.id) {
                     $script:state.active_profile = $memProf.id
                     Save-State
@@ -5131,6 +5464,7 @@ function Select-WorkingProfile([string]$reason, [bool]$preferDifferent, [bool]$a
         $script:lastProbeRttMs = [int]$raceRes.rtt
         Clear-ProfilePenalty $winProf.id
         $script:profileStableSince = Get-Date
+        $script:profileStableSinceMono = Get-MonoSec
         if ($winProf.id -ne $cur.id) {
             $script:state.active_profile = $winProf.id
             Save-State
@@ -5177,6 +5511,7 @@ function Try-SwitchToFasterProfile([int]$currentRtt) {
         if ($bestRtt -gt 0 -and $bestRtt -le $maxAllowed -and (($currentRtt - $bestRtt) -ge 110)) {
             Clear-ProfilePenalty $bestProf.id
             $script:profileStableSince = Get-Date
+            $script:profileStableSinceMono = Get-MonoSec
             $script:state.active_profile = $bestProf.id
             Save-State
             if (-not ($bestProf.is_sub -eq $true)) {
@@ -5184,7 +5519,11 @@ function Try-SwitchToFasterProfile([int]$currentRtt) {
             }
             Write-DaemonLog "Smart failover (degraded): $($cur.id) (${currentRtt}ms) -> $($bestProf.id) (${bestRtt}ms)"
             Start-Xray $true | Out-Null
-            Flush-SystemDnsCache
+            if ([bool]$script:state.full_vpn) {
+                Sync-SingBoxAndNrpt
+            } else {
+                Flush-SystemDnsCache
+            }
             $script:lastProbeRttMs = $bestRtt
             return $true
         }
@@ -5220,6 +5559,7 @@ function Resolve-Ipv4UdpDirect([string]$name, [string]$server, [int]$timeoutMs =
         $resp = $udp.Receive([ref]$ep)
         if ($resp.Length -lt 12) { return $ips }
         if ($resp[0] -ne $txHi -or $resp[1] -ne $txLo) { return $ips }
+        if (($resp[3] -band 0x0F) -ne 0) { return $ips }
         $ancount = ([int]$resp[6] -shl 8) -bor [int]$resp[7]
         $pos = 12
         while ($pos -lt $resp.Length -and $resp[$pos] -ne 0) {
@@ -5229,11 +5569,16 @@ function Resolve-Ipv4UdpDirect([string]$name, [string]$server, [int]$timeoutMs =
         if ($pos -lt $resp.Length -and $resp[$pos] -eq 0) { $pos++ }
         $pos += 4
         for ($i = 0; $i -lt $ancount -and ($pos + 12) -le $resp.Length; $i++) {
-            if (($resp[$pos] -band 0xC0) -eq 0xC0) {
-                $pos += 2
-            } else {
-                while ($pos -lt $resp.Length -and $resp[$pos] -ne 0) { $pos += [int]$resp[$pos] + 1 }
-                $pos++
+            while ($pos -lt $resp.Length) {
+                if (($resp[$pos] -band 0xC0) -eq 0xC0) {
+                    $pos += 2
+                    break
+                } elseif ($resp[$pos] -eq 0) {
+                    $pos++
+                    break
+                } else {
+                    $pos += [int]$resp[$pos] + 1
+                }
             }
             if (($pos + 10) -gt $resp.Length) { break }
             $rtype = ([int]$resp[$pos] -shl 8) -bor [int]$resp[$pos + 1]
@@ -5276,27 +5621,30 @@ function Prepare-SingBoxRuntimeConfig($plan) {
             )) {
                 if (-not $excludeAddrs.Contains($baseEx)) { $excludeAddrs.Add($baseEx) }
             }
-            if ($dnsIp -match '^\d{1,3}(\.\d{1,3}){3}$') {
+            if (($dnsIp -match '^\d{1,3}(\.\d{1,3}){3}$') -and ($dnsIp -ne "1.1.1.1")) {
                 $dnsCidr = "$dnsIp/32"
                 if (-not $excludeAddrs.Contains($dnsCidr)) { $excludeAddrs.Add($dnsCidr) }
             }
 
             $srvHosts = New-Object System.Collections.Generic.List[string]
+            $srvDomains = New-Object System.Collections.Generic.List[string]
             $curProf = $null
             try { $curProf = Get-ActiveProfile } catch {}
             foreach ($candHost in @([string]$script:vpnServerHost, $(if ($curProf -and $curProf.host) { [string]$curProf.host } else { "" }), [string]$script:nativeServerHost)) {
-                $ch = $candHost.Trim()
+                $ch = $candHost.Trim('[', ']')
                 if (-not [string]::IsNullOrWhiteSpace($ch) -and (-not $srvHosts.Contains($ch))) {
                     $srvHosts.Add($ch)
                 }
             }
             foreach ($sh in $srvHosts) {
-                if ($sh -match '^\d{1,3}(\.\d{1,3}){3}$') {
-                    if ($sh -notmatch '^(127\.|198\.18\.|172\.20\.0\.)') {
+                [System.Net.IPAddress]$shIp = $null
+                if ([System.Net.IPAddress]::TryParse($sh, [ref]$shIp)) {
+                    if ($sh -match '^\d{1,3}(\.\d{1,3}){3}$' -and ($sh -notmatch '^(127\.|198\.18\.|172\.20\.0\.)')) {
                         $scidr = "$sh/32"
                         if (-not $excludeAddrs.Contains($scidr)) { $excludeAddrs.Add($scidr) }
                     }
                 } else {
+                    if (-not $srvDomains.Contains($sh)) { $srvDomains.Add($sh) }
                     $resolvedSrv = @()
                     try { $resolvedSrv = @(Resolve-Ipv4UdpDirect $sh $dnsIp 1500) } catch {}
                     if ($resolvedSrv.Count -eq 0) {
@@ -5314,16 +5662,35 @@ function Prepare-SingBoxRuntimeConfig($plan) {
             }
             $excludeAddrsJson = Format-JsonStringArray $excludeAddrs.ToArray()
 
+            $directDomainsClean = New-Object System.Collections.Generic.List[string]
+            if ($script:state.custom_direct_domains) {
+                foreach ($cdRaw in @($script:state.custom_direct_domains)) {
+                    $cdStr = ([string]$cdRaw).Trim().TrimStart('.').ToLowerInvariant()
+                    if (-not [string]::IsNullOrWhiteSpace($cdStr) -and (-not $directDomainsClean.Contains($cdStr))) {
+                        $directDomainsClean.Add($cdStr)
+                    }
+                }
+            }
+
             $fullRouteRules = @(
                 '{"process_name":["xray.exe","sing-box.exe","UnityMeshService.exe"],"outbound":"direct"}',
                 '{"port":53,"action":"hijack-dns"}',
                 '{"ip_is_private":true,"outbound":"direct"}',
                 '{"port":[80,443],"action":"sniff"}'
             )
+            if ($directDomainsClean.Count -gt 0) {
+                $fullRouteRules += ('{{"domain_suffix":{0},"outbound":"direct"}}' -f (Format-JsonStringArray $directDomainsClean.ToArray()))
+            }
 
             $fullDnsRules = @(
                 '{"query_type":["AAAA","HTTPS","SVCB"],"action":"predefined","rcode":"NOERROR"}'
             )
+            if ($srvDomains.Count -gt 0) {
+                $fullDnsRules += ('{{"domain":{0},"server":"dns-local"}}' -f (Format-JsonStringArray $srvDomains.ToArray()))
+            }
+            if ($directDomainsClean.Count -gt 0) {
+                $fullDnsRules += ('{{"domain_suffix":{0},"server":"dns-local"}}' -f (Format-JsonStringArray $directDomainsClean.ToArray()))
+            }
             if ([bool]$script:state.bypass_ru) {
                 $fullDnsRules += '{"domain_suffix":[".ru",".su",".xn--p1ai"],"server":"dns-local"}'
             }
@@ -5336,6 +5703,7 @@ function Prepare-SingBoxRuntimeConfig($plan) {
                 $cacheDbPath
 
             [System.IO.File]::WriteAllText($sbRuntimeCfg, $json, $utf8NoBom)
+            Set-AdminOnlyFileAcl $sbRuntimeCfg
             Write-DaemonLog "Prepared sing-box runtime config (mode=full_vpn, dns-local=$dnsIp, excludes=$($excludeAddrs.Count), bypass_ru=$([bool]$script:state.bypass_ru))"
             return $sbRuntimeCfg
         }
@@ -5359,8 +5727,12 @@ function Prepare-SingBoxRuntimeConfig($plan) {
         if ($plan.domains -contains "spotify.com") {
             if ($routeAddrs -notcontains "35.186.224.0/24") { $routeAddrs += "35.186.224.0/24" }
             if ($routeAddrs -notcontains "104.199.64.0/22") { $routeAddrs += "104.199.64.0/22" }
+            $spSw = [System.Diagnostics.Stopwatch]::StartNew()
+            $freshSp = New-Object System.Collections.Generic.List[string]
             foreach ($spHost in @("ap.spotify.com", "apresolve.spotify.com", "api.spotify.com", "accounts.spotify.com", "login5.spotify.com", "spclient.wg.spotify.com")) {
-                $resolved = @(Resolve-Ipv4UdpDirect $spHost $dnsIp 1200)
+                $remSp = 2000 - [int]$spSw.ElapsedMilliseconds
+                if ($remSp -lt 300) { break }
+                $resolved = @(Resolve-Ipv4UdpDirect $spHost $dnsIp ([Math]::Min(1000, $remSp)))
                 if ($resolved.Count -eq 0) {
                     if ($spHost -eq "ap.spotify.com") { break }
                     continue
@@ -5368,8 +5740,16 @@ function Prepare-SingBoxRuntimeConfig($plan) {
                 foreach ($ipStr in $resolved) {
                     $cidr = "$ipStr/32"
                     if ($ipStr -and (Test-SafeExtraCidr $cidr)) {
+                        if ($freshSp -notcontains $cidr) { $freshSp.Add($cidr) }
                         if ($routeAddrs -notcontains $cidr) { $routeAddrs += $cidr }
                     }
+                }
+            }
+            if ($freshSp.Count -gt 0) {
+                $script:cachedSpotifyIps = $freshSp.ToArray()
+            } else {
+                foreach ($cachedCidr in @($script:cachedSpotifyIps)) {
+                    if ($routeAddrs -notcontains $cachedCidr) { $routeAddrs += $cachedCidr }
                 }
             }
         }
@@ -5413,6 +5793,7 @@ function Prepare-SingBoxRuntimeConfig($plan) {
             $cacheDbPath
 
         [System.IO.File]::WriteAllText($sbRuntimeCfg, $json, $utf8NoBom)
+        Set-AdminOnlyFileAcl $sbRuntimeCfg
         Write-DaemonLog "Prepared sing-box runtime config (dns-local=$dnsIp, domains=$($plan.domains.Count), discord=$($plan.discord_on), serein=$($plan.serein_on), telegram=$($plan.telegram_on))"
         return $sbRuntimeCfg
     } catch {
@@ -5458,12 +5839,16 @@ function Stop-UnityMeshProcesses {
     if ($script:sbProc -and -not $script:sbProc.HasExited) {
         Stop-Process -Id $script:sbProc.Id -Force -ErrorAction SilentlyContinue
     }
+    if ($script:hy2Proc -and -not $script:hy2Proc.HasExited) {
+        Stop-Process -Id $script:hy2Proc.Id -Force -ErrorAction SilentlyContinue
+    }
     if ($script:xrayProc -and -not $script:xrayProc.HasExited) {
         Stop-Process -Id $script:xrayProc.Id -Force -ErrorAction SilentlyContinue
     }
     Stop-ByExactPath $sbExe
     Stop-ByExactPath $xrayExe
     $script:sbProc = $null
+    $script:hy2Proc = $null
     $script:xrayProc = $null
     $script:xrayMode = "stopped"
 }
@@ -5485,7 +5870,7 @@ function Test-PortListening([int]$port) {
 }
 
 function Test-SocksListening {
-    return (Test-PortListening 20808)
+    return ((Test-PortListening 20808) -and (Test-PortListening 20812))
 }
 
 function Add-DiscordNrpt([string[]]$domains, [switch]$GlobalRoot) {
@@ -5542,7 +5927,12 @@ function Start-Xray([bool]$vpnOn) {
     Sync-AppProxyShieldPorts
     $curProf = Get-ActiveProfile
     if ($vpnOn -and $curProf.network -eq "hy2_udp") {
-        Start-Hy2Relay $curProf | Out-Null
+        $hy2Ok = Start-Hy2Relay $curProf
+        if ($null -eq $hy2Ok) {
+            Write-DaemonLog "ERROR: Aborting Start-Xray because Hysteria2 relay failed to start."
+            $script:xrayMode = "stopped"
+            return $null
+        }
     } else {
         Stop-Hy2Relay
     }
@@ -5552,10 +5942,12 @@ function Start-Xray([bool]$vpnOn) {
         try { [void]$script:xrayProc.WaitForExit(1000) } catch {}
     }
     Stop-ByExactPath $xrayExe
-    $stopDeadline = (Get-Date).AddMilliseconds(1800)
-    while ((Get-Date) -lt $stopDeadline) {
+    $stopDeadlineMono = (Get-MonoSec) + 1.8
+    while ((Get-MonoSec) -lt $stopDeadlineMono) {
         $stillXray = @([System.Diagnostics.Process]::GetProcessesByName("xray"))
-        if ($stillXray.Count -eq 0 -and (-not (Test-PortListening 10894)) -and (-not (Test-PortListening 20808))) { break }
+        $xrayCnt = $stillXray.Count
+        foreach ($sx in $stillXray) { try { $sx.Dispose() } catch {} }
+        if ($xrayCnt -eq 0 -and (-not (Test-PortListening 10894)) -and (-not (Test-PortListening 20808)) -and (-not (Test-PortListening 20812))) { break }
         Start-Sleep -Milliseconds 30
     }
 
@@ -5572,20 +5964,26 @@ function Start-Xray([bool]$vpnOn) {
     try { $p.PriorityClass = [System.Diagnostics.ProcessPriorityClass]::AboveNormal } catch {}
     $script:xrayProc = $p
     $script:xrayMode = $mode
+    $nowMono = Get-MonoSec
     $script:lastXrayStartedAt = Get-Date
+    $script:lastXrayStartedMono = $nowMono
     $script:lastHealthProbeAt = (Get-Date).AddSeconds(-($script:healthIntervalSec - 6))
+    $script:lastHealthProbeMono = $nowMono - [double]($script:healthIntervalSec - 6)
     $script:profileStableSince = Get-Date
+    $script:profileStableSinceMono = $nowMono
     $script:socksDeadStreak = 0
     Write-DaemonLog "Started xray.exe PID=$($p.Id) mode=$mode"
 
-    $deadline = (Get-Date).AddSeconds(12)
-    while ((Get-Date) -lt $deadline) {
+    $deadlineMono = (Get-MonoSec) + 12.0
+    while ((Get-MonoSec) -lt $deadlineMono) {
         if ($p.HasExited) {
             Write-DaemonLog "ERROR: xray.exe exited prematurely with code $($p.ExitCode)"
             $script:xrayMode = "stopped"
-            return $p
+            $script:xrayProc = $null
+            Stop-Hy2Relay
+            return $null
         }
-        if ((Test-PortListening 10894) -and (Test-PortListening 20808)) {
+        if ((Test-PortListening 10894) -and (Test-PortListening 20808) -and (Test-PortListening 20812)) {
             if (-not $p.HasExited) {
                 try {
                     [UnityMeshHttpProxyShield]::SetVpnActive($vpnOn)
@@ -5599,8 +5997,12 @@ function Start-Xray([bool]$vpnOn) {
         }
         Start-Sleep -Milliseconds 30
     }
-    Write-DaemonLog "WARNING: Timed out waiting for 127.0.0.1:10894/20808"
-    return $p
+    Write-DaemonLog "WARNING: Timed out waiting for 127.0.0.1:10894/20808/20812; killing hung xray.exe."
+    try { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue } catch {}
+    $script:xrayProc = $null
+    $script:xrayMode = "stopped"
+    Stop-Hy2Relay
+    return $null
 }
 
 function Reset-HealthProbe {
@@ -5622,20 +6024,31 @@ function Reset-HealthProbe {
     $script:healthProbeBytes = 0
     $script:healthProbeIsPayload = $false
     $script:healthProbeStartedAt = [DateTime]::MinValue
+    $script:healthProbeStartedMono = 0.0
 }
 
 function Test-TcpPortFast([string]$targetHost, [int]$targetPort) {
     if ([string]::IsNullOrWhiteSpace($targetHost) -or $targetPort -le 0) { return $false }
     $tcp = $null
+    $iar = $null
     try {
-        $tcp = New-Object System.Net.Sockets.TcpClient
-        $iar = $tcp.BeginConnect($targetHost, $targetPort, $null, $null)
+        $hClean = $targetHost.Trim('[', ']')
+        [System.Net.IPAddress]$ipParsed = $null
+        if ([System.Net.IPAddress]::TryParse($hClean, [ref]$ipParsed)) {
+            $tcp = New-Object System.Net.Sockets.TcpClient($ipParsed.AddressFamily)
+            $iar = $tcp.BeginConnect($ipParsed, $targetPort, $null, $null)
+        } else {
+            $tcp = New-Object System.Net.Sockets.TcpClient([System.Net.Sockets.AddressFamily]::InterNetworkV6)
+            try { $tcp.Client.DualMode = $true } catch {}
+            $iar = $tcp.BeginConnect($hClean, $targetPort, $null, $null)
+        }
         if ($iar.AsyncWaitHandle.WaitOne(1000)) {
             $tcp.EndConnect($iar)
             return $true
         }
     } catch {
     } finally {
+        if ($null -ne $iar) { try { $iar.AsyncWaitHandle.Close() } catch {} }
         if ($null -ne $tcp) { try { $tcp.Close() } catch {} }
     }
     return $false
@@ -5647,10 +6060,11 @@ function Test-VpnServerReachable {
     $addTarget = {
         param([string]$h, [int]$p)
         if ([string]::IsNullOrWhiteSpace($h) -or $p -le 0) { return }
-        $k = $h + ":" + $p
+        $hc = $h.Trim('[', ']')
+        $k = $hc + ":" + $p
         if (-not $seenTargets.ContainsKey($k)) {
             $seenTargets[$k] = $true
-            [void]$targets.Add(@{ h = $h; p = $p })
+            [void]$targets.Add(@{ h = $hc; p = $p })
         }
     }
 
@@ -5658,26 +6072,40 @@ function Test-VpnServerReachable {
     foreach ($p in @(443, 8443, 2083, 80)) {
         & $addTarget $script:vpnServerHost $p
     }
+    $natHost = if (-not [string]::IsNullOrWhiteSpace($script:nativeServerHost)) { $script:nativeServerHost } else { "77.232.143.169" }
+    & $addTarget $natHost 443
     $actProf = Get-ActiveProfile
-    if ($null -ne $actProf -and $actProf.is_sub -eq $true) {
-        & $addTarget $script:nativeServerHost 443
+    if ($null -ne $actProf -and $actProf.is_sub -eq $true -and (-not [bool]$script:state.full_vpn)) {
         & $addTarget "1.1.1.1" 443
+    }
+    if ([bool]$script:state.full_vpn -and ($script:cachedLocalDns -match '^\d{1,3}(\.\d{1,3}){3}$') -and ($script:cachedLocalDns -ne "1.1.1.1") -and ($script:cachedLocalDns -notmatch '^(127\.|172\.20\.0\.)')) {
+        & $addTarget $script:cachedLocalDns 53
     }
 
     $slots = New-Object System.Collections.ArrayList
     $ok = $false
     try {
         foreach ($tgt in $targets) {
+            $tcp = $null
             try {
-                $tcp = New-Object System.Net.Sockets.TcpClient
-                $iar = $tcp.BeginConnect([string]$tgt.h, [int]$tgt.p, $null, $null)
+                [System.Net.IPAddress]$ipParsed = $null
+                if ([System.Net.IPAddress]::TryParse([string]$tgt.h, [ref]$ipParsed)) {
+                    $tcp = New-Object System.Net.Sockets.TcpClient($ipParsed.AddressFamily)
+                    $iar = $tcp.BeginConnect($ipParsed, [int]$tgt.p, $null, $null)
+                } else {
+                    $tcp = New-Object System.Net.Sockets.TcpClient([System.Net.Sockets.AddressFamily]::InterNetworkV6)
+                    try { $tcp.Client.DualMode = $true } catch {}
+                    $iar = $tcp.BeginConnect([string]$tgt.h, [int]$tgt.p, $null, $null)
+                }
                 [void]$slots.Add(@{ tcp = $tcp; iar = $iar; done = $false })
-            } catch {}
+            } catch {
+                if ($null -ne $tcp) { try { $tcp.Close() } catch {} }
+            }
         }
         if ($slots.Count -eq 0) { return $false }
 
-        $deadline = (Get-Date).AddMilliseconds(600)
-        while ((Get-Date) -lt $deadline) {
+        $deadlineMono = (Get-MonoSec) + 1.5
+        while ((Get-MonoSec) -lt $deadlineMono) {
             $pending = 0
             foreach ($s in $slots) {
                 if ($s.done) { continue }
@@ -5697,6 +6125,7 @@ function Test-VpnServerReachable {
         }
     } finally {
         foreach ($s in $slots) {
+            try { $s.iar.AsyncWaitHandle.Close() } catch {}
             try { $s.tcp.Close() } catch {}
         }
     }
@@ -5728,11 +6157,12 @@ function Start-HealthProbe {
     Reset-HealthProbe
     try {
         $script:healthProbeCounter++
-        $isPayload = (($script:healthProbeCounter % 10) -eq 0)
+        $isPayload = ((($script:healthProbeCounter % 10) -eq 0) -or $script:lastHealthProbeFailedPayload)
         $script:healthProbeIsPayload = $isPayload
         $script:healthProbeBytes = 0
         if ($isPayload) {
-            $url = $script:probe36kPrimaryUrl
+            $curProbeProf = Get-ActiveProfile
+            $url = if ($null -ne $curProbeProf -and $curProbeProf.is_sub -eq $true) { $script:probe36kFallbackUrl } else { $script:probe36kPrimaryUrl }
             $toMs = 6000
         } else {
             $script:healthProbeToggle = -not $script:healthProbeToggle
@@ -5748,6 +6178,7 @@ function Start-HealthProbe {
         $req.ReadWriteTimeout = $toMs
         $script:healthProbeReq = $req
         $script:healthProbeStartedAt = Get-Date
+        $script:healthProbeStartedMono = Get-MonoSec
         $script:healthProbeIar = $req.BeginGetResponse($null, $null)
     } catch {
         Reset-HealthProbe
@@ -5759,7 +6190,7 @@ function Step-HealthProbe {
     if ($null -eq $script:healthProbeIar -and $null -eq $script:healthProbeReadIar) { return }
     $done = $false
     $ok = $false
-    $maxWaitSec = if ($script:healthProbeIsPayload) { 6 } else { 4 }
+    $maxWaitSec = if ($script:healthProbeIsPayload) { 6.0 } else { 4.0 }
     if ($null -ne $script:healthProbeIar -and $script:healthProbeIar.IsCompleted) {
         try {
             $resp = $script:healthProbeReq.EndGetResponse($script:healthProbeIar)
@@ -5798,15 +6229,16 @@ function Step-HealthProbe {
             $done = $true
             $ok = $false
         }
-    } elseif (((Get-Date) - $script:healthProbeStartedAt).TotalSeconds -ge $maxWaitSec) {
+    } elseif ($script:healthProbeStartedMono -gt 0 -and (((Get-MonoSec) - $script:healthProbeStartedMono) -ge $maxWaitSec)) {
         $done = $true
         $ok = $false
         try { $script:healthProbeReq.Abort() } catch {}
     }
 
     if (-not $done) { return }
-    $probeMs = if ($script:healthProbeStartedAt -gt [DateTime]::MinValue) {
-        [int][Math]::Max(1, [Math]::Round(((Get-Date) - $script:healthProbeStartedAt).TotalMilliseconds))
+    $nowMono = Get-MonoSec
+    $probeMs = if ($script:healthProbeStartedMono -gt 0) {
+        [int][Math]::Max(1, [Math]::Round(($nowMono - $script:healthProbeStartedMono) * 1000.0))
     } else {
         -1
     }
@@ -5816,24 +6248,28 @@ function Step-HealthProbe {
     if ($ok) {
         $script:healthFailCount = 0
         $script:failoverStreak = 0
+        $script:lastHealthProbeFailedPayload = $false
         $script:lastProbeRttMs = $probeMs
-        if ($script:profileStableSince -eq [DateTime]::MinValue) {
+        if ($script:profileStableSinceMono -le 0) {
             $script:profileStableSince = Get-Date
+            $script:profileStableSinceMono = $nowMono
         }
         $curProfObj = Get-ActiveProfile
         Record-ProfileProbeResult $curProfObj.id $true $probeMs
-        if (((Get-Date) - $script:profileStableSince).TotalSeconds -ge 90 -and $probeMs -lt 900) {
+        if (($nowMono - $script:profileStableSinceMono) -ge 90.0 -and $probeMs -lt 900) {
             Clear-ProfilePenalty $curProfObj.id
         }
         $prefMode = [string]$script:state.preferred_profile
         if ((-not $wasPayload) -and ($prefMode -eq "" -or $prefMode -eq "auto" -or $prefMode.StartsWith("sub_auto_")) -and $probeMs -ge $script:degradeRttThresholdMs) {
             $script:highRttStreak++
-            if ($script:highRttStreak -ge $script:degradeStreakRequired -and (((Get-Date) - $script:lastDegradeSwitchAt).TotalSeconds -ge $script:degradeCooldownSec)) {
+            if ($script:highRttStreak -ge $script:degradeStreakRequired -and (($nowMono - $script:lastDegradeSwitchMono) -ge [double]$script:degradeCooldownSec)) {
                 $script:highRttStreak = 0
                 $script:lastDegradeSwitchAt = Get-Date
+                $script:lastDegradeSwitchMono = $nowMono
                 $null = Try-SwitchToFasterProfile $probeMs
             } elseif ($script:highRttStreak -lt $script:degradeStreakRequired) {
                 $script:lastHealthProbeAt = (Get-Date).AddSeconds(-($script:healthIntervalSec - 4))
+                $script:lastHealthProbeMono = $nowMono - [double]($script:healthIntervalSec - 4)
             }
         } else {
             $script:highRttStreak = 0
@@ -5841,20 +6277,26 @@ function Step-HealthProbe {
         return
     }
     if ($wasPayload) {
+        $script:lastHealthProbeFailedPayload = $true
         Write-DaemonLog "WARNING: 36KB payload health check failed (possible TSPU cutoff)"
+    } else {
+        $script:lastHealthProbeFailedPayload = $false
     }
 
     $script:healthFailCount++
     if ($script:healthFailCount -eq 1) {
         $script:lastHealthProbeAt = (Get-Date).AddSeconds(-($script:healthIntervalSec - $script:healthRetryIntervalSec))
+        $script:lastHealthProbeMono = $nowMono - [double]($script:healthIntervalSec - $script:healthRetryIntervalSec)
         return
     }
 
     if ($script:healthFailCount -ge 2) {
         $script:lastProbeRttMs = -1
+        $script:lastHealthProbeFailedPayload = $false
         $cooldownSec = if ($script:failoverStreak -eq 0) { 6 } elseif ($script:failoverStreak -eq 1) { 10 } elseif ($script:failoverStreak -eq 2) { 20 } else { 30 }
-        if (((Get-Date) - $script:lastXrayStartedAt).TotalSeconds -lt $cooldownSec) {
+        if (($nowMono - $script:lastXrayStartedMono) -lt [double]$cooldownSec) {
             $script:lastHealthProbeAt = (Get-Date).AddSeconds(-($script:healthIntervalSec - 2))
+            $script:lastHealthProbeMono = $nowMono - [double]($script:healthIntervalSec - 2)
             return
         }
         if (Test-VpnServerReachable) {
@@ -5874,6 +6316,7 @@ function Step-HealthProbe {
                 $script:failoverStreak++
                 $nextRetrySec = [Math]::Min(30, 8 * $script:failoverStreak)
                 $script:lastHealthProbeAt = (Get-Date).AddSeconds(-($script:healthIntervalSec - $nextRetrySec))
+                $script:lastHealthProbeMono = $nowMono - [double]($script:healthIntervalSec - $nextRetrySec)
             }
         } else {
             Write-DaemonLog "Health probe failed $($script:healthFailCount)x and VPN server is unreachable (Wi-Fi offline); waiting for network."
@@ -5921,9 +6364,14 @@ function Enforce-DiscordTunClean {
 
 function Configure-DiscordTun {
     $isFull = [bool]$script:state.full_vpn
-    $deadline = (Get-Date).AddSeconds(15)
+    $deadlineMono = (Get-MonoSec) + 15.0
     $configured = $false
-    while ((Get-Date) -lt $deadline) {
+    while ((Get-MonoSec) -lt $deadlineMono) {
+        if ($null -eq $script:sbProc -or $script:sbProc.HasExited) {
+            $ec = if ($script:sbProc) { $script:sbProc.ExitCode } else { "null" }
+            Write-DaemonLog "WARNING: sing-box.exe exited (code=$ec) while waiting for unitymesh-discord."
+            return $false
+        }
         $iface = Get-NetIPInterface -InterfaceAlias "unitymesh-discord" -AddressFamily IPv4 -ErrorAction SilentlyContinue
         if ($iface) {
             if ($isFull) {
@@ -5949,8 +6397,10 @@ function Configure-DiscordTun {
         $checkDns = Get-DnsClientServerAddress -InterfaceAlias "unitymesh-discord" -AddressFamily IPv4 -ErrorAction SilentlyContinue
         $dnsList = if ($checkDns -and $checkDns.ServerAddresses) { $checkDns.ServerAddresses -join "," } else { "(none)" }
         Write-DaemonLog "Configured unitymesh-discord: Metric=$($checkIf.InterfaceMetric), DNS=$dnsList"
+        return $true
     } else {
         Write-DaemonLog "WARNING: unitymesh-discord interface did not appear within 15s"
+        return $false
     }
 }
 
@@ -5969,9 +6419,17 @@ function Start-SingBox($plan) {
     try { $p.PriorityClass = [System.Diagnostics.ProcessPriorityClass]::AboveNormal } catch {}
     $script:sbProc = $p
     Write-DaemonLog "Started sing-box.exe PID=$($p.Id)"
-    Configure-DiscordTun
+    $tunOk = Configure-DiscordTun
     Refresh-NetCache -Force
-    return $p
+    if (-not $tunOk -or $null -eq $script:sbProc -or $script:sbProc.HasExited) {
+        Write-DaemonLog "ERROR: sing-box.exe failed to bring up unitymesh-discord; cleaning up."
+        Stop-SingBox
+        return $false
+    }
+    $script:sbFailStreak = 0
+    $script:sbNextRetryMono = 0.0
+    $script:lastTunCleanMono = Get-MonoSec
+    return $true
 }
 
 function Stop-SingBox {
@@ -5982,14 +6440,14 @@ function Stop-SingBox {
     }
     try {
         Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object {
-            $_.ExecutablePath -eq $sbExe -and $_.CommandLine -and ($_.CommandLine -match 'sing-box\.runtime\.json')
+            $_.ExecutablePath -eq $sbExe -and $_.CommandLine -and ($_.CommandLine -match 'sing-box(\.runtime)?\.json')
         } | ForEach-Object {
             Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue
         }
     } catch {}
     $script:sbProc = $null
-    $deadline = (Get-Date).AddSeconds(3)
-    while ((Get-Date) -lt $deadline) {
+    $deadlineMono = (Get-MonoSec) + 3.0
+    while ((Get-MonoSec) -lt $deadlineMono) {
         $iface = Get-NetIPInterface -InterfaceAlias "unitymesh-discord" -AddressFamily IPv4 -ErrorAction SilentlyContinue
         if (-not $iface) { break }
         Start-Sleep -Milliseconds 100
@@ -6006,12 +6464,16 @@ function Sync-SingBoxAndNrpt {
     }
     $plan = Get-ActiveTunPlan
     if ($plan.need_singbox) {
-        if ($plan.full_vpn) {
-            Add-DiscordNrpt @() -GlobalRoot
+        $sbStarted = Start-SingBox $plan
+        if ($sbStarted) {
+            if ($plan.full_vpn) {
+                Add-DiscordNrpt @() -GlobalRoot
+            } else {
+                Add-DiscordNrpt $plan.domains
+            }
         } else {
-            Add-DiscordNrpt $plan.domains
+            Remove-DiscordNrpt
         }
-        Start-SingBox $plan | Out-Null
     } else {
         Stop-SingBox
         Remove-DiscordNrpt
@@ -6036,56 +6498,66 @@ function Stop-Xray {
     Stop-Hy2Relay
     $script:xrayProc = $null
     $script:xrayMode = "stopped"
-    $deadline = (Get-Date).AddMilliseconds(1500)
-    while ((Get-Date) -lt $deadline) {
-        if ((-not (Test-PortListening 10894)) -and (-not (Test-PortListening 20808))) { break }
+    $deadlineMono = (Get-MonoSec) + 1.5
+    while ((Get-MonoSec) -lt $deadlineMono) {
+        if ((-not (Test-PortListening 10894)) -and (-not (Test-PortListening 20808)) -and (-not (Test-PortListening 20812))) { break }
         Start-Sleep -Milliseconds 30
     }
 }
 
 function Enable-Vpn {
-    Sync-AppProxyShieldPorts
+    $script:vpnStarting = $true
     try {
-        [UnityMeshHttpProxyShield]::SetVpnActive($true)
-        [UnityMeshHttpProxyShield]::BeginRecovery()
-        [UnityMeshAppProxyShield]::SetVpnActive($true)
-        [UnityMeshAppProxyShield]::BeginRecovery()
-    } catch {}
-    Reset-HealthProbe
-    $script:healthFailCount = 0
-    $script:failoverStreak = 0
-    $script:highRttStreak = 0
-    $script:wakeRecoveryPending = $false
-    $plan = Get-ActiveTunPlan
-    Write-DaemonLog "Enable-Vpn requested (discord=$($plan.discord_on), domains=$($plan.domains.Count))"
-    Drain-PendingStatusRequests
-    Clear-AllProfilePenalties
-    $null = Select-WorkingProfile "vpn enable" $false
-    Drain-PendingStatusRequests
-    Start-Xray $true | Out-Null
-    Drain-PendingStatusRequests
-    if ($plan.need_singbox) {
-        if ($plan.full_vpn) {
-            Add-DiscordNrpt @() -GlobalRoot
+        Sync-AppProxyShieldPorts
+        try {
+            [UnityMeshHttpProxyShield]::SetVpnActive($true)
+            [UnityMeshHttpProxyShield]::BeginRecovery()
+            [UnityMeshAppProxyShield]::SetVpnActive($true)
+            [UnityMeshAppProxyShield]::BeginRecovery()
+        } catch {}
+        Reset-HealthProbe
+        $script:healthFailCount = 0
+        $script:failoverStreak = 0
+        $script:highRttStreak = 0
+        $script:sbFailStreak = 0
+        $script:sbNextRetryMono = 0.0
+        $script:wakeRecoveryPending = $false
+        $plan = Get-ActiveTunPlan
+        Write-DaemonLog "Enable-Vpn requested (discord=$($plan.discord_on), full_vpn=$($plan.full_vpn), domains=$($plan.domains.Count))"
+        Drain-PendingStatusRequests
+        Clear-AllProfilePenalties
+        $null = Select-WorkingProfile "vpn enable" $false
+        Drain-PendingStatusRequests
+        Start-Xray $true | Out-Null
+        Drain-PendingStatusRequests
+        if ($plan.need_singbox) {
+            $sbStarted = Start-SingBox $plan
+            if ($sbStarted) {
+                if ($plan.full_vpn) {
+                    Add-DiscordNrpt @() -GlobalRoot
+                } else {
+                    Add-DiscordNrpt $plan.domains
+                }
+            } else {
+                Remove-DiscordNrpt
+            }
         } else {
-            Add-DiscordNrpt $plan.domains
+            Stop-SingBox
+            Remove-DiscordNrpt
         }
-        Start-SingBox $plan | Out-Null
-    } else {
-        Stop-SingBox
-        Remove-DiscordNrpt
+        Drain-PendingStatusRequests
+        Apply-AllEnabledProxyHooks
+        Flush-SystemDnsCache
+        $script:vpnEnabled = $true
+        $script:connectedAt = Get-Date
+        Refresh-NetCache -Force
+        $fp = Get-NetFingerprint
+        $script:lastHasNet = $fp.has_net
+        $script:lastNetFingerprint = $fp.fingerprint
+        Write-DaemonLog "Enable-Vpn complete."
+    } finally {
+        $script:vpnStarting = $false
     }
-    Drain-PendingStatusRequests
-    Apply-AllEnabledProxyHooks
-    Flush-SystemDnsCache
-    $script:vpnEnabled = $true
-    $script:vpnStarting = $false
-    $script:connectedAt = Get-Date
-    Refresh-NetCache -Force
-    $fp = Get-NetFingerprint
-    $script:lastHasNet = $fp.has_net
-    $script:lastNetFingerprint = $fp.fingerprint
-    Write-DaemonLog "Enable-Vpn complete."
 }
 
 function Disable-Vpn([switch]$CleanupHooks) {
@@ -6118,11 +6590,12 @@ function Disable-Vpn([switch]$CleanupHooks) {
     Write-DaemonLog "Disable-Vpn complete (remaining sing-box=$($remSb.Count), xray=$($remXr.Count))."
 }
 
-$script:wakeRecoveryPending   = $false
-$script:wakeRecoveryReason    = ""
-$script:wakeRecoveryStartedAt = [DateTime]::MinValue
-$script:wakeRecoveryDeadline  = [DateTime]::MinValue
-$script:wakeRecoveryLastCheck = [DateTime]::MinValue
+$script:wakeRecoveryPending     = $false
+$script:wakeRecoveryReason      = ""
+$script:wakeRecoveryStartedAt   = [DateTime]::MinValue
+$script:wakeRecoveryStartedMono = 0.0
+$script:wakeRecoveryDeadlineMono = 0.0
+$script:wakeRecoveryLastCheckMono = -10000.0
 
 function Step-WakeRecovery {
     if (-not $script:wakeRecoveryPending) { return }
@@ -6130,26 +6603,31 @@ function Step-WakeRecovery {
         $script:wakeRecoveryPending = $false
         return
     }
-    $now = Get-Date
-    if ($script:wakeRecoveryLastCheck -ne [DateTime]::MinValue -and (($now - $script:wakeRecoveryLastCheck).TotalMilliseconds -lt 250)) {
+    $nowMono = Get-MonoSec
+    if (($nowMono - $script:wakeRecoveryLastCheckMono) -lt 0.25) {
         return
     }
-    $script:wakeRecoveryLastCheck = $now
+    $script:wakeRecoveryLastCheckMono = $nowMono
 
     $wakeFp = Get-NetFingerprint
     if ($wakeFp.has_net -and (Test-VpnServerReachable)) {
+        $fpChanged = ($wakeFp.fingerprint -ne $script:lastNetFingerprint)
         $script:wakeRecoveryPending = $false
         $script:lastHasNet = $wakeFp.has_net
         $script:lastNetFingerprint = $wakeFp.fingerprint
         Refresh-NetCache -Force
-        $plan = Get-ActiveTunPlan
-        $actProf = Get-ActiveProfile
         try {
             [UnityMeshHttpProxyShield]::BeginRecovery()
             [UnityMeshAppProxyShield]::BeginRecovery()
         } catch {}
+        if ($fpChanged) {
+            $null = Select-WorkingProfile "wake network changed" $false
+        }
+        $plan = Get-ActiveTunPlan
+        $actProf = Get-ActiveProfile
         Start-Xray $true | Out-Null
         $script:lastHealthProbeAt = (Get-Date).AddSeconds(-($script:healthIntervalSec - 3))
+        $script:lastHealthProbeMono = (Get-MonoSec) - [double]($script:healthIntervalSec - 3)
         if ($plan.need_singbox) {
             if ($plan.full_vpn -or -not $script:cachedTunUp -or $null -eq $script:sbProc -or $script:sbProc.HasExited -or ($script:cachedLocalDns -and $script:cachedLocalDns -ne $script:activeSingBoxLocalDns)) {
                 Sync-SingBoxAndNrpt
@@ -6162,27 +6640,31 @@ function Step-WakeRecovery {
         }
         try { [UnityMeshNetWatcher]::ConsumeWake() | Out-Null } catch {}
         try { [UnityMeshNetWatcher]::ConsumeNetChange(0) | Out-Null } catch {}
-        $elMs = [int][Math]::Max(1, [Math]::Round(((Get-Date) - $script:wakeRecoveryStartedAt).TotalMilliseconds))
+        $elMs = [int][Math]::Max(1, [Math]::Round(((Get-MonoSec) - $script:wakeRecoveryStartedMono) * 1000.0))
         Write-DaemonLog "Wake recovery complete in ${elMs}ms on profile $($actProf.id) ($($script:wakeRecoveryReason))"
         return
     }
 
-    if ($now -ge $script:wakeRecoveryDeadline) {
+    if ($nowMono -ge $script:wakeRecoveryDeadlineMono) {
         $script:wakeRecoveryPending = $false
         $script:lastHasNet = $false
         $script:lastNetFingerprint = ""
         $script:lastHealthProbeAt = (Get-Date).AddSeconds(-($script:healthIntervalSec - 5))
+        $script:lastHealthProbeMono = $nowMono - [double]($script:healthIntervalSec - 5)
         try { [UnityMeshNetWatcher]::ConsumeWake() | Out-Null } catch {}
         Write-DaemonLog "Wake: Wi-Fi/VPN server not reachable yet after 25s; waiting for network return."
     }
 }
 
 function Invoke-WakeRecovery([string]$reason) {
-    if ($script:wakeRecoveryPending -or (((Get-Date) - $script:lastWakeAt).TotalSeconds -lt 4)) {
+    $nowMono = Get-MonoSec
+    $shieldStalled = ($script:vpnEnabled -and ((-not [UnityMeshHttpProxyShield]::IsBackendReady) -or (-not [UnityMeshAppProxyShield]::IsBackendReady)))
+    if ($script:wakeRecoveryPending -or ((-not $shieldStalled) -and (($nowMono - $script:lastWakeMono) -lt 4.0))) {
         try { [UnityMeshNetWatcher]::ConsumeWake() | Out-Null } catch {}
         return
     }
     $script:lastWakeAt = Get-Date
+    $script:lastWakeMono = $nowMono
     if (-not $script:vpnEnabled) {
         try { [UnityMeshNetWatcher]::ConsumeWake() | Out-Null } catch {}
         try { [UnityMeshNetWatcher]::ConsumeNetChange(0) | Out-Null } catch {}
@@ -6201,11 +6683,12 @@ function Invoke-WakeRecovery([string]$reason) {
     try { [UnityMeshNetWatcher]::ConsumeWake() | Out-Null } catch {}
     try { [UnityMeshNetWatcher]::ConsumeNetChange(0) | Out-Null } catch {}
 
-    $script:wakeRecoveryReason    = $reason
-    $script:wakeRecoveryStartedAt = Get-Date
-    $script:wakeRecoveryDeadline  = (Get-Date).AddSeconds(25)
-    $script:wakeRecoveryLastCheck = [DateTime]::MinValue
-    $script:wakeRecoveryPending   = $true
+    $script:wakeRecoveryReason       = $reason
+    $script:wakeRecoveryStartedAt    = Get-Date
+    $script:wakeRecoveryStartedMono  = $nowMono
+    $script:wakeRecoveryDeadlineMono = $nowMono + 25.0
+    $script:wakeRecoveryLastCheckMono = -10000.0
+    $script:wakeRecoveryPending      = $true
     Step-WakeRecovery
 }
 
@@ -6227,6 +6710,7 @@ function Invoke-NetChangeRecovery([string]$reason, $fp) {
         Start-Xray $true | Out-Null
         if (-not $found) {
             $script:lastHealthProbeAt = (Get-Date).AddSeconds(-($script:healthIntervalSec - 3))
+            $script:lastHealthProbeMono = (Get-MonoSec) - [double]($script:healthIntervalSec - 3)
         }
         if ($plan.need_singbox) {
             if ($plan.full_vpn -or -not $script:cachedTunUp -or $null -eq $script:sbProc -or $script:sbProc.HasExited -or ($script:cachedLocalDns -and $script:cachedLocalDns -ne $script:activeSingBoxLocalDns)) {
@@ -6243,10 +6727,11 @@ function Invoke-NetChangeRecovery([string]$reason, $fp) {
 
 function Start-GeodataAutoUpdateIfDue([switch]$Force) {
     if (-not $script:vpnEnabled) { return }
+    $nowMono = Get-MonoSec
     if (-not $Force) {
         if (-not $script:lastHasNet -or $null -eq $script:connectedAt) { return }
         if (((Get-Date) - $script:connectedAt).TotalSeconds -lt 300) { return }
-        if (((Get-Date) - $script:lastWakeAt).TotalSeconds -lt 300) { return }
+        if (($nowMono - $script:lastWakeMono) -lt 300.0) { return }
     }
     if ($null -ne $script:geodataWorkerProc -and (-not $script:geodataWorkerProc.HasExited)) { return }
 
@@ -6367,12 +6852,16 @@ try {
 }
 
 function Apply-PendingGeodataUpdate([switch]$Force) {
-    if (-not $script:vpnEnabled) { return }
     $flagPath = Join-Path $script:geodataReadyDir "ready.flag"
+    if ($null -ne $script:geodataWorkerProc -and $script:geodataWorkerProc.HasExited -and (-not (Test-Path -LiteralPath $flagPath))) {
+        $script:geodataManualPending = $false
+    }
+    if (-not $script:vpnEnabled) { return }
     if (-not (Test-Path -LiteralPath $flagPath)) { return }
+    $nowMono = Get-MonoSec
     $isImmediate = ($Force -or $script:geodataManualPending)
     if (-not $isImmediate) {
-        if (((Get-Date) - $script:lastWakeAt).TotalSeconds -lt 300 -or ((Get-Date) - $script:lastXrayStartedAt).TotalSeconds -lt 120) { return }
+        if (($nowMono - $script:lastWakeMono) -lt 300.0 -or ($nowMono - $script:lastXrayStartedMono) -lt 120.0) { return }
     }
     $script:geodataManualPending = $false
 
@@ -6389,10 +6878,12 @@ function Apply-PendingGeodataUpdate([switch]$Force) {
             try { $script:xrayProc.WaitForExit(2000) | Out-Null } catch {}
         }
         Stop-ByExactPath $xrayExe
-        $stopDeadline = (Get-Date).AddSeconds(3)
-        while ((Get-Date) -lt $stopDeadline) {
+        $stopDeadlineMono = (Get-MonoSec) + 3.0
+        while ((Get-MonoSec) -lt $stopDeadlineMono) {
             $stillXray = @([System.Diagnostics.Process]::GetProcessesByName("xray"))
-            if ($stillXray.Count -eq 0 -and (-not (Test-PortListening 10894)) -and (-not (Test-PortListening 20808))) { break }
+            $stillCnt = $stillXray.Count
+            foreach ($sx in $stillXray) { try { $sx.Dispose() } catch {} }
+            if ($stillCnt -eq 0 -and (-not (Test-PortListening 10894)) -and (-not (Test-PortListening 20808)) -and (-not (Test-PortListening 20812))) { break }
             Start-Sleep -Milliseconds 100
         }
 
@@ -6484,7 +6975,7 @@ function Diagnose-AppTraffic($app) {
         $conns = @(Get-NetTCPConnection -OwningProcess $pids -ErrorAction SilentlyContinue)
         foreach ($c in $conns) {
             $stStr = [string]$c.State
-            if ($stStr -eq "Listen" -or $stStr -eq "Bound") { continue }
+            if ($stStr -ne "Established" -and $stStr -ne "SynSent") { continue }
             $remIp = [string]$c.RemoteAddress
             $remPort = [int]$c.RemotePort
             $locIp = [string]$c.LocalAddress
@@ -6495,7 +6986,7 @@ function Diagnose-AppTraffic($app) {
 
             if (($remIp -eq "127.0.0.1" -or $remIp -eq "::1") -and (($remPort -ge 10808 -and $remPort -le 10899) -or ($appPort -gt 0 -and $remPort -eq $appPort) -or ($appHttpPort -gt 0 -and $remPort -eq $appHttpPort))) {
                 $viaProxy++
-            } elseif ($locIp -eq "172.20.0.1" -or $remIp -like "198.18.*" -or $remIp -like "198.19.*") {
+            } elseif ($locIp -eq "172.20.0.1" -or $locIp -eq "fdfe:dcba:9876::1" -or $remIp -like "198.18.*" -or $remIp -like "198.19.*") {
                 $viaTun++
             } elseif ($isLoop -or $isLan) {
                 continue
@@ -6732,8 +7223,10 @@ function Invoke-AppAutoFix($app) {
     }
 
     Apply-BrowserAutoConfig $app
+    if ($app.id -eq "spotify") { Sync-SpotifyPrefs }
     Sync-WebViewProxyPolicies
-    if ($addedCidrs.Count -gt 0 -or ($stateDirty -and (-not $didEnableVpn))) {
+    $isTunModeApp = ($mode -in @("discord_tun", "serein_tun", "telegram_tun"))
+    if ($addedCidrs.Count -gt 0 -or $isTunModeApp -or ($stateDirty -and (-not $didEnableVpn))) {
         Sync-SingBoxAndNrpt
     }
     Flush-SystemDnsCache
@@ -6799,7 +7292,7 @@ function Allocate-CustomPort {
             return $p
         }
     }
-    return 10890
+    return 0
 }
 
 function Get-StatusJson {
@@ -6899,16 +7392,20 @@ function Read-RawHttpRequest($stream) {
         }
         if ($headerEnd -ge 0) { break }
     }
-    if ($headerEnd -lt 0) { return $null }
+    if ($ms.Length -ge 16384 -and $headerEnd -lt 0) { return [ordered]@{ error_code = 413; error_text = "Payload Too Large"; error_msg = "headers_too_large" } }
+    if ($headerEnd -lt 0) {
+        if ($ms.Length -eq 0) { return $null }
+        return [ordered]@{ error_code = 400; error_text = "Bad Request"; error_msg = "malformed_http" }
+    }
 
     $allBytes = $ms.ToArray()
     $headerText = [System.Text.Encoding]::ASCII.GetString($allBytes, 0, $headerEnd)
     $crlf = [System.Text.Encoding]::ASCII.GetString(@(13, 10))
     $lines = $headerText -split $crlf
-    if ($lines.Length -eq 0) { return $null }
+    if ($lines.Length -eq 0) { return [ordered]@{ error_code = 400; error_text = "Bad Request"; error_msg = "empty_request" } }
 
     $parts = $lines[0].Split(' ')
-    if ($parts.Length -lt 2) { return $null }
+    if ($parts.Length -lt 2) { return [ordered]@{ error_code = 400; error_text = "Bad Request"; error_msg = "malformed_request_line" } }
     $method = $parts[0].ToUpperInvariant()
     $rawPath = $parts[1]
     $qIdx = $rawPath.IndexOf('?')
@@ -6925,11 +7422,18 @@ function Read-RawHttpRequest($stream) {
         }
     }
 
+    if ($headers.ContainsKey("transfer-encoding") -and ($headers["transfer-encoding"].ToLowerInvariant() -match 'chunked')) {
+        return [ordered]@{ error_code = 501; error_text = "Not Implemented"; error_msg = "chunked_unsupported" }
+    }
+
     $contentLen = 0
     if ($headers.ContainsKey("content-length")) {
-        [int]::TryParse($headers["content-length"], [ref]$contentLen) | Out-Null
+        if (-not [int]::TryParse($headers["content-length"], [ref]$contentLen)) {
+            return [ordered]@{ error_code = 400; error_text = "Bad Request"; error_msg = "invalid_content_length" }
+        }
     }
-    if ($contentLen -lt 0 -or $contentLen -gt 65536) { return $null }
+    if ($contentLen -lt 0) { return [ordered]@{ error_code = 400; error_text = "Bad Request"; error_msg = "invalid_content_length" } }
+    if ($contentLen -gt 65536) { return [ordered]@{ error_code = 413; error_text = "Payload Too Large"; error_msg = "body_too_large" } }
 
     $bodyStart = $headerEnd + 4
     $bodyText = ""
@@ -6946,7 +7450,7 @@ function Read-RawHttpRequest($stream) {
             if ($n -le 0) { break }
             $bodyMs.Write($buf, 0, $n)
         }
-        if ($bodyMs.Length -lt $contentLen) { return $null }
+        if ($bodyMs.Length -lt $contentLen) { return [ordered]@{ error_code = 400; error_text = "Bad Request"; error_msg = "incomplete_body" } }
         $bodyText = [System.Text.Encoding]::UTF8.GetString($bodyMs.ToArray())
     }
 
@@ -6974,6 +7478,10 @@ function Handle-ControlRequest($client) {
         $stream = $client.GetStream()
         $req = Read-RawHttpRequest $stream
         if ($null -eq $req) { return }
+        if ($req.Contains("error_code")) {
+            Send-HttpResponse $client ([int]$req.error_code) ([string]$req.error_text) ('{"error":"' + (Escape-JsonAscii ([string]$req.error_msg)) + '"}')
+            return
+        }
 
         $reqToken = ""
         if ($req.headers.ContainsKey("x-unitymesh-token")) {
@@ -7017,42 +7525,54 @@ function Handle-ControlRequest($client) {
             }
             "POST /vpn/reconnect" {
                 Write-DaemonLog "Reconnect requested"
-                $script:failoverStreak = 0
-                $script:highRttStreak = 0
-                Reset-HealthProbe
-                $script:healthFailCount = 0
-                $found = Select-WorkingProfile "manual reconnect" $true $false
-                if (-not $found) {
-                    $null = Select-WorkingProfile "manual reconnect fallback" $true $true
-                }
-                $plan = Get-ActiveTunPlan
-                Start-Xray $true | Out-Null
-                if ($plan.need_singbox) {
-                    Refresh-NetCache -Force
-                    $tunUp = ($null -ne (Get-NetIPInterface -InterfaceAlias "unitymesh-discord" -AddressFamily IPv4 -ErrorAction SilentlyContinue))
-                    $dnsChanged = ($script:cachedLocalDns -and $script:activeSingBoxLocalDns -and ($script:cachedLocalDns -ne $script:activeSingBoxLocalDns))
-                    if (-not $script:vpnEnabled -or $plan.full_vpn -or -not $tunUp -or $null -eq $script:sbProc -or $script:sbProc.HasExited -or $dnsChanged) {
-                        if ($plan.full_vpn) {
-                            Add-DiscordNrpt @() -GlobalRoot
-                        } else {
-                            Add-DiscordNrpt $plan.domains
-                        }
-                        Start-SingBox $plan | Out-Null
-                    } else {
-                        Enforce-DiscordTunClean
-                        Flush-SystemDnsCache
-                    }
+                if (-not $script:vpnEnabled) {
+                    Enable-Vpn
                 } else {
-                    Stop-SingBox
-                    Remove-DiscordNrpt
-                    Flush-SystemDnsCache
+                    $script:vpnStarting = $true
+                    try {
+                        $script:failoverStreak = 0
+                        $script:highRttStreak = 0
+                        Reset-HealthProbe
+                        $script:healthFailCount = 0
+                        $found = Select-WorkingProfile "manual reconnect" $true $false
+                        if (-not $found) {
+                            $null = Select-WorkingProfile "manual reconnect fallback" $true $true
+                        }
+                        $plan = Get-ActiveTunPlan
+                        Start-Xray $true | Out-Null
+                        if ($plan.need_singbox) {
+                            Refresh-NetCache -Force
+                            $tunUp = ($null -ne (Get-NetIPInterface -InterfaceAlias "unitymesh-discord" -AddressFamily IPv4 -ErrorAction SilentlyContinue))
+                            $dnsChanged = ($script:cachedLocalDns -and $script:activeSingBoxLocalDns -and ($script:cachedLocalDns -ne $script:activeSingBoxLocalDns))
+                            if ($plan.full_vpn -or -not $tunUp -or $null -eq $script:sbProc -or $script:sbProc.HasExited -or $dnsChanged) {
+                                $sbOk = Start-SingBox $plan
+                                if ($sbOk) {
+                                    if ($plan.full_vpn) {
+                                        Add-DiscordNrpt @() -GlobalRoot
+                                    } else {
+                                        Add-DiscordNrpt $plan.domains
+                                    }
+                                } else {
+                                    Remove-DiscordNrpt
+                                }
+                            } else {
+                                Enforce-DiscordTunClean
+                                Flush-SystemDnsCache
+                            }
+                        } else {
+                            Stop-SingBox
+                            Remove-DiscordNrpt
+                            Flush-SystemDnsCache
+                        }
+                        if ($null -eq $script:connectedAt) { $script:connectedAt = Get-Date }
+                        Refresh-NetCache -Force
+                        $fp = Get-NetFingerprint
+                        $script:lastHasNet = $fp.has_net
+                        $script:lastNetFingerprint = $fp.fingerprint
+                    } finally {
+                        $script:vpnStarting = $false
+                    }
                 }
-                $script:vpnEnabled = $true
-                if ($null -eq $script:connectedAt) { $script:connectedAt = Get-Date }
-                Refresh-NetCache -Force
-                $fp = Get-NetFingerprint
-                $script:lastHasNet = $fp.has_net
-                $script:lastNetFingerprint = $fp.fingerprint
                 Send-HttpResponse $client 200 "OK" (Get-StatusJson)
             }
             "POST /config/profile" {
@@ -7093,6 +7613,12 @@ function Handle-ControlRequest($client) {
                         $okSub = Select-WorkingSubAutoProfile $subTargetId "switched to sub_auto" ""
                         if (-not $okSub) {
                             Write-DaemonLog "WARNING: Subscription auto-select ($subTargetId) found no working node on switch."
+                            $subObjFb = Get-SubscriptionById $subTargetId
+                            if ($subObjFb -and $subObjFb.nodes.Count -gt 0 -and (-not ([string]$script:state.active_profile).StartsWith("sub_" + $subTargetId + "_"))) {
+                                $script:state.active_profile = [string]$subObjFb.nodes[0].id
+                                $script:vpnServerHost = [string]$subObjFb.nodes[0].host
+                                Save-State
+                            }
                         }
                     } elseif (-not $autoConnectReq) {
                         $subObj = Get-SubscriptionById $subTargetId
@@ -7311,17 +7837,18 @@ function Handle-ControlRequest($client) {
                     try { [UnityMeshAppProxyShield]::ClosePortSessions([int]$app.http_port) } catch {}
                 }
                 $hasDomains = (-not [string]::IsNullOrWhiteSpace($app.domains))
-                $isNonBrowser = ($app.mode -in @("proxy_env", "chromium"))
+                $hasExtraCidrs = (-not [string]::IsNullOrWhiteSpace([string]$app.extra_cidrs))
+                $appLeaf = if ($app.exe) { [System.IO.Path]::GetFileName([string]$app.exe).ToLowerInvariant() } else { "" }
+                $isTunMode = ($app.mode -in @("proxy_env", "chromium", "discord_tun", "serein_tun", "telegram_tun"))
                 if ($script:vpnEnabled) {
                     if ([int]$app.port -gt 0) {
                         if (-not (Hot-UpdateXrayRouting)) {
                             Start-Xray $true | Out-Null
                         }
                     }
-                    if ($app.id -eq "discord" -or $app.id -eq "serein" -or $app.id -eq "telegram" -or $app.id -eq "spotify" -or $hasDomains -or $isNonBrowser) {
+                    Sync-WebViewProxyPolicies
+                    if ($app.id -eq "discord" -or $app.id -eq "serein" -or $app.id -eq "telegram" -or $app.id -eq "spotify" -or $appLeaf -eq "antigravity.exe" -or $hasDomains -or $hasExtraCidrs -or $isTunMode) {
                         Sync-SingBoxAndNrpt
-                    } else {
-                        Sync-WebViewProxyPolicies
                     }
                     Flush-SystemDnsCache
                 } else {
@@ -7402,10 +7929,14 @@ function Handle-ControlRequest($client) {
                     $mode = "chromium"
                 }
 
-                # Reactivate/update duplicate by exe leaf or full path
+                # Reactivate/update duplicate by normalized full path (leaf fallback only when either entry lacks a directory)
+                $hasDirNew = ($exe.Contains("\") -or $exe.Contains("/"))
                 foreach ($existing in $script:state.apps) {
-                    $exLeaf = [System.IO.Path]::GetFileName([string]$existing.exe).ToLowerInvariant()
-                    if ($exLeaf -eq $exeLeaf -or ([string]$existing.exe).ToLowerInvariant() -eq $normExe) {
+                    $exPathNorm = ([string]$existing.exe).Trim().Trim('"').ToLowerInvariant()
+                    $exLeaf = [System.IO.Path]::GetFileName($exPathNorm).ToLowerInvariant()
+                    $hasDirEx = ($exPathNorm.Contains("\") -or $exPathNorm.Contains("/"))
+                    $isMatch = ($exPathNorm -eq $normExe) -or (((-not $hasDirNew) -or (-not $hasDirEx)) -and ($exLeaf -eq $exeLeaf))
+                    if ($isMatch) {
                         $existing.enabled = $true
                         if ($exe.Contains("\") -or $exe.Contains("/")) {
                             $existing.exe = $exe
@@ -7460,6 +7991,10 @@ function Handle-ControlRequest($client) {
                 $cleanDoms = $parsedDoms -join ", "
 
                 $port = Allocate-CustomPort
+                if ($port -le 0) {
+                    Send-HttpResponse $client 409 "Conflict" '{"error":"port_pool_exhausted"}'
+                    return
+                }
                 $httpPort = $port + 100
                 $newId = "app-" + [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
 
@@ -7501,7 +8036,9 @@ function Handle-ControlRequest($client) {
                     return
                 }
                 $hadDomains = (-not [string]::IsNullOrWhiteSpace($app.domains))
-                $wasNonBrowser = ($app.mode -in @("proxy_env", "chromium"))
+                $hadExtraCidrs = (-not [string]::IsNullOrWhiteSpace([string]$app.extra_cidrs))
+                $remLeaf = [System.IO.Path]::GetFileName(([string]$app.exe).Trim()).ToLowerInvariant()
+                $wasTunApp = ($app.mode -in @("proxy_env", "chromium", "discord_tun", "serein_tun", "telegram_tun"))
                 $remExe = ([string]$app.exe).Trim().ToLowerInvariant()
                 if (-not [string]::IsNullOrWhiteSpace($remExe) -and ($script:state.ignored_exes -notcontains $remExe)) {
                     $script:state.ignored_exes = @($script:state.ignored_exes) + @($remExe)
@@ -7515,7 +8052,7 @@ function Handle-ControlRequest($client) {
                 Sync-AppProxyShieldPorts
                 if ($script:vpnEnabled) {
                     Start-Xray $true | Out-Null
-                    if ($hadDomains -or $wasNonBrowser) {
+                    if ($hadDomains -or $hadExtraCidrs -or $wasTunApp -or $remLeaf -eq "antigravity.exe") {
                         Sync-SingBoxAndNrpt
                     }
                 }
@@ -7551,12 +8088,23 @@ function Handle-ControlRequest($client) {
                 if ($null -ne $existing) {
                     $oldRtt = @{}
                     foreach ($on in $existing.nodes) { $oldRtt[$on.key] = $on.rtt_ms }
-                    $existing.raw_uris = [System.Collections.ArrayList]@($fetched.uris)
+                    $candExisting = @{
+                        id            = $existing.id
+                        excluded_keys = $existing.excluded_keys
+                        raw_uris      = ([System.Collections.ArrayList]@($fetched.uris))
+                        nodes         = (New-Object System.Collections.ArrayList)
+                    }
+                    Rebuild-SubscriptionNodes $candExisting $oldRtt
+                    if ($candExisting.nodes.Count -eq 0) {
+                        Send-HttpResponse $client 400 "Bad Request" '{"error":"no_valid_nodes"}'
+                        return
+                    }
+                    $existing.raw_uris = $candExisting.raw_uris
+                    $existing.nodes = $candExisting.nodes
                     if ($subName -and (-not [string]::IsNullOrWhiteSpace([string]$payload.name) -or $fetched.title)) {
                         $existing.name = $subName
                     }
                     $existing.updated_at = (Get-Date -Format "yyyy-MM-dd HH:mm")
-                    Rebuild-SubscriptionNodes $existing $oldRtt
                     Save-Subscriptions
                     Write-DaemonLog "Updated existing subscription id=$($existing.id) nodes=$($existing.nodes.Count)"
                     Send-HttpResponse $client 200 "OK" (Get-SubscriptionsJson)
@@ -7573,6 +8121,10 @@ function Handle-ControlRequest($client) {
                     nodes         = (New-Object System.Collections.ArrayList)
                 }
                 Rebuild-SubscriptionNodes $newSub $null
+                if ($newSub.nodes.Count -eq 0) {
+                    Send-HttpResponse $client 400 "Bad Request" '{"error":"no_valid_nodes"}'
+                    return
+                }
                 [void]$script:subscriptions.Add($newSub)
                 Save-Subscriptions
                 Write-DaemonLog "Added subscription id=$newId name='$subName' nodes=$($newSub.nodes.Count)"
@@ -7593,9 +8145,20 @@ function Handle-ControlRequest($client) {
                 }
                 $oldRtt = @{}
                 foreach ($on in $sub.nodes) { $oldRtt[$on.key] = $on.rtt_ms }
-                $sub.raw_uris = [System.Collections.ArrayList]@($fetched.uris)
+                $candSub = @{
+                    id            = $sub.id
+                    excluded_keys = $sub.excluded_keys
+                    raw_uris      = ([System.Collections.ArrayList]@($fetched.uris))
+                    nodes         = (New-Object System.Collections.ArrayList)
+                }
+                Rebuild-SubscriptionNodes $candSub $oldRtt
+                if ($candSub.nodes.Count -eq 0 -and $candSub.excluded_keys.Count -eq 0) {
+                    Send-HttpResponse $client 400 "Bad Request" '{"error":"no_valid_nodes"}'
+                    return
+                }
+                $sub.raw_uris = $candSub.raw_uris
+                $sub.nodes = $candSub.nodes
                 $sub.updated_at = (Get-Date -Format "yyyy-MM-dd HH:mm")
-                Rebuild-SubscriptionNodes $sub $oldRtt
                 Save-Subscriptions
                 Write-DaemonLog "Refreshed subscription id=$($sub.id) active=$($sub.nodes.Count) excluded=$($sub.excluded_keys.Count)"
                 Send-HttpResponse $client 200 "OK" (Get-SubscriptionsJson)
@@ -7621,7 +8184,11 @@ function Handle-ControlRequest($client) {
                     if ($script:vpnEnabled) {
                         $null = Select-WorkingProfile "subscription deleted" $false $false $true
                         Start-Xray $true | Out-Null
-                        Flush-SystemDnsCache
+                        if ([bool]$script:state.full_vpn) {
+                            Sync-SingBoxAndNrpt
+                        } else {
+                            Flush-SystemDnsCache
+                        }
                     }
                 }
                 Write-DaemonLog "Deleted subscription id=$reqId"
@@ -7666,9 +8233,18 @@ function Handle-ControlRequest($client) {
                             $script:state.preferred_profile = "sub_auto_" + $subId
                         }
                         if ($script:vpnEnabled) {
-                            $null = Select-WorkingSubAutoProfile $subId "active node excluded" ""
+                            $okSubEx = Select-WorkingSubAutoProfile $subId "active node excluded" ""
+                            if (-not $okSubEx) {
+                                $script:state.active_profile = [string]$sub.nodes[0].id
+                                $script:vpnServerHost = [string]$sub.nodes[0].host
+                                Save-State
+                            }
                             Start-Xray $true | Out-Null
-                            Flush-SystemDnsCache
+                            if ([bool]$script:state.full_vpn) {
+                                Sync-SingBoxAndNrpt
+                            } else {
+                                Flush-SystemDnsCache
+                            }
                         } else {
                             $script:state.active_profile = [string]$sub.nodes[0].id
                             Save-State
@@ -7680,7 +8256,11 @@ function Handle-ControlRequest($client) {
                         if ($script:vpnEnabled) {
                             $null = Select-WorkingProfile "all sub nodes excluded" $false $false $true
                             Start-Xray $true | Out-Null
-                            Flush-SystemDnsCache
+                            if ([bool]$script:state.full_vpn) {
+                                Sync-SingBoxAndNrpt
+                            } else {
+                                Flush-SystemDnsCache
+                            }
                         }
                     }
                 }
@@ -7721,6 +8301,7 @@ function Handle-ControlRequest($client) {
         }
     } catch {
         Write-DaemonLog "ERROR handling control request: $_"
+        try { Send-HttpResponse $client 500 "Internal Server Error" '{"error":"internal_error"}' } catch {}
     } finally {
         try { $client.Close() } catch {}
     }
@@ -7762,6 +8343,10 @@ function Invoke-SelfHeal([switch]$FullRepair) {
     $script:failoverStreak = 0
     $script:highRttStreak = 0
     $script:socksDeadStreak = 0
+    try {
+        [UnityMeshHttpProxyShield]::BeginRecovery()
+        [UnityMeshAppProxyShield]::BeginRecovery()
+    } catch {}
     Stop-UnityMeshProcesses
     Remove-DiscordNrpt
     $null = Sync-SystemClockIfSkewed
@@ -7776,9 +8361,11 @@ function Invoke-SelfHeal([switch]$FullRepair) {
 function Drain-PendingStatusRequests {
     if ($null -eq $script:controlListener) { return }
     try {
-        while ($script:controlListener.Pending()) {
+        $drainCnt = 0
+        while ($script:controlListener.Pending() -and $drainCnt -lt 16) {
             $c = $script:controlListener.AcceptTcpClient()
             Handle-ControlRequest $c
+            $drainCnt++
         }
     } catch {}
 }
@@ -7789,6 +8376,18 @@ try {
     Start-Sleep -Milliseconds 200
     Load-Subscriptions
     Load-State
+    try {
+        if (Test-Path -LiteralPath $xrayCfg) {
+            $xBase = (Get-Content -Path $xrayCfg -Raw -Encoding UTF8) | ConvertFrom-Json
+            $xPx = $xBase.outbounds | Where-Object { $_.tag -eq "proxy" } | Select-Object -First 1
+            if ($xPx -and $xPx.settings -and $xPx.settings.vnext -and $xPx.settings.vnext[0].address) {
+                $script:nativeServerHost = [string]$xPx.settings.vnext[0].address
+            }
+        }
+    } catch {}
+    if ([string]::IsNullOrWhiteSpace($script:nativeServerHost)) {
+        $script:nativeServerHost = "77.232.143.169"
+    }
     $script:vpnStarting = [bool]$script:state.autostart_vpn
     $listener = New-Object System.Net.Sockets.TcpListener([System.Net.IPAddress]::Loopback, 10810)
     $listener.Start()
@@ -7806,6 +8405,8 @@ try {
     Invoke-SelfHeal
     Drain-PendingStatusRequests
     Sync-StartupApprovedState
+    $null = Sync-InstalledBrowsers
+    Sync-AppProxyShieldPorts
     Write-DaemonLog "Loaded state: autostart_vpn=$($script:state.autostart_vpn), apps=$($script:state.apps.Count)"
 
     $initFp = Get-NetFingerprint
@@ -7820,17 +8421,16 @@ try {
     }
     $script:vpnStarting = $false
     Drain-PendingStatusRequests
-    if ((Sync-InstalledBrowsers) -and $script:vpnEnabled) {
-        Sync-SingBoxAndNrpt
-    }
 
     try { [UnityMeshNetWatcher]::Start() } catch {}
-    $lastWatchdog = Get-Date
-    $lastBrowserSync = Get-Date
+    $initMono = Get-MonoSec
+    $lastWatchdogMono = $initMono
+    $lastBrowserSyncMono = $initMono
     $lastLoopTick = Get-Date
     $lastUnbiasedSec = Get-UnbiasedSeconds
     while ($true) {
         $now = Get-Date
+        $nowMono = Get-MonoSec
         $wallJump = ($now - $lastLoopTick).TotalSeconds
         $curUnbiased = Get-UnbiasedSeconds
         $sleepSec = if ($lastUnbiasedSec -ge 0 -and $curUnbiased -ge 0) {
@@ -7838,12 +8438,14 @@ try {
         } else {
             $wallJump
         }
-        if ($wallJump -ge 10) {
+        $recentClockSync = (($nowMono - $script:lastClockSyncMono) -lt 5.0)
+        if ($wallJump -ge 10 -and (-not $recentClockSync)) {
             if ($sleepSec -lt 6) {
                 Write-DaemonLog "Detected CPU/scheduler stall ($([int]$wallJump)s, sleep=$([int]$sleepSec)s); keeping xray running."
                 Reset-HealthProbe
                 $script:healthFailCount = 0
                 $script:lastHealthProbeAt = Get-Date
+                $script:lastHealthProbeMono = $nowMono
             } else {
                 Invoke-WakeRecovery "wake from sleep (wall=$([int]$wallJump)s, sleep=$([int]$sleepSec)s)"
             }
@@ -7878,18 +8480,20 @@ try {
             Handle-ControlRequest $client
         }
 
+        $nowMono = Get-MonoSec
         if ($script:vpnEnabled -and (-not $script:wakeRecoveryPending)) {
             Step-HealthProbe
             if ($script:lastHasNet -and ($null -eq $script:healthProbeReq) -and
-                (((Get-Date) - $script:lastXrayStartedAt).TotalSeconds -ge 6) -and
-                (((Get-Date) - $script:lastHealthProbeAt).TotalSeconds -ge $script:healthIntervalSec)) {
+                (($nowMono - $script:lastXrayStartedMono) -ge 6.0) -and
+                (($nowMono - $script:lastHealthProbeMono) -ge [double]$script:healthIntervalSec)) {
                 $script:lastHealthProbeAt = Get-Date
+                $script:lastHealthProbeMono = $nowMono
                 Start-HealthProbe
             }
         }
 
-        if (((Get-Date) - $lastBrowserSync).TotalSeconds -ge 1800) {
-            $lastBrowserSync = Get-Date
+        if (($nowMono - $lastBrowserSyncMono) -ge 1800.0) {
+            $lastBrowserSyncMono = $nowMono
             Rotate-LogFile $daemonLog 1048576
             Sync-StartupApprovedState
             if (Sync-InstalledBrowsers -and $script:vpnEnabled) {
@@ -7899,12 +8503,21 @@ try {
             Start-GeodataAutoUpdateIfDue
         }
 
-        if (((Get-Date) - $lastWatchdog).TotalSeconds -ge 5) {
-            $lastWatchdog = Get-Date
+        if (($nowMono - $lastWatchdogMono) -ge 5.0) {
+            $lastWatchdogMono = $nowMono
             Apply-PendingGeodataUpdate
             Refresh-NetCache
-            if ((-not $script:domCaptureActive) -and (((Get-Date) - $script:lastAccessLogTrimAt).TotalSeconds -ge 60)) {
+            if (-not [UnityMeshHttpProxyShield]::IsListening) {
+                Write-DaemonLog "Watchdog: HTTP proxy shield stopped; restarting :10813..."
+                try { [UnityMeshHttpProxyShield]::Start(10813, 10894) } catch {}
+            }
+            if ((-not [UnityMeshAppProxyShield]::IsPortListening(10808)) -or (-not [UnityMeshAppProxyShield]::IsPortListening(10812))) {
+                Write-DaemonLog "Watchdog: App proxy shield slot missing (:10808/:10812); syncing..."
+                Sync-AppProxyShieldPorts
+            }
+            if ((-not $script:domCaptureActive) -and (($nowMono - $script:lastAccessLogTrimMono) -ge 60.0)) {
                 $script:lastAccessLogTrimAt = Get-Date
+                $script:lastAccessLogTrimMono = $nowMono
                 try {
                     if ((Test-Path -LiteralPath $xrayAccessLog) -and ((Get-Item -LiteralPath $xrayAccessLog -ErrorAction Stop).Length -gt 524288)) {
                         $tfs = [System.IO.FileStream]::new($xrayAccessLog, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Write, [System.IO.FileShare]::ReadWrite)
@@ -7924,13 +8537,24 @@ try {
                     $hec = if ($script:hy2Proc) { $script:hy2Proc.ExitCode } else { "null" }
                     Write-DaemonLog "Watchdog: Hysteria2 relay stopped (exit=$hec), restarting..."
                     Start-Hy2Relay (Get-ActiveProfile) | Out-Null
-                } elseif (((Get-Date) - $script:lastXrayStartedAt).TotalSeconds -ge 20) {
+                } elseif ((-not $script:wakeRecoveryPending) -and ((Test-PortListening 10894) -and (Test-SocksListening))) {
+                    $script:socksDeadStreak = 0
+                    if ((-not [UnityMeshHttpProxyShield]::IsBackendReady) -or (-not [UnityMeshAppProxyShield]::IsBackendReady)) {
+                        Write-DaemonLog "Watchdog: shields stuck not-ready while xray listening; re-arming SetBackendReady(true)."
+                        try {
+                            [UnityMeshHttpProxyShield]::SetVpnActive($true)
+                            [UnityMeshHttpProxyShield]::SetBackendReady($true)
+                            [UnityMeshAppProxyShield]::SetVpnActive($true)
+                            [UnityMeshAppProxyShield]::SetBackendReady($true)
+                        } catch {}
+                    }
+                } elseif (($nowMono - $script:lastXrayStartedMono) -ge 20.0) {
                     if (Test-SocksListening) {
                         $script:socksDeadStreak = 0
                     } else {
                         $script:socksDeadStreak++
                         if ($script:socksDeadStreak -ge 3) {
-                            Write-DaemonLog "Watchdog: xray.exe alive (PID=$($script:xrayProc.Id)) but SOCKS :10808 unresponsive 3x; restarting..."
+                            Write-DaemonLog "Watchdog: xray.exe alive (PID=$($script:xrayProc.Id)) but SOCKS :20808/:20812 unresponsive 3x; restarting..."
                             $script:socksDeadStreak = 0
                             Start-Xray $true | Out-Null
                         }
@@ -7940,9 +8564,25 @@ try {
             $plan = Get-ActiveTunPlan
             if ($script:vpnEnabled -and $plan.need_singbox) {
                 if ($null -eq $script:sbProc -or $script:sbProc.HasExited) {
-                    $ec = if ($script:sbProc) { $script:sbProc.ExitCode } else { "null" }
-                    Write-DaemonLog "Watchdog: sing-box.exe stopped (exit=$ec), restarting..."
-                    Start-SingBox $plan | Out-Null
+                    if ($nowMono -ge $script:sbNextRetryMono) {
+                        $ec = if ($script:sbProc) { $script:sbProc.ExitCode } else { "null" }
+                        Write-DaemonLog "Watchdog: sing-box.exe stopped (exit=$ec), restarting..."
+                        $sbWok = Start-SingBox $plan
+                        if ($sbWok) {
+                            $script:sbFailStreak = 0
+                            $script:sbNextRetryMono = 0.0
+                            if ($plan.full_vpn) { Add-DiscordNrpt @() -GlobalRoot } else { Add-DiscordNrpt $plan.domains }
+                        } else {
+                            $script:sbFailStreak++
+                            $sbBackoff = [Math]::Min(60.0, [double](5 * $script:sbFailStreak))
+                            $script:sbNextRetryMono = $nowMono + $sbBackoff
+                            Remove-DiscordNrpt
+                            Write-DaemonLog "Watchdog: sing-box restart failed (streak=$($script:sbFailStreak)); backing off ${sbBackoff}s."
+                        }
+                    }
+                } elseif (($nowMono - $script:lastTunCleanMono) -ge 30.0) {
+                    $script:lastTunCleanMono = $nowMono
+                    Enforce-DiscordTunClean
                 }
             }
 
@@ -7976,12 +8616,17 @@ try {
     try { [UnityMeshNetWatcher]::Stop() } catch {}
     try { [UnityMeshAppProxyShield]::Stop() } catch {}
     try { [UnityMeshHttpProxyShield]::Stop() } catch {}
-    Reset-HealthProbe
+    try { Reset-HealthProbe } catch {}
     if ($listener) {
         try { $listener.Stop() } catch {}
     }
-    Suspend-AllProxyHooks
-    Remove-DiscordNrpt
-    Stop-UnityMeshProcesses
-    Flush-SystemDnsCache
+    try {
+        if ($script:geodataWorkerProc -and -not $script:geodataWorkerProc.HasExited) {
+            Stop-Process -Id $script:geodataWorkerProc.Id -Force -ErrorAction SilentlyContinue
+        }
+    } catch {}
+    try { Suspend-AllProxyHooks } catch { Write-DaemonLog "WARNING: Shutdown Suspend-AllProxyHooks error: $_" }
+    try { Remove-DiscordNrpt } catch { Write-DaemonLog "WARNING: Shutdown Remove-DiscordNrpt error: $_" }
+    try { Stop-UnityMeshProcesses } catch { Write-DaemonLog "WARNING: Shutdown Stop-UnityMeshProcesses error: $_" }
+    try { Flush-SystemDnsCache } catch { Write-DaemonLog "WARNING: Shutdown Flush-SystemDnsCache error: $_" }
 }

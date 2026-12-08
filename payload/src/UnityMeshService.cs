@@ -6,6 +6,7 @@ using System.Net.Sockets;
 using System.ServiceProcess;
 using System.Text;
 using System.Threading;
+using Microsoft.Win32;
 
 namespace UnityMeshServiceHost
 {
@@ -111,7 +112,16 @@ namespace UnityMeshServiceHost
                         continue;
                     }
 
-                    lock (_procLock) { _child = p; }
+                    lock (_procLock)
+                    {
+                        if (_stopping)
+                        {
+                            try { p.Kill(); } catch { }
+                            try { p.Dispose(); } catch { }
+                            break;
+                        }
+                        _child = p;
+                    }
                     WriteSvcLog("Launched run-vpn.ps1 PID=" + p.Id);
 
                     while (!_stopping && !p.HasExited)
@@ -147,6 +157,7 @@ namespace UnityMeshServiceHost
             _stopping = true;
             WriteSvcLog("Stopping daemon cleanly...");
 
+            bool disableOk = false;
             try
             {
                 if (IsControlPortListening() && File.Exists(TokenPath))
@@ -155,18 +166,19 @@ namespace UnityMeshServiceHost
                     HttpWebRequest req = (HttpWebRequest)WebRequest.Create("http://127.0.0.1:10810/vpn/disable");
                     req.Method = "POST";
                     req.Proxy = null;
-                    req.Timeout = 2500;
-                    req.ReadWriteTimeout = 2500;
+                    req.Timeout = 10000;
+                    req.ReadWriteTimeout = 10000;
                     req.ContentLength = 0;
                     if (!string.IsNullOrEmpty(tok))
                     {
                         req.Headers["X-UnityMesh-Token"] = tok;
                     }
-                    using (WebResponse resp = req.GetResponse()) { }
+                    using (WebResponse resp = req.GetResponse()) { disableOk = true; }
                 }
             }
             catch { }
 
+            bool forcedKill = false;
             Process p = null;
             lock (_procLock) { p = _child; _child = null; }
             if (p != null)
@@ -175,13 +187,24 @@ namespace UnityMeshServiceHost
                 {
                     if (!p.HasExited)
                     {
-                        p.Kill();
-                        p.WaitForExit(3000);
+                        int waitMs = disableOk ? 8000 : 2000;
+                        if (!p.WaitForExit(waitMs))
+                        {
+                            forcedKill = true;
+                            p.Kill();
+                            p.WaitForExit(3000);
+                        }
                     }
                 }
                 catch { }
                 try { p.Dispose(); } catch { }
             }
+
+            try
+            {
+                if (_worker != null && _worker.IsAlive) _worker.Join(5000);
+            }
+            catch { }
 
             string binPrefix = (BaseDir + @"\bin\").ToLowerInvariant();
             foreach (string procName in new string[] { "xray", "sing-box" })
@@ -208,6 +231,71 @@ namespace UnityMeshServiceHost
                 }
                 catch { }
             }
+
+            if (!disableOk || forcedKill)
+            {
+                WriteSvcLog("Running emergency NRPT cleanup (disableOk=" + disableOk + ", forcedKill=" + forcedKill + ")...");
+                try
+                {
+                    const string nrptKeyPath = @"SYSTEM\CurrentControlSet\Services\Dnscache\Parameters\DnsPolicyConfig";
+                    using (RegistryKey nrptKey = Registry.LocalMachine.OpenSubKey(nrptKeyPath, true))
+                    {
+                        if (nrptKey != null)
+                        {
+                            string[] subNames = nrptKey.GetSubKeyNames();
+                            for (int i = 0; i < subNames.Length; i++)
+                            {
+                                string subName = subNames[i];
+                                bool shouldDelete = false;
+                                try
+                                {
+                                    using (RegistryKey sub = nrptKey.OpenSubKey(subName, false))
+                                    {
+                                        if (sub != null)
+                                        {
+                                            object commentObj = sub.GetValue("Comment");
+                                            if (commentObj != null && string.Equals(commentObj.ToString(), "UnityMeshDiscord", StringComparison.Ordinal))
+                                            {
+                                                shouldDelete = true;
+                                            }
+                                        }
+                                    }
+                                    if (shouldDelete)
+                                    {
+                                        nrptKey.DeleteSubKeyTree(subName);
+                                        WriteSvcLog("Emergency NRPT cleanup removed subkey: " + subName);
+                                    }
+                                }
+                                catch { }
+                            }
+                        }
+                    }
+                }
+                catch (Exception ex)
+                {
+                    WriteSvcLog("Emergency NRPT registry cleanup error: " + ex.Message);
+                }
+
+                try
+                {
+                    ProcessStartInfo dnsPsi = new ProcessStartInfo();
+                    dnsPsi.FileName = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "ipconfig.exe");
+                    dnsPsi.Arguments = "/flushdns";
+                    dnsPsi.UseShellExecute = false;
+                    dnsPsi.CreateNoWindow = true;
+                    using (Process dnsProc = Process.Start(dnsPsi))
+                    {
+                        if (dnsProc != null)
+                        {
+                            dnsProc.WaitForExit(3000);
+                        }
+                    }
+                }
+                catch (Exception ex)
+                {
+                    WriteSvcLog("Emergency ipconfig /flushdns error: " + ex.Message);
+                }
+            }
         }
 
         protected override void OnStart(string[] args)
@@ -220,11 +308,13 @@ namespace UnityMeshServiceHost
 
         protected override void OnStop()
         {
+            try { RequestAdditionalTime(15000); } catch { }
             StopDaemonCleanly();
         }
 
         protected override void OnShutdown()
         {
+            try { RequestAdditionalTime(15000); } catch { }
             StopDaemonCleanly();
         }
 
@@ -232,7 +322,7 @@ namespace UnityMeshServiceHost
         {
             if (args != null && args.Length > 0 && string.Equals(args[0], "--version", StringComparison.OrdinalIgnoreCase))
             {
-                Console.WriteLine("UnityMeshService 2.4.0");
+                Console.WriteLine("UnityMeshService 2.5.0");
                 return 0;
             }
             ServiceBase.Run(new UnityMeshSvc());

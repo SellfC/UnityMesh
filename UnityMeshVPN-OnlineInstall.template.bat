@@ -192,11 +192,14 @@ function Invoke-CurlFileWithWorkingDir([string]$workingDir, [string[]]$configLin
         $psi.RedirectStandardError = $true
         $psi.CreateNoWindow = $true
         $p = [System.Diagnostics.Process]::Start($psi)
+        $errTask = $p.StandardError.ReadToEndAsync()
         if (-not $p.WaitForExit($timeoutMs)) {
             try { $p.Kill() } catch {}
+            try { $null = $errTask.Wait(1000) } catch {}
             return @{ ExitCode = 124; Error = "timeout" }
         }
-        $err = $p.StandardError.ReadToEnd()
+        $err = ""
+        try { $err = $errTask.GetAwaiter().GetResult() } catch {}
         return @{ ExitCode = $p.ExitCode; Error = $err }
     } catch {
         return @{ ExitCode = 1; Error = $_.Exception.Message }
@@ -653,8 +656,14 @@ if ($treeBlobs -and $parallelOk) {
             $psi.RedirectStandardError = $true
             $psi.CreateNoWindow = $true
             $p = [System.Diagnostics.Process]::Start($psi)
+            $errTask = $p.StandardError.ReadToEndAsync()
+            $parDeadline = (Get-Date).AddSeconds(300)
 
             while (-not $p.HasExited) {
+                if ((Get-Date) -ge $parDeadline) {
+                    try { $p.Kill() } catch {}
+                    break
+                }
                 [long]$curActive = 0
                 foreach ($pj in $pending) {
                     if ([System.IO.File]::Exists($pj.PartPath)) {
@@ -668,7 +677,7 @@ if ($treeBlobs -and $parallelOk) {
                 Write-Host -NoNewline ("`r  Загрузка: {0:F1} / {1:F1} МБ ({2}%) • {3:F1} МБ/с   " -f ($curTotal / 1MB), ($dlFileBytes / 1MB), $pct, $mbps)
                 Start-Sleep -Milliseconds 250
             }
-            $null = $p.StandardError.ReadToEnd()
+            try { $null = $errTask.Wait(2000) } catch {}
             try { if ([System.IO.File]::Exists($cfgPath)) { [System.IO.File]::Delete($cfgPath) } } catch {}
 
             foreach ($pj in $pending) {

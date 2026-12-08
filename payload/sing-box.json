@@ -3,6 +3,12 @@
     "level": "warn",
     "timestamp": true
   },
+  "experimental": {
+    "cache_file": {
+      "enabled": true,
+      "store_fakeip": true
+    }
+  },
   "dns": {
     "servers": [
       {
@@ -11,9 +17,17 @@
         "inet4_range": "198.18.0.0/15"
       },
       {
+        "tag": "dns-remote",
+        "type": "https",
+        "server": "1.1.1.1",
+        "server_port": 443,
+        "path": "/dns-query",
+        "detour": "proxy"
+      },
+      {
         "tag": "dns-local",
         "type": "udp",
-        "server": "192.168.0.1",
+        "server": "77.88.8.8",
         "server_port": 53
       }
     ],
@@ -54,7 +68,8 @@
           "tdesktop.com",
           "telesco.pe",
           "telegram.me",
-          "tg.dev"
+          "tg.dev",
+          "rbxcdn.com"
         ],
         "query_type": [
           "A"
@@ -97,16 +112,27 @@
           "tdesktop.com",
           "telesco.pe",
           "telegram.me",
-          "tg.dev"
+          "tg.dev",
+          "rbxcdn.com"
         ],
         "query_type": [
-          "AAAA"
+          "AAAA",
+          "HTTPS",
+          "SVCB"
         ],
         "action": "predefined",
         "rcode": "NOERROR"
+      },
+      {
+        "domain_suffix": [
+          ".ru",
+          ".su",
+          ".xn--p1ai"
+        ],
+        "server": "dns-local"
       }
     ],
-    "final": "dns-local",
+    "final": "dns-remote",
     "independent_cache": true
   },
   "inbounds": [
@@ -115,7 +141,8 @@
       "tag": "tun-in",
       "interface_name": "unitymesh-discord",
       "address": [
-        "172.20.0.1/30"
+        "172.20.0.1/30",
+        "fdfe:dcba:9876::1/126"
       ],
       "mtu": 1400,
       "auto_route": true,
@@ -177,7 +204,8 @@
       {
         "process_name": [
           "xray.exe",
-          "sing-box.exe"
+          "sing-box.exe",
+          "UnityMeshService.exe"
         ],
         "outbound": "direct"
       },
@@ -188,6 +216,12 @@
       {
         "port": [80, 443],
         "action": "sniff"
+      },
+      {
+        "domain_suffix": [
+          "rbxcdn.com"
+        ],
+        "outbound": "proxy"
       },
       {
         "process_name": [
@@ -203,6 +237,7 @@
           "Telegram.exe",
           "telegram.exe",
           "AyuGram.exe",
+          "ayugram.exe",
           "Kotatogram.exe",
           "Unigram.exe"
         ],

@@ -1,4 +1,8 @@
-﻿$ErrorActionPreference = 'Continue'
+﻿param(
+    [switch]$IsUpdate
+)
+
+$ErrorActionPreference = 'Continue'
 $targetDir = "C:\Users\Public\Documents\UnityMeshVPN"
 $exePath = "$targetDir\UnityMeshVPN.exe"
 $icoPath = "$targetDir\app.ico"
@@ -39,20 +43,30 @@ try {
         } catch {}
     }
 
-    foreach ($lnkPath in @(
-        (Join-Path $desktopDir "UnityMesh VPN.lnk"),
-        (Join-Path $startMenuDir "UnityMesh VPN.lnk")
-    )) {
-        $sc = $wsh.CreateShortcut($lnkPath)
-        $sc.TargetPath = $exePath
-        $sc.WorkingDirectory = $targetDir
+    $desktopLnk = Join-Path $desktopDir "UnityMesh VPN.lnk"
+    if ((-not $IsUpdate) -or (Test-Path -LiteralPath $desktopLnk)) {
+        $sc = $wsh.CreateShortcut($desktopLnk)
+        if (-not $IsUpdate) {
+            $sc.TargetPath = $exePath
+            $sc.WorkingDirectory = $targetDir
+            $sc.Description = "UnityMesh VPN (FI-Laptop)"
+        }
         if (Test-Path $iconLocPath) {
             $sc.IconLocation = "$iconLocPath,0"
         }
-        $sc.Description = "UnityMesh VPN (FI-Laptop)"
         $sc.Save()
-        Write-Output "Created shortcut: $lnkPath"
+        Write-Output $(if ($IsUpdate) { "Updated shortcut icon: $desktopLnk" } else { "Created shortcut: $desktopLnk" })
     }
+    $startMenuLnk = Join-Path $startMenuDir "UnityMesh VPN.lnk"
+    $scMenu = $wsh.CreateShortcut($startMenuLnk)
+    $scMenu.TargetPath = $exePath
+    $scMenu.WorkingDirectory = $targetDir
+    if (Test-Path $iconLocPath) {
+        $scMenu.IconLocation = "$iconLocPath,0"
+    }
+    $scMenu.Description = "UnityMesh VPN (FI-Laptop)"
+    $scMenu.Save()
+    Write-Output "Created shortcut: $startMenuLnk"
     $updaterBat = Join-Path $env:LOCALAPPDATA "UnityMeshVPN-Updater\Update-UnityMeshVPN.bat"
     $updaterPs1 = "$targetDir\update-from-github.ps1"
     if ((Test-Path -LiteralPath $updaterBat) -and (Test-Path -LiteralPath $updaterPs1)) {
@@ -110,15 +124,23 @@ try {
 
 try {
     $runPath = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run"
-    if (-not (Test-Path $runPath)) {
-        New-Item -Path $runPath -Force | Out-Null
+    if (-not $IsUpdate) {
+        if (-not (Test-Path $runPath)) {
+            New-Item -Path $runPath -Force | Out-Null
+        }
+        Set-ItemProperty -Path $runPath -Name "UnityMeshVPN" -Value "`"$exePath`" --minimized" -Type String
+        $saPath = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run"
+        if (Test-Path $saPath) {
+            Remove-ItemProperty -Path $saPath -Name "UnityMeshVPN" -ErrorAction SilentlyContinue
+        }
+        Write-Output "Enabled Windows startup autostart."
+    } elseif (Test-Path $runPath) {
+        $existingRun = Get-ItemProperty -Path $runPath -Name "UnityMeshVPN" -ErrorAction SilentlyContinue
+        if ($null -ne $existingRun) {
+            Set-ItemProperty -Path $runPath -Name "UnityMeshVPN" -Value "`"$exePath`" --minimized" -Type String
+            Write-Output "Preserved existing Windows startup autostart."
+        }
     }
-    Set-ItemProperty -Path $runPath -Name "UnityMeshVPN" -Value "`"$exePath`" --minimized" -Type String
-    $saPath = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run"
-    if (Test-Path $saPath) {
-        Remove-ItemProperty -Path $saPath -Name "UnityMeshVPN" -ErrorAction SilentlyContinue
-    }
-    Write-Output "Enabled Windows startup autostart."
 } catch {
     Write-Warning "Failed to configure HKCU Run entry: $_"
 }

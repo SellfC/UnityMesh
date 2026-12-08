@@ -41,7 +41,9 @@ while ((Get-Date) -lt $stopDeadline) {
     $guiAlive = Get-Process -Name "UnityMeshVPN" -ErrorAction SilentlyContinue
     $svcAlive = Get-Process -Name "UnityMeshService" -ErrorAction SilentlyContinue
     $coreAlive = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object {
-        $_.ExecutablePath -eq "$targetDir\bin\xray.exe" -or $_.ExecutablePath -eq "$targetDir\bin\sing-box.exe"
+        $_.ExecutablePath -eq "$targetDir\bin\xray.exe" -or
+        $_.ExecutablePath -eq "$targetDir\bin\sing-box.exe" -or
+        ($_.Name -eq "powershell.exe" -and $_.CommandLine -and ($_.CommandLine -match 'UnityMeshVPN\\(run-vpn|logs\\geodata-worker)\.ps1'))
     }
     if (-not $guiAlive -and -not $svcAlive -and -not $coreAlive) { break }
     Start-Sleep -Milliseconds 200
@@ -58,35 +60,60 @@ foreach ($cf in $copyFiles) {
     if (-not (Test-Path -LiteralPath $destParent)) {
         New-Item -ItemType Directory -Force -Path $destParent | Out-Null
     }
-    Copy-Item -LiteralPath $cf.FullName -Destination $dest -Force -ErrorAction Stop
+    for ($copyAttempt = 1; $copyAttempt -le 5; $copyAttempt++) {
+        try {
+            Copy-Item -LiteralPath $cf.FullName -Destination $dest -Force -ErrorAction Stop
+            break
+        } catch {
+            if ($copyAttempt -ge 5) { throw }
+            Start-Sleep -Milliseconds 300
+        }
+    }
 }
 Get-ChildItem -LiteralPath $targetDir -Recurse -File -ErrorAction SilentlyContinue | Unblock-File -ErrorAction SilentlyContinue
 
 Write-Output "[4/5] Configuring Spotify proxy (:10811) if installed..."
-Get-ChildItem "C:\Users" -Directory -ErrorAction SilentlyContinue | ForEach-Object {
-    $u = $_.FullName
-    $prefPaths = @("$u\AppData\Roaming\Spotify\prefs")
-    Get-ChildItem "$u\AppData\Local\Packages\SpotifyAB.SpotifyMusic_*\LocalState\Spotify\prefs" -ErrorAction SilentlyContinue | ForEach-Object {
-        $prefPaths += $_.FullName
-    }
-    foreach ($spPrefs in $prefPaths) {
-        $spDir = Split-Path -Parent $spPrefs
-        if (Test-Path $spPrefs) {
-            $lines = Get-Content -Path $spPrefs -Encoding UTF8 -ErrorAction SilentlyContinue
-            $kept = @($lines | Where-Object { $_ -notmatch '^network\.proxy\.(addr|mode|type)=' })
-            $kept += 'network.proxy.addr="127.0.0.1:10811@socks5"'
-            $kept += 'network.proxy.mode=4'
-            [System.IO.File]::WriteAllLines($spPrefs, $kept, $utf8NoBom)
-            Write-Output "Configured Spotify prefs: $spPrefs"
-        } elseif (Test-Path $spDir) {
-            $initLines = @(
-                'network.proxy.addr="127.0.0.1:10811@socks5"',
-                'network.proxy.mode=4'
-            )
-            [System.IO.File]::WriteAllLines($spPrefs, $initLines, $utf8NoBom)
-            Write-Output "Created Spotify prefs: $spPrefs"
+$configureSpotify = $true
+$stateJsonPath = Join-Path $targetDir "state.json"
+if (Test-Path -LiteralPath $stateJsonPath -PathType Leaf) {
+    try {
+        $stObj = (Get-Content -LiteralPath $stateJsonPath -Raw -Encoding UTF8) | ConvertFrom-Json
+        if ($stObj -and $stObj.apps) {
+            $spEntry = $stObj.apps | Where-Object { $_.id -eq "spotify" } | Select-Object -First 1
+            if ($null -ne $spEntry -and $null -ne $spEntry.enabled -and (-not [bool]$spEntry.enabled)) {
+                $configureSpotify = $false
+            }
+        }
+    } catch {}
+}
+if ($configureSpotify) {
+    Get-ChildItem "C:\Users" -Directory -ErrorAction SilentlyContinue | ForEach-Object {
+        $u = $_.FullName
+        $prefPaths = @("$u\AppData\Roaming\Spotify\prefs")
+        Get-ChildItem "$u\AppData\Local\Packages\SpotifyAB.SpotifyMusic_*\LocalState\Spotify\prefs" -ErrorAction SilentlyContinue | ForEach-Object {
+            $prefPaths += $_.FullName
+        }
+        foreach ($spPrefs in $prefPaths) {
+            $spDir = Split-Path -Parent $spPrefs
+            if (Test-Path $spPrefs) {
+                $lines = Get-Content -Path $spPrefs -Encoding UTF8 -ErrorAction SilentlyContinue
+                $kept = @($lines | Where-Object { $_ -notmatch '^network\.proxy\.(addr|mode|type)=' })
+                $kept += 'network.proxy.addr="127.0.0.1:10811@socks5"'
+                $kept += 'network.proxy.mode=4'
+                [System.IO.File]::WriteAllLines($spPrefs, $kept, $utf8NoBom)
+                Write-Output "Configured Spotify prefs: $spPrefs"
+            } elseif (Test-Path $spDir) {
+                $initLines = @(
+                    'network.proxy.addr="127.0.0.1:10811@socks5"',
+                    'network.proxy.mode=4'
+                )
+                [System.IO.File]::WriteAllLines($spPrefs, $initLines, $utf8NoBom)
+                Write-Output "Created Spotify prefs: $spPrefs"
+            }
         }
     }
+} else {
+    Write-Output "Skipped Spotify proxy prefs (disabled in state.json)."
 }
 
 Write-Output "[5/5] Registering and starting UnityMeshVPN service..."

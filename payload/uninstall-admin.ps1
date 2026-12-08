@@ -64,8 +64,8 @@ while ((Get-Date) -lt $stopDeadline) {
     Start-Sleep -Milliseconds 200
 }
 
-$rules = Get-DnsClientNrptRule -ErrorAction SilentlyContinue | Where-Object { $_.Comment -eq "UnityMeshDiscord" }
-if ($rules) {
+$rules = @(Get-DnsClientNrptRule -ErrorAction SilentlyContinue | Where-Object { $_.Comment -eq "UnityMeshDiscord" })
+if ($rules.Count -gt 0) {
     $rules | Remove-DnsClientNrptRule -Force -ErrorAction SilentlyContinue
     Write-Output "Removed $($rules.Count) UnityMeshDiscord NRPT rule(s)."
 }
@@ -103,18 +103,68 @@ if (Test-Path -LiteralPath $wvKey) {
     }
 }
 
-# Clean up Zen Browser user.js, Spotify prefs, browser shortcuts, and app shortcuts across user profiles so apps don't break after uninstall
+# Clean up Gecko user.js, Spotify prefs, browser shortcuts, and app shortcuts across user profiles so apps don't break after uninstall
+$allDesktopDirs = New-Object System.Collections.Generic.List[string]
+Get-ChildItem "C:\Users" -Directory -ErrorAction SilentlyContinue | ForEach-Object {
+    $u = $_.FullName
+    foreach ($d in @("$u\Desktop", "$u\OneDrive\Desktop")) {
+        if ((Test-Path -LiteralPath $d) -and (-not $allDesktopDirs.Contains($d))) { $allDesktopDirs.Add($d) }
+    }
+    Get-ChildItem "$u\OneDrive - *\Desktop" -Directory -ErrorAction SilentlyContinue | ForEach-Object {
+        if (-not $allDesktopDirs.Contains($_.FullName)) { $allDesktopDirs.Add($_.FullName) }
+    }
+}
+Get-ChildItem "Registry::HKEY_USERS" -ErrorAction SilentlyContinue | ForEach-Object {
+    $sidKey = $_.PSPath
+    $usfPath = Join-Path $sidKey "Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders"
+    if (Test-Path -LiteralPath $usfPath) {
+        try {
+            $regKey = Get-Item -LiteralPath $usfPath -ErrorAction SilentlyContinue
+            if ($regKey) {
+                $rawDesk = $regKey.GetValue("Desktop", $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+                if (-not [string]::IsNullOrWhiteSpace([string]$rawDesk)) {
+                    $deskStr = [string]$rawDesk
+                    if ($deskStr -match '%USERPROFILE%') {
+                        $profPath = $null
+                        try {
+                            $ve = Get-ItemProperty -LiteralPath (Join-Path $sidKey "Volatile Environment") -Name "USERPROFILE" -ErrorAction SilentlyContinue
+                            if ($ve -and $ve.USERPROFILE) { $profPath = [string]$ve.USERPROFILE }
+                        } catch {}
+                        if (-not $profPath) {
+                            $sidName = Split-Path -Leaf $_.Name
+                            try {
+                                $pl = Get-ItemProperty -LiteralPath ("HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\" + $sidName) -Name "ProfileImagePath" -ErrorAction SilentlyContinue
+                                if ($pl -and $pl.ProfileImagePath) { $profPath = [string]$pl.ProfileImagePath }
+                            } catch {}
+                        }
+                        if ($profPath) { $deskStr = $deskStr -replace '%USERPROFILE%', $profPath }
+                    }
+                    $deskStr = [Environment]::ExpandEnvironmentVariables($deskStr)
+                    if ((Test-Path -LiteralPath $deskStr) -and (-not $allDesktopDirs.Contains($deskStr))) {
+                        $allDesktopDirs.Add($deskStr)
+                    }
+                }
+            }
+        } catch {}
+    }
+}
+
 try {
     $wsh = New-Object -ComObject WScript.Shell
-    $scDirs = @(
-        "C:\Users\Public\Desktop",
-        "C:\ProgramData\Microsoft\Windows\Start Menu\Programs"
-    )
+    $scDirs = New-Object System.Collections.Generic.List[string]
+    $scDirs.Add("C:\Users\Public\Desktop")
+    $scDirs.Add("C:\ProgramData\Microsoft\Windows\Start Menu\Programs")
+    foreach ($dd in $allDesktopDirs) {
+        if (-not $scDirs.Contains($dd)) { $scDirs.Add($dd) }
+    }
     Get-ChildItem "C:\Users" -Directory -ErrorAction SilentlyContinue | ForEach-Object {
         $u = $_.FullName
-        $scDirs += "$u\Desktop"
-        $scDirs += "$u\AppData\Roaming\Microsoft\Windows\Start Menu\Programs"
-        $scDirs += "$u\AppData\Roaming\Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar"
+        foreach ($sdCand in @(
+            "$u\AppData\Roaming\Microsoft\Windows\Start Menu\Programs",
+            "$u\AppData\Roaming\Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar"
+        )) {
+            if (-not $scDirs.Contains($sdCand)) { $scDirs.Add($sdCand) }
+        }
     }
     foreach ($sd in $scDirs) {
         if (-not (Test-Path $sd)) { continue }
@@ -146,19 +196,6 @@ try {
 
 Get-ChildItem "C:\Users" -Directory -ErrorAction SilentlyContinue | ForEach-Object {
     $u = $_.FullName
-    # Zen Browser user.js (only strip UnityMeshVPN proxy lines, preserve user's other tweaks)
-    Get-ChildItem "$u\AppData\Roaming\zen\Profiles\*\user.js" -ErrorAction SilentlyContinue | ForEach-Object {
-        $lines = Get-Content $_.FullName -Encoding UTF8 -ErrorAction SilentlyContinue
-        if ($lines -and ($lines -match 'UnityMeshVPN|network\.proxy\.socks_port.*10808')) {
-            $kept = $lines | Where-Object { $_ -notmatch '^// UnityMeshVPN:' -and $_ -notmatch '^user_pref\("network\.proxy\.' }
-            if (-not $kept -or $kept.Count -eq 0) {
-                Remove-Item $_.FullName -Force -ErrorAction SilentlyContinue
-            } else {
-                [System.IO.File]::WriteAllLines($_.FullName, $kept, $utf8NoBom)
-            }
-            Write-Output "Cleaned UnityMeshVPN proxy lines from Zen user.js: $($_.FullName)"
-        }
-    }
     # Spotify prefs proxy lines (desktop + Microsoft Store)
     $spPaths = @("$u\AppData\Roaming\Spotify\prefs")
     Get-ChildItem "$u\AppData\Local\Packages\SpotifyAB.SpotifyMusic_*\LocalState\Spotify\prefs" -ErrorAction SilentlyContinue | ForEach-Object {
@@ -185,7 +222,12 @@ Get-ChildItem "C:\Users" -Directory -ErrorAction SilentlyContinue | ForEach-Obje
         Get-ChildItem "$gRoot\*\user.js" -ErrorAction SilentlyContinue | ForEach-Object {
             $rawJs = Get-Content $_.FullName -Raw -Encoding UTF8 -ErrorAction SilentlyContinue
             if ($rawJs -and $rawJs.Contains("// --- UnityMeshVPN Start ---")) {
-                $cleaned = [regex]::Replace($rawJs, '(?s)\r?\n?// --- UnityMeshVPN Start ---.*?// --- UnityMeshVPN End ---\r?\n?', '')
+                $cleaned = [regex]::Replace($rawJs, '(?s)(\r?\n)?// --- UnityMeshVPN Start ---.*?// --- UnityMeshVPN End ---(\r?\n)?', {
+                    param($m)
+                    if ($m.Groups[1].Success -and $m.Groups[2].Success) { return $m.Groups[1].Value }
+                    if ((-not $m.Groups[1].Success) -and $m.Groups[2].Success -and $m.Index -gt 0 -and ($m.Index + $m.Length) -lt $rawJs.Length) { return $m.Groups[2].Value }
+                    return ''
+                })
                 if ([string]::IsNullOrWhiteSpace($cleaned)) {
                     Remove-Item $_.FullName -Force -ErrorAction SilentlyContinue
                 } else {
@@ -195,20 +237,22 @@ Get-ChildItem "C:\Users" -Directory -ErrorAction SilentlyContinue | ForEach-Obje
             }
         }
         Get-ChildItem "$gRoot\*\prefs.js" -ErrorAction SilentlyContinue | ForEach-Object {
-            $prefsPath = $_.FullName
-            $rawPrefs = [System.IO.File]::ReadAllText($prefsPath, $utf8NoBom)
-            if ($rawPrefs -and ($rawPrefs -match 'network\.proxy\.socks",\s*"127\.0\.0\.1"') -and ($rawPrefs -match 'network\.proxy\.socks_port",\s*108\d\d')) {
-                $pLines = Get-Content -LiteralPath $prefsPath -Encoding UTF8 -ErrorAction SilentlyContinue
-                $pKept = @($pLines | Where-Object {
-                    $_ -notmatch '^user_pref\("network\.proxy\.(type|socks|socks_port|socks_version|socks_remote_dns|no_proxies_on)"' -and
-                    $_ -notmatch '^user_pref\("media\.peerconnection\.ice\.(default_address_only|no_host|proxy_only_if_behind_proxy)"' -and
-                    $_ -notmatch '^user_pref\("network\.trr\.mode"'
-                })
-                if ($pKept.Count -ne $pLines.Count) {
-                    [System.IO.File]::WriteAllLines($prefsPath, [string[]]$pKept, $utf8NoBom)
-                    Write-Output "Cleaned Gecko prefs.js: $prefsPath"
+            try {
+                $prefsPath = $_.FullName
+                $rawPrefs = [System.IO.File]::ReadAllText($prefsPath, $utf8NoBom)
+                if ($rawPrefs -and ($rawPrefs -match 'network\.proxy\.socks",\s*"127\.0\.0\.1"') -and ($rawPrefs -match 'network\.proxy\.socks_port",\s*108\d\d')) {
+                    $pLines = Get-Content -LiteralPath $prefsPath -Encoding UTF8 -ErrorAction SilentlyContinue
+                    $pKept = @($pLines | Where-Object {
+                        $_ -notmatch '^user_pref\("network\.proxy\.(type|socks|socks_port|socks_version|socks_remote_dns|no_proxies_on)"' -and
+                        $_ -notmatch '^user_pref\("media\.peerconnection\.ice\.(default_address_only|no_host|proxy_only_if_behind_proxy)"' -and
+                        $_ -notmatch '^user_pref\("network\.trr\.mode"'
+                    })
+                    if ($pKept.Count -ne $pLines.Count) {
+                        [System.IO.File]::WriteAllLines($prefsPath, [string[]]$pKept, $utf8NoBom)
+                        Write-Output "Cleaned Gecko prefs.js: $prefsPath"
+                    }
                 }
-            }
+            } catch {}
         }
     }
     # Remove UnityMesh VPN shortcuts and per-user updater/setup data
@@ -223,6 +267,10 @@ Get-ChildItem "C:\Users" -Directory -ErrorAction SilentlyContinue | ForEach-Obje
             Write-Output "Removed shortcut: $lnk"
         }
     }
+    Get-ChildItem "$u\AppData\Roaming\Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar\UnityMesh VPN*.lnk" -ErrorAction SilentlyContinue | ForEach-Object {
+        Remove-Item -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue
+        Write-Output "Removed taskbar pinned shortcut: $($_.FullName)"
+    }
     foreach ($userDataDir in @(
         "$u\AppData\Local\UnityMeshVPN-Updater",
         "$u\AppData\Local\UnityMeshVPN-Setup"
@@ -233,6 +281,13 @@ Get-ChildItem "C:\Users" -Directory -ErrorAction SilentlyContinue | ForEach-Obje
         }
     }
 }
+foreach ($dd in $allDesktopDirs) {
+    $deskLnk = Join-Path $dd "UnityMesh VPN.lnk"
+    if (Test-Path -LiteralPath $deskLnk) {
+        Remove-Item -LiteralPath $deskLnk -Force -ErrorAction SilentlyContinue
+        Write-Output "Removed shortcut: $deskLnk"
+    }
+}
 
 # Remove Windows Installed Apps registry entry
 $uninstReg = "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\UnityMeshVPN"
@@ -241,26 +296,42 @@ if (Test-Path -LiteralPath $uninstReg) {
     Write-Output "Removed Uninstall registry entry."
 }
 
-# Remove HKCU Run and StartupApproved entries if running under user context
+# Remove Run and StartupApproved entries across HKCU and all loaded user hives
 Remove-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run" -Name "UnityMeshVPN" -ErrorAction SilentlyContinue
 Remove-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run" -Name "UnityMeshVPN" -ErrorAction SilentlyContinue
+Get-ChildItem "Registry::HKEY_USERS" -ErrorAction SilentlyContinue | Where-Object { $_.PSChildName -match '^S-1-5-21-' -and $_.PSChildName -notmatch '_Classes$' } | ForEach-Object {
+    $hkuBase = $_.PSPath
+    Remove-ItemProperty -LiteralPath (Join-Path $hkuBase "Software\Microsoft\Windows\CurrentVersion\Run") -Name "UnityMeshVPN" -ErrorAction SilentlyContinue
+    Remove-ItemProperty -LiteralPath (Join-Path $hkuBase "Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run") -Name "UnityMeshVPN" -ErrorAction SilentlyContinue
+}
 
-# Completely remove install folder (if script was relocated to %TEMP%)
-if ((Test-Path -LiteralPath $base) -and (-not $PSCommandPath.StartsWith($base, [System.StringComparison]::OrdinalIgnoreCase))) {
-    for ($attempt = 0; $attempt -lt 5; $attempt++) {
+# Completely remove install folder (if relocated to %TEMP% delete directly; if invoked from inside $base, schedule detached rmdir)
+if (Test-Path -LiteralPath $base) {
+    if ($PSCommandPath -and $PSCommandPath.StartsWith($base, [System.StringComparison]::OrdinalIgnoreCase)) {
+        try { Set-Location -LiteralPath $env:TEMP } catch {}
         try {
-            Remove-Item -LiteralPath $base -Recurse -Force -ErrorAction SilentlyContinue
-        } catch {}
-        if (-not (Test-Path -LiteralPath $base)) { break }
-        Start-Sleep -Milliseconds 400
-    }
-    if (Test-Path -LiteralPath $base) {
-        & cmd.exe /c ('rmdir /s /q "' + $base + '"') 2>$null
-    }
-    if (-not (Test-Path -LiteralPath $base)) {
-        Write-Output "Removed install directory: $base"
+            $delCmd = 'ping -n 3 127.0.0.1 >nul & rmdir /s /q "' + $base + '"'
+            Start-Process -FilePath "cmd.exe" -ArgumentList @("/c", $delCmd) -WorkingDirectory $env:TEMP -WindowStyle Hidden | Out-Null
+            Write-Output "Scheduled delayed removal of install directory: $base"
+        } catch {
+            Write-Output "WARNING: Could not schedule removal of ${base}: $_"
+        }
     } else {
-        Write-Output "WARNING: Could not completely remove $base (restart PC and delete folder if needed)."
+        for ($attempt = 0; $attempt -lt 5; $attempt++) {
+            try {
+                Remove-Item -LiteralPath $base -Recurse -Force -ErrorAction SilentlyContinue
+            } catch {}
+            if (-not (Test-Path -LiteralPath $base)) { break }
+            Start-Sleep -Milliseconds 400
+        }
+        if (Test-Path -LiteralPath $base) {
+            & cmd.exe /c ('rmdir /s /q "' + $base + '"') 2>$null
+        }
+        if (-not (Test-Path -LiteralPath $base)) {
+            Write-Output "Removed install directory: $base"
+        } else {
+            Write-Output "WARNING: Could not completely remove $base (restart PC and delete folder if needed)."
+        }
     }
 }
 
@@ -272,7 +343,7 @@ if ($runningGecko) {
 ipconfig /flushdns | Out-Null
 Write-Output "UnityMeshVPN completely uninstalled (service, files, updater, browser and Spotify settings cleaned)."
 if ($PSCommandPath -and (Split-Path -Leaf $PSCommandPath) -like 'UnityMeshVPN-Uninstall-*.ps1') {
-    Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue
+    try { [System.IO.File]::Delete($PSCommandPath) } catch {}
 }
 if ($PauseOnEnd) {
     Write-Host ""
