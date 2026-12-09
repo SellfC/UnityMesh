@@ -63,6 +63,10 @@ namespace UnityMeshVPNApp
         public bool AutostartVpn;
         public bool BypassRu = true;
         public bool FullVpn = false;
+        public bool AiProxyEnabled = true;
+        public bool AiProxyRunning;
+        public int AiProxyPort = 10892;
+        public string AiProxyProfile = "xhttp-443";
         public bool XrayRunning;
         public string XrayMode;
         public bool SingboxRunning;
@@ -3506,6 +3510,7 @@ namespace UnityMeshVPNApp
         private List<SubscriptionItem> _cachedSubs = new List<SubscriptionItem>();
         private WpfCheckBox _swFullVpn;
         private WpfCheckBox _swBypassRu;
+        private WpfCheckBox _swAiProxy;
         private WpfCheckBox _swAutostart;
         private WpfCheckBox _swMinToTray;
         private WpfCheckBox _swHotkey;
@@ -3555,6 +3560,7 @@ namespace UnityMeshVPNApp
         private volatile bool _autostartInFlight;
         private volatile bool _fullVpnInFlight;
         private volatile bool _bypassRuInFlight;
+        private volatile bool _aiProxyInFlight;
         private volatile bool _pollInFlight;
         private volatile bool _subsRefreshInFlight;
         private int _statusEpoch = 0;
@@ -7821,7 +7827,8 @@ namespace UnityMeshVPNApp
             subsRow.Children.Add(_subsBtn);
             settingsStack.Children.Add(subsRow);
 
-            // Row 3, 4 & 5: Autostart + Minimize to Tray + Global Hotkey
+            // Row 3, 4, 5 & 6: AI Proxy + Autostart + Minimize to Tray + Global Hotkey
+            _swAiProxy = CreateSettingSwitchRow(settingsStack, "Прокси для AI Unlocker", "127.0.0.1:10892 \u2014 независимый, не рвётся при смене серверов", _switchTemplate, true);
             _swAutostart = CreateSettingSwitchRow(settingsStack, "Автозагрузка с Windows", "Старт в трей и VPN при входе", _switchTemplate, true);
             _swMinToTray = CreateSettingSwitchRow(settingsStack, "Сворачивать в трей", "Оставлять иконку рядом с часами", _switchTemplate, true);
             _swHotkey = CreateSettingSwitchRow(settingsStack, "Горячая клавиша", "Ctrl+Alt+V \u2014 вкл/выкл VPN", _switchTemplate, true);
@@ -7867,7 +7874,7 @@ namespace UnityMeshVPNApp
             Grid.SetColumn(_geodataBtn, 2);
 
             _copyProxyBtn = CreateCompactBottomButton("Прокси \u25BE", _flatBtnTemplate);
-            _copyProxyBtn.ToolTip = "Скопировать локальный HTTP (:10813) или SOCKS5 (:10808) прокси";
+            _copyProxyBtn.ToolTip = "Скопировать AI-прокси (:10892), HTTP (:10813) или SOCKS5 (:10808)";
             _copyProxyBtn.Click += CopyProxyBtn_Click;
             Grid.SetRow(_copyProxyBtn, 2);
             Grid.SetColumn(_copyProxyBtn, 0);
@@ -8027,6 +8034,7 @@ namespace UnityMeshVPNApp
             _updatingUi = true;
             _swFullVpn.IsChecked = false;
             _swBypassRu.IsChecked = true;
+            _swAiProxy.IsChecked = true;
             _swAutostart.IsChecked = _cachedRegAutostart;
             _swMinToTray.IsChecked = _minimizeToTray;
             _swHotkey.IsChecked = _hotkeyEnabled;
@@ -8036,6 +8044,8 @@ namespace UnityMeshVPNApp
             _swFullVpn.Unchecked += SwFullVpn_Changed;
             _swBypassRu.Checked += SwBypassRu_Changed;
             _swBypassRu.Unchecked += SwBypassRu_Changed;
+            _swAiProxy.Checked += SwAiProxy_Changed;
+            _swAiProxy.Unchecked += SwAiProxy_Changed;
             _swAutostart.Checked += SwAutostart_Changed;
             _swAutostart.Unchecked += SwAutostart_Changed;
             _swMinToTray.Checked += SwMinToTray_Changed;
@@ -10922,6 +10932,12 @@ namespace UnityMeshVPNApp
                     status.AutostartVpn = GetBool(d, "autostart_vpn");
                     status.BypassRu = d.ContainsKey("bypass_ru") ? GetBool(d, "bypass_ru") : true;
                     status.FullVpn = d.ContainsKey("full_vpn") ? GetBool(d, "full_vpn") : false;
+                    status.AiProxyEnabled = d.ContainsKey("ai_proxy_enabled") ? GetBool(d, "ai_proxy_enabled") : true;
+                    status.AiProxyRunning = GetBool(d, "ai_proxy_running");
+                    int aiP = GetInt(d, "ai_proxy_port");
+                    status.AiProxyPort = (aiP > 0) ? aiP : 10892;
+                    string aiProf = GetStr(d, "ai_proxy_profile");
+                    status.AiProxyProfile = !string.IsNullOrEmpty(aiProf) ? aiProf : "xhttp-443";
                     status.XrayRunning = GetBool(d, "xray_running");
                     status.XrayMode = GetStr(d, "xray_mode");
                     status.SingboxRunning = GetBool(d, "singbox_running");
@@ -11056,6 +11072,7 @@ namespace UnityMeshVPNApp
                     _powerButton.IsEnabled = false;
                     if (_swFullVpn != null) _swFullVpn.IsEnabled = false;
                     if (_swBypassRu != null) _swBypassRu.IsEnabled = false;
+                    if (_swAiProxy != null) _swAiProxy.IsEnabled = false;
                     if (_homeChannelBtn != null) _homeChannelBtn.IsEnabled = false;
                     if (_homeChannelBtnText != null) _homeChannelBtnText.Text = "\u2014";
                     if (_domainsBtn != null) _domainsBtn.IsEnabled = false;
@@ -11141,6 +11158,7 @@ namespace UnityMeshVPNApp
             if (_powerButton.IsEnabled != controlsReady) _powerButton.IsEnabled = controlsReady;
             if (_swFullVpn != null && !_fullVpnInFlight && _swFullVpn.IsEnabled != controlsReady) _swFullVpn.IsEnabled = controlsReady;
             if (_swBypassRu != null && !_bypassRuInFlight && _swBypassRu.IsEnabled != controlsReady) _swBypassRu.IsEnabled = controlsReady;
+            if (_swAiProxy != null && !_aiProxyInFlight && _swAiProxy.IsEnabled != controlsReady) _swAiProxy.IsEnabled = controlsReady;
             string shortProf = FormatPreferredProfileShort(st.PreferredProfile, st);
             if (_homeChannelBtn != null && _homeChannelBtn.IsEnabled != controlsReady) _homeChannelBtn.IsEnabled = controlsReady;
             if (_homeChannelBtnText != null && _homeChannelBtnText.Text != shortProf) _homeChannelBtnText.Text = shortProf;
@@ -11167,6 +11185,10 @@ namespace UnityMeshVPNApp
                 if (!_bypassRuInFlight)
                 {
                     if (_swBypassRu.IsChecked != st.BypassRu) _swBypassRu.IsChecked = st.BypassRu;
+                }
+                if (!_aiProxyInFlight && _swAiProxy != null)
+                {
+                    if (_swAiProxy.IsChecked != st.AiProxyEnabled) _swAiProxy.IsChecked = st.AiProxyEnabled;
                 }
                 if (!_autostartInFlight)
                 {
@@ -11512,6 +11534,7 @@ namespace UnityMeshVPNApp
             _powerButton.IsEnabled = false;
             if (_swFullVpn != null) _swFullVpn.IsEnabled = false;
             if (_swBypassRu != null) _swBypassRu.IsEnabled = false;
+            if (_swAiProxy != null) _swAiProxy.IsEnabled = false;
             if (_homeChannelBtn != null) _homeChannelBtn.IsEnabled = false;
             if (_domainsBtn != null) _domainsBtn.IsEnabled = false;
             if (_subsBtn != null) _subsBtn.IsEnabled = false;
@@ -12014,12 +12037,15 @@ namespace UnityMeshVPNApp
             }
             _popoverItemsHost.Children.Clear();
 
+            int aiPort = (_lastStatus != null && _lastStatus.AiProxyPort > 0) ? _lastStatus.AiProxyPort : 10892;
             string[,] opts = new string[,]
             {
-                { "http://127.0.0.1:10813",   "HTTP (локальный порт)",  ":10813" },
-                { "socks5://127.0.0.1:10808", "SOCKS5 + UDP",             ":10808" },
-                { "127.0.0.1:10813",          "Адрес HTTP",               "IP:порт" },
-                { "127.0.0.1:10808",          "Адрес SOCKS5",             "IP:порт" }
+                { "127.0.0.1:" + aiPort,          "AI Unlocker (выделенный)",  ":" + aiPort },
+                { "http://127.0.0.1:" + aiPort,   "AI Unlocker (http://)",     "стабильный" },
+                { "http://127.0.0.1:10813",       "HTTP главного VPN",         ":10813" },
+                { "socks5://127.0.0.1:10808",     "SOCKS5 + UDP",              ":10808" },
+                { "127.0.0.1:10813",              "Адрес HTTP главного VPN",   "IP:порт" },
+                { "127.0.0.1:10808",              "Адрес SOCKS5",              "IP:порт" }
             };
             for (int i = 0; i < opts.GetLength(0); i++)
             {
@@ -12589,9 +12615,11 @@ namespace UnityMeshVPNApp
                 sb.AppendLine("Profile: active=" + st.ActiveProfile + " (" + st.ActiveProfileLabel + ", :" + st.ActivePort + ") | preferred=" + st.PreferredProfile);
                 sb.AppendLine("Metrics: LatencyMs=" + st.LatencyMs + " | UptimeSec=" + st.UptimeSec + " | SocksListening=" + st.SocksListening);
                 sb.AppendLine("Network: DefaultIface=" + st.DefaultRouteIface + " | TunUp=" + st.TunUp + " (metric=" + st.TunMetric + ") | NrptActive=" + st.NrptActive);
-                sb.AppendLine("Options: BypassRu=" + st.BypassRu + " | AutostartVpn=" + st.AutostartVpn +
+                sb.AppendLine("Options: BypassRu=" + st.BypassRu + " | FullVpn=" + st.FullVpn + " | AutostartVpn=" + st.AutostartVpn +
                     " | CustomDirect=" + ((st.CustomDirectDomains != null) ? st.CustomDirectDomains.Count : 0) +
                     " | CustomProxy=" + ((st.CustomProxyDomains != null) ? st.CustomProxyDomains.Count : 0));
+                sb.AppendLine("AI Proxy: enabled=" + st.AiProxyEnabled + " | running=" + st.AiProxyRunning +
+                    " | port=" + st.AiProxyPort + " | profile=" + st.AiProxyProfile);
                 if (st.Apps != null && st.Apps.Count > 0)
                 {
                     sb.AppendLine("Apps (" + st.Apps.Count + "):");
@@ -12613,6 +12641,13 @@ namespace UnityMeshVPNApp
             sb.AppendLine("");
             sb.AppendLine("--- xray.err.log (tail 15) ---");
             sb.AppendLine(ReadLogTailSafe(System.IO.Path.Combine(LogsDir, "xray.err.log"), 15));
+            string aiErrLog = System.IO.Path.Combine(LogsDir, "xray-ai.err.log");
+            if (File.Exists(aiErrLog))
+            {
+                sb.AppendLine("");
+                sb.AppendLine("--- xray-ai.err.log (tail 15) ---");
+                sb.AppendLine(ReadLogTailSafe(aiErrLog, 15));
+            }
             sb.AppendLine("");
             sb.AppendLine("--- sing-box.err.log (tail 15) ---");
             sb.AppendLine(ReadLogTailSafe(System.IO.Path.Combine(LogsDir, "sing-box.err.log"), 15));
@@ -12822,6 +12857,56 @@ namespace UnityMeshVPNApp
                             if (_swFullVpn != null) _swFullVpn.IsEnabled = canCtrl;
                         }
                         _diagText.Text = "Не удалось применить настройку: служба не ответила";
+                        _diagText.Foreground = BrushFromHex("#C2A679");
+                    }
+                }));
+            });
+        }
+
+        private void SwAiProxy_Changed(object sender, RoutedEventArgs e)
+        {
+            if (_updatingUi) return;
+            bool enable = (_swAiProxy.IsChecked == true);
+            if (_actionInFlight || _aiProxyInFlight)
+            {
+                _updatingUi = true;
+                _swAiProxy.IsChecked = !enable;
+                _updatingUi = false;
+                return;
+            }
+            _aiProxyInFlight = true;
+            Interlocked.Increment(ref _statusEpoch);
+            _swAiProxy.IsEnabled = false;
+            string apiPath = enable ? "/config/ai_proxy/on" : "/config/ai_proxy/off";
+            Task.Factory.StartNew(delegate()
+            {
+                return CallDaemonApi("POST", apiPath, null, 15000);
+            }).ContinueWith(delegate(Task<DaemonStatus> t)
+            {
+                this.Dispatcher.BeginInvoke(new Action(delegate()
+                {
+                    _aiProxyInFlight = false;
+                    if (_allowClose) return;
+                    DaemonStatus st = (t.Exception == null) ? t.Result : new DaemonStatus();
+                    if (st.Online)
+                    {
+                        _diagText.Text = enable
+                            ? ("Выделенный AI-прокси запущен на 127.0.0.1:" + st.AiProxyPort)
+                            : "Выделенный AI-прокси остановлен";
+                        _diagText.Foreground = BrushFromHex("#A8C4B2");
+                        if (!_actionInFlight) ApplyStatus(st);
+                    }
+                    else
+                    {
+                        _updatingUi = true;
+                        _swAiProxy.IsChecked = !enable;
+                        _updatingUi = false;
+                        if (!_actionInFlight)
+                        {
+                            bool canCtrl = (_lastStatus != null && _lastStatus.Online && !_lastStatus.Starting);
+                            _swAiProxy.IsEnabled = canCtrl;
+                        }
+                        _diagText.Text = "Не удалось переключить AI-прокси: служба не ответила";
                         _diagText.Foreground = BrushFromHex("#C2A679");
                     }
                 }));

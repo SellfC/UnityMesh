@@ -66,6 +66,7 @@ $xrayExe        = "$binDir\xray.exe"
 $sbExe          = "$binDir\sing-box.exe"
 $xrayCfg        = "$base\xray.json"
 $xrayRuntimeCfg = "$base\xray.runtime.json"
+$xrayAiRuntimeCfg = "$base\xray-ai.runtime.json"
 $xrayRulesCfg   = "$base\xray.rules.json"
 $xrayDirectCfg  = "$base\xray-direct.json"
 $sbCfg          = "$base\sing-box.json"
@@ -113,23 +114,28 @@ using System.Text;
 using System.Threading;
 using Microsoft.Win32;
 
-public static class UnityMeshHttpProxyShield {
+internal sealed class UnityMeshHttpShieldCore {
     private sealed class TcpSession {
         public TcpClient Client;
         public TcpClient Backend;
     }
 
-    private static TcpListener _listener;
-    private static Thread _acceptThread;
-    private static readonly object _sessLock = new object();
-    private static readonly HashSet<TcpSession> _sessions = new HashSet<TcpSession>();
-    private static readonly ManualResetEventSlim _readyGate = new ManualResetEventSlim(false);
-    private static int _running = 0;
-    private static int _vpnActive = 0;
-    private static int _backendReady = 0;
-    private static int _backendPort = 10894;
-    private static int _listenPort = 10813;
+    private TcpListener _listener;
+    private Thread _acceptThread;
+    private readonly object _sessLock = new object();
+    private readonly HashSet<TcpSession> _sessions = new HashSet<TcpSession>();
+    private readonly ManualResetEventSlim _readyGate = new ManualResetEventSlim(false);
+    private int _running = 0;
+    private int _vpnActive = 0;
+    private int _backendReady = 0;
+    private int _backendPort;
+    private int _listenPort;
     private static int _poolConfigured = 0;
+
+    public UnityMeshHttpShieldCore(int defaultListenPort, int defaultBackendPort) {
+        _listenPort = defaultListenPort;
+        _backendPort = defaultBackendPort;
+    }
 
     private static void EnsureThreadPool() {
         if (Interlocked.Exchange(ref _poolConfigured, 1) != 0) return;
@@ -142,27 +148,30 @@ public static class UnityMeshHttpProxyShield {
         } catch {}
     }
 
-    public static bool IsVpnActive {
+    public bool IsVpnActive {
         get { return Thread.VolatileRead(ref _vpnActive) != 0; }
     }
 
-    public static bool IsBackendReady {
+    public bool IsBackendReady {
         get { return Thread.VolatileRead(ref _backendReady) != 0; }
     }
 
-    public static bool IsListening {
+    public bool IsListening {
         get { return Thread.VolatileRead(ref _running) != 0 && _listener != null; }
     }
 
-    public static int ActiveSessionCount {
+    public int ActiveSessionCount {
         get { lock (_sessLock) { return _sessions.Count; } }
     }
 
-    public static void Start(int listenPort, int backendPort) {
+    public void Start(int listenPort, int backendPort) {
         EnsureThreadPool();
         if (Interlocked.Exchange(ref _running, 1) != 0) return;
         _listenPort = listenPort;
         _backendPort = backendPort;
+        Interlocked.Exchange(ref _vpnActive, 0);
+        Interlocked.Exchange(ref _backendReady, 0);
+        try { _readyGate.Reset(); } catch {}
         try {
             _listener = new TcpListener(IPAddress.Loopback, _listenPort);
             _listener.Start(64);
@@ -177,7 +186,7 @@ public static class UnityMeshHttpProxyShield {
         }
     }
 
-    public static void Stop() {
+    public void Stop() {
         if (Interlocked.Exchange(ref _running, 0) == 0) return;
         Interlocked.Exchange(ref _vpnActive, 0);
         Interlocked.Exchange(ref _backendReady, 0);
@@ -187,7 +196,7 @@ public static class UnityMeshHttpProxyShield {
         CloseActiveSessions();
     }
 
-    public static void SetVpnActive(bool active) {
+    public void SetVpnActive(bool active) {
         if (active) {
             Interlocked.Exchange(ref _vpnActive, 1);
             if (Thread.VolatileRead(ref _backendReady) == 0) {
@@ -201,13 +210,13 @@ public static class UnityMeshHttpProxyShield {
         }
     }
 
-    public static void BeginRecovery() {
+    public void BeginRecovery() {
         Interlocked.Exchange(ref _backendReady, 0);
         try { _readyGate.Reset(); } catch {}
         CloseActiveSessions();
     }
 
-    public static void SetBackendReady(bool ready) {
+    public void SetBackendReady(bool ready) {
         if (ready) {
             Interlocked.Exchange(ref _backendReady, 1);
             try { _readyGate.Set(); } catch {}
@@ -217,7 +226,7 @@ public static class UnityMeshHttpProxyShield {
         }
     }
 
-    private static void CloseActiveSessions() {
+    private void CloseActiveSessions() {
         List<TcpSession> snap;
         lock (_sessLock) {
             if (_sessions.Count == 0) return;
@@ -236,7 +245,7 @@ public static class UnityMeshHttpProxyShield {
         try { c.Close(); } catch {}
     }
 
-    private static void AcceptLoop() {
+    private void AcceptLoop() {
         while (Thread.VolatileRead(ref _running) != 0) {
             try {
                 TcpListener l = _listener;
@@ -250,7 +259,7 @@ public static class UnityMeshHttpProxyShield {
         }
     }
 
-    private static void HandleClient(object state) {
+    private void HandleClient(object state) {
         TcpClient client = state as TcpClient;
         if (client == null) return;
         TcpClient backend = null;
@@ -368,6 +377,34 @@ public static class UnityMeshHttpProxyShield {
             CloseClientQuiet(client);
         }
     }
+}
+
+public static class UnityMeshHttpProxyShield {
+    private static readonly UnityMeshHttpShieldCore _core = new UnityMeshHttpShieldCore(10813, 10894);
+
+    public static bool IsVpnActive { get { return _core.IsVpnActive; } }
+    public static bool IsBackendReady { get { return _core.IsBackendReady; } }
+    public static bool IsListening { get { return _core.IsListening; } }
+    public static int ActiveSessionCount { get { return _core.ActiveSessionCount; } }
+    public static void Start(int listenPort, int backendPort) { _core.Start(listenPort, backendPort); }
+    public static void Stop() { _core.Stop(); }
+    public static void SetVpnActive(bool active) { _core.SetVpnActive(active); }
+    public static void BeginRecovery() { _core.BeginRecovery(); }
+    public static void SetBackendReady(bool ready) { _core.SetBackendReady(ready); }
+}
+
+public static class UnityMeshAiProxyShield {
+    private static readonly UnityMeshHttpShieldCore _core = new UnityMeshHttpShieldCore(10892, 10896);
+
+    public static bool IsVpnActive { get { return _core.IsVpnActive; } }
+    public static bool IsBackendReady { get { return _core.IsBackendReady; } }
+    public static bool IsListening { get { return _core.IsListening; } }
+    public static int ActiveSessionCount { get { return _core.ActiveSessionCount; } }
+    public static void Start(int listenPort, int backendPort) { _core.Start(listenPort, backendPort); }
+    public static void Stop() { _core.Stop(); }
+    public static void SetVpnActive(bool active) { _core.SetVpnActive(active); }
+    public static void BeginRecovery() { _core.BeginRecovery(); }
+    public static void SetBackendReady(bool ready) { _core.SetBackendReady(ready); }
 }
 
 public static class UnityMeshAppProxyShield {
@@ -1395,6 +1432,7 @@ $script:state = [ordered]@{
     discord_tun_enabled   = $true
     bypass_ru             = $true
     full_vpn              = $false
+    ai_proxy_enabled      = $true
     active_profile        = "xhttp-443"
     preferred_profile     = "auto"
     profile_epoch         = 2
@@ -1983,7 +2021,7 @@ function Save-State {
         $custProxyArr = if ($script:state.custom_proxy_domains) { [string[]]@($script:state.custom_proxy_domains) } else { [string[]]@() }
         $netProfJson = Format-JsonStringMap $script:state.network_profiles
         $profEpoch = if ($script:state.profile_epoch) { [int]$script:state.profile_epoch } else { 2 }
-        $json = '{{"autostart_vpn":{0},"discord_tun_enabled":{1},"bypass_ru":{2},"full_vpn":{11},"active_profile":"{3}","preferred_profile":"{4}","profile_epoch":{10},"apps":{5},"ignored_exes":{6},"custom_direct_domains":{7},"custom_proxy_domains":{8},"network_profiles":{9}}}' -f `
+        $json = '{{"autostart_vpn":{0},"discord_tun_enabled":{1},"bypass_ru":{2},"full_vpn":{11},"ai_proxy_enabled":{12},"active_profile":"{3}","preferred_profile":"{4}","profile_epoch":{10},"apps":{5},"ignored_exes":{6},"custom_direct_domains":{7},"custom_proxy_domains":{8},"network_profiles":{9}}}' -f `
             (& $b ([bool]$script:state.autostart_vpn)),
             (& $b ([bool]$script:state.discord_tun_enabled)),
             (& $b ([bool]$script:state.bypass_ru)),
@@ -1995,7 +2033,8 @@ function Save-State {
             (Format-JsonStringArray $custProxyArr),
             $netProfJson,
             $profEpoch,
-            (& $b ([bool]$script:state.full_vpn))
+            (& $b ([bool]$script:state.full_vpn)),
+            (& $b ([bool]$script:state.ai_proxy_enabled))
         [System.IO.File]::WriteAllText($statePath, $json, $utf8NoBom)
     } catch {
         Write-DaemonLog "ERROR: Failed to save state.json: $_"
@@ -2225,6 +2264,7 @@ function Load-State {
     $discFlag = $true
     $script:state.bypass_ru = $true
     $script:state.full_vpn = $false
+    $script:state.ai_proxy_enabled = $true
     $script:state.active_profile = "xhttp-443"
     $script:state.preferred_profile = "auto"
     $script:state.profile_epoch = 2
@@ -2248,6 +2288,11 @@ function Load-State {
             }
             if ($null -ne $obj.full_vpn) {
                 $script:state.full_vpn = [bool]$obj.full_vpn
+            }
+            if ($null -ne $obj.ai_proxy_enabled) {
+                $script:state.ai_proxy_enabled = [bool]$obj.ai_proxy_enabled
+            } else {
+                $needsSave = $true
             }
             $loadedEpoch = if ($null -ne $obj.profile_epoch) { [int]$obj.profile_epoch } else { 0 }
             $migratingEpoch = ($loadedEpoch -lt 2)
@@ -3578,6 +3623,36 @@ $script:sbFailStreak          = 0
 $script:sbNextRetryMono       = 0.0
 $script:lastTunCleanMono      = 0.0
 
+$script:aiProxyProc           = $null
+$script:aiProxyProfileId      = "xhttp-443"
+$script:aiProfileOrder        = @("xhttp-443", "xhttp-8443", "vision-443", "mobile-2083", "ws-80")
+$script:aiProxyListenPort     = 10892
+$script:aiProxyBackendPort    = 10896
+$script:lastAiStartMono       = 0.0
+$script:aiCrashStreak         = 0
+$script:aiNextRetryMono       = 0.0
+$script:aiPortDeadStreak      = 0
+$script:aiWakeRecoveryPending = $false
+$script:aiWakeDeadlineMono    = 0.0
+$script:aiWakeLastCheckMono   = -10000.0
+$script:aiHealthProbeReq      = $null
+$script:aiHealthProbeIar      = $null
+$script:aiHealthProbeResp     = $null
+$script:aiHealthProbeStream   = $null
+$script:aiHealthProbeReadIar  = $null
+$script:aiHealthProbeBuf      = $null
+$script:aiHealthProbeBytes    = 0
+$script:aiHealthProbeIsPayload = $false
+$script:aiHealthLastFailedPayload = $false
+$script:aiHealthProbeCounter  = 0
+$script:aiHealthProbeToggle   = $false
+$script:aiHealthStartedMono   = 0.0
+$script:aiHealthLastProbeMono = -10000.0
+$script:aiHealthFailCount     = 0
+$script:aiHealthIntervalSec   = 45
+$script:aiHealthRetrySec      = 5
+$script:aiHealthTimeoutMs     = 6000
+
 function Mark-ProfileFailed([string]$profileId) {
     if ([string]::IsNullOrWhiteSpace($profileId)) { return }
     $cnt = 1
@@ -4070,7 +4145,7 @@ function Build-SubXrayStreamSettings($qMap, [string]$defaultHost, [string]$schem
     return $ss
 }
 
-function Build-XrayOutboundsForProfile($prof) {
+function Build-XrayOutboundsForProfile($prof, [switch]$ForAiProxy) {
     if ($prof.is_sub -eq $true) {
         if ($prof.network -eq "hy2_udp") {
             return [ordered]@{
@@ -4158,8 +4233,9 @@ function Build-XrayOutboundsForProfile($prof) {
     $srvHost = [string]$vn.address
     $srvPort = [int]$prof.port
 
+    $aiKeepAlive = if ($ForAiProxy) { 15 } else { 0 }
     if ($prof.network -eq "xhttp_tls") {
-        $xhttpExtra = '"extra":{"xPaddingBytes":"100-1000","xmux":{"maxConcurrency":"16-32","maxConnections":0,"cMaxReuseTimes":0,"hMaxRequestTimes":"600-900","hMaxReusableSecs":"1800-3000","hKeepAlivePeriod":0}}'
+        $xhttpExtra = ('"extra":{"xPaddingBytes":"100-1000","xmux":{"maxConcurrency":"16-32","maxConnections":0,"cMaxReuseTimes":0,"hMaxRequestTimes":"600-900","hMaxReusableSecs":"1800-3000","hKeepAlivePeriod":' + $aiKeepAlive + '}}')
         $outboundsJson = '[{{"tag":"proxy","protocol":"vless","settings":{{"vnext":[{{"address":"{0}","port":{1},"users":[{{"id":"{2}","encryption":"none"}}]}}]}},"streamSettings":{{"network":"xhttp","xhttpSettings":{{"path":"{3}","mode":"{4}",{7}}},"security":"tls","tlsSettings":{{"serverName":"{5}","fingerprint":"{6}","alpn":["h2"]}},"sockopt":{{"tcpKeepAliveIdle":15,"tcpKeepAliveInterval":5,"tcpNoDelay":true}}}}}},{{"tag":"direct","protocol":"freedom"}}]' -f `
             (Escape-JsonAscii $vn.address),
             ([int]$prof.port),
@@ -4170,7 +4246,7 @@ function Build-XrayOutboundsForProfile($prof) {
             (Escape-JsonAscii $fp),
             $xhttpExtra
     } elseif ($prof.network -eq "xhttp") {
-        $xhttpExtra = '"extra":{"xPaddingBytes":"100-1000","xmux":{"maxConcurrency":"16-32","maxConnections":0,"cMaxReuseTimes":0,"hMaxRequestTimes":"600-900","hMaxReusableSecs":"1800-3000","hKeepAlivePeriod":0}}'
+        $xhttpExtra = ('"extra":{"xPaddingBytes":"100-1000","xmux":{"maxConcurrency":"16-32","maxConnections":0,"cMaxReuseTimes":0,"hMaxRequestTimes":"600-900","hMaxReusableSecs":"1800-3000","hKeepAlivePeriod":' + $aiKeepAlive + '}}')
         $outboundsJson = '[{{"tag":"proxy","protocol":"vless","settings":{{"vnext":[{{"address":"{0}","port":{1},"users":[{{"id":"{2}","encryption":"none"}}]}}]}},"streamSettings":{{"network":"xhttp","xhttpSettings":{{"path":"{3}","mode":"{4}",{10}}},"security":"reality","realitySettings":{{"fingerprint":"{5}","serverName":"{6}","publicKey":"{7}","shortId":"{8}","spiderX":"{9}"}},"sockopt":{{"tcpKeepAliveIdle":15,"tcpKeepAliveInterval":5,"tcpNoDelay":true}}}}}},{{"tag":"direct","protocol":"freedom"}}]' -f `
             (Escape-JsonAscii $vn.address),
             ([int]$prof.port),
@@ -5802,20 +5878,71 @@ function Prepare-SingBoxRuntimeConfig($plan) {
     }
 }
 
-function Stop-ByExactPath([string]$exePath) {
+function Get-AiProxyProcessIds {
+    $ids = New-Object System.Collections.Generic.List[int]
+    if ($null -ne $script:aiProxyProc) {
+        try {
+            if (-not $script:aiProxyProc.HasExited) {
+                $aid = [int]$script:aiProxyProc.Id
+                if (-not $ids.Contains($aid)) { $ids.Add($aid) }
+            }
+        } catch {}
+    }
+    $mainPid = -1
+    if ($null -ne $script:xrayProc) {
+        try {
+            if (-not $script:xrayProc.HasExited) { $mainPid = [int]$script:xrayProc.Id }
+        } catch {}
+    }
+    $hasUnknownXray = $false
+    try {
+        $xProcs = @([System.Diagnostics.Process]::GetProcessesByName("xray"))
+        foreach ($xp in $xProcs) {
+            try {
+                $xid = [int]$xp.Id
+                if ($xid -ne $mainPid -and (-not $ids.Contains($xid))) {
+                    $hasUnknownXray = $true
+                }
+            } catch {}
+            try { $xp.Dispose() } catch {}
+        }
+    } catch {}
+    if ($hasUnknownXray) {
+        try {
+            $wmiX = Get-CimInstance Win32_Process -Filter "Name='xray.exe'" -ErrorAction SilentlyContinue
+            foreach ($wx in @($wmiX)) {
+                $cmd = [string]$wx.CommandLine
+                if ($cmd -and ($cmd -like "*xray-ai.runtime.json*")) {
+                    $wpid = [int]$wx.ProcessId
+                    if (-not $ids.Contains($wpid)) { $ids.Add($wpid) }
+                }
+            }
+        } catch {}
+    }
+    return @($ids.ToArray())
+}
+
+function Stop-ByExactPath([string]$exePath, [int[]]$ExcludePids = @()) {
     $stoppedIds = @{}
+    $excl = if ($null -ne $ExcludePids) { @($ExcludePids) } else { @() }
     try {
         $procName = [System.IO.Path]::GetFileNameWithoutExtension($exePath)
         if (-not [string]::IsNullOrWhiteSpace($procName)) {
             $procs = [System.Diagnostics.Process]::GetProcessesByName($procName)
             foreach ($pr in $procs) {
+                $prId = 0
+                try { $prId = [int]$pr.Id } catch {}
+                if ($prId -gt 0 -and ($excl -contains $prId)) {
+                    try { $pr.Dispose() } catch {}
+                    continue
+                }
                 $pPath = ""
                 try { $pPath = [string]$pr.MainModule.FileName } catch {
                     try { $pPath = [string]$pr.Path } catch {}
                 }
                 if ([string]::IsNullOrWhiteSpace($pPath) -or [string]::Equals($pPath, $exePath, [System.StringComparison]::OrdinalIgnoreCase)) {
-                    $stoppedIds[[int]$pr.Id] = $true
-                    Write-DaemonLog "Stopping process PID=$($pr.Id) ($exePath)"
+                    $stoppedIds[$prId] = $true
+                    Write-DaemonLog "Stopping process PID=$prId ($exePath)"
                     try { $pr.Kill() } catch {}
                     try { [void]$pr.WaitForExit(1000) } catch {}
                 }
@@ -5826,7 +5953,7 @@ function Stop-ByExactPath([string]$exePath) {
     if ($stoppedIds.Count -eq 0) {
         try {
             Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object {
-                $_.ExecutablePath -eq $exePath
+                ($_.ExecutablePath -eq $exePath) -and (-not ($excl -contains [int]$_.ProcessId))
             } | ForEach-Object {
                 Write-DaemonLog "Stopping process (WMI fallback) PID=$($_.ProcessId) ($exePath)"
                 Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue
@@ -5845,11 +5972,15 @@ function Stop-UnityMeshProcesses {
     if ($script:xrayProc -and -not $script:xrayProc.HasExited) {
         Stop-Process -Id $script:xrayProc.Id -Force -ErrorAction SilentlyContinue
     }
+    if ($script:aiProxyProc -and -not $script:aiProxyProc.HasExited) {
+        Stop-Process -Id $script:aiProxyProc.Id -Force -ErrorAction SilentlyContinue
+    }
     Stop-ByExactPath $sbExe
     Stop-ByExactPath $xrayExe
     $script:sbProc = $null
     $script:hy2Proc = $null
     $script:xrayProc = $null
+    $script:aiProxyProc = $null
     $script:xrayMode = "stopped"
 }
 
@@ -5941,12 +6072,18 @@ function Start-Xray([bool]$vpnOn) {
         Stop-Process -Id $script:xrayProc.Id -Force -ErrorAction SilentlyContinue
         try { [void]$script:xrayProc.WaitForExit(1000) } catch {}
     }
-    Stop-ByExactPath $xrayExe
+    $aiPids = @(Get-AiProxyProcessIds)
+    Stop-ByExactPath $xrayExe -ExcludePids $aiPids
     $stopDeadlineMono = (Get-MonoSec) + 1.8
     while ((Get-MonoSec) -lt $stopDeadlineMono) {
         $stillXray = @([System.Diagnostics.Process]::GetProcessesByName("xray"))
-        $xrayCnt = $stillXray.Count
-        foreach ($sx in $stillXray) { try { $sx.Dispose() } catch {} }
+        $xrayCnt = 0
+        foreach ($sx in $stillXray) {
+            try {
+                if (-not ($aiPids -contains [int]$sx.Id)) { $xrayCnt++ }
+            } catch {}
+            try { $sx.Dispose() } catch {}
+        }
         if ($xrayCnt -eq 0 -and (-not (Test-PortListening 10894)) -and (-not (Test-PortListening 20808)) -and (-not (Test-PortListening 20812))) { break }
         Start-Sleep -Milliseconds 30
     }
@@ -6494,7 +6631,7 @@ function Stop-Xray {
         Stop-Process -Id $script:xrayProc.Id -Force -ErrorAction SilentlyContinue
         try { [void]$script:xrayProc.WaitForExit(1500) } catch {}
     }
-    Stop-ByExactPath $xrayExe
+    Stop-ByExactPath $xrayExe -ExcludePids @(Get-AiProxyProcessIds)
     Stop-Hy2Relay
     $script:xrayProc = $null
     $script:xrayMode = "stopped"
@@ -6502,6 +6639,370 @@ function Stop-Xray {
     while ((Get-MonoSec) -lt $deadlineMono) {
         if ((-not (Test-PortListening 10894)) -and (-not (Test-PortListening 20808)) -and (-not (Test-PortListening 20812))) { break }
         Start-Sleep -Milliseconds 30
+    }
+}
+
+function Prepare-AiProxyRuntimeConfig($prof) {
+    $built = Build-XrayOutboundsForProfile $prof -ForAiProxy
+    $cfgJson = '{{"log":{{"loglevel":"warning"}},"inbounds":[{{"tag":"in-ai-http","listen":"127.0.0.1","port":{0},"protocol":"http"}}],"outbounds":{1},"routing":{{"domainStrategy":"AsIs","rules":[{{"type":"field","ip":["127.0.0.0/8","10.0.0.0/8","172.16.0.0/12","192.168.0.0/16","169.254.0.0/16","::1/128","fc00::/7","fe80::/10"],"outboundTag":"direct"}},{{"type":"field","inboundTag":["in-ai-http"],"outboundTag":"proxy"}}]}}}}' -f `
+        ([int]$script:aiProxyBackendPort), $built.outboundsJson
+    [System.IO.File]::WriteAllText($xrayAiRuntimeCfg, $cfgJson, $utf8NoBom)
+    Set-AdminOnlyFileAcl $xrayAiRuntimeCfg
+    return $xrayAiRuntimeCfg
+}
+
+function Stop-AiProxyProcessOnly {
+    $aiPids = New-Object System.Collections.Generic.List[int]
+    if ($null -ne $script:aiProxyProc) {
+        try {
+            if (-not $script:aiProxyProc.HasExited) {
+                $aid = [int]$script:aiProxyProc.Id
+                $aiPids.Add($aid)
+                Write-DaemonLog "Stopping AI proxy xray.exe PID=$aid"
+                Stop-Process -Id $aid -Force -ErrorAction SilentlyContinue
+                try { [void]$script:aiProxyProc.WaitForExit(1500) } catch {}
+            }
+        } catch {}
+    }
+    try {
+        $wmiX = Get-CimInstance Win32_Process -Filter "Name='xray.exe'" -ErrorAction SilentlyContinue
+        foreach ($wx in @($wmiX)) {
+            $cmd = [string]$wx.CommandLine
+            if ($cmd -and ($cmd -like "*xray-ai.runtime.json*")) {
+                $wpid = [int]$wx.ProcessId
+                if (-not $aiPids.Contains($wpid)) {
+                    Write-DaemonLog "Stopping orphan AI proxy xray.exe PID=$wpid"
+                    Stop-Process -Id $wpid -Force -ErrorAction SilentlyContinue
+                }
+            }
+        }
+    } catch {}
+    $script:aiProxyProc = $null
+    $deadlineMono = (Get-MonoSec) + 1.5
+    while ((Get-MonoSec) -lt $deadlineMono) {
+        if (-not (Test-PortListening $script:aiProxyBackendPort)) { break }
+        Start-Sleep -Milliseconds 30
+    }
+}
+
+function Reset-AiHealthProbe {
+    if ($null -ne $script:aiHealthProbeStream) {
+        try { $script:aiHealthProbeStream.Close() } catch {}
+    }
+    if ($null -ne $script:aiHealthProbeResp) {
+        try { $script:aiHealthProbeResp.Close() } catch {}
+    }
+    if ($null -ne $script:aiHealthProbeReq) {
+        try { $script:aiHealthProbeReq.Abort() } catch {}
+    }
+    $script:aiHealthProbeReq = $null
+    $script:aiHealthProbeIar = $null
+    $script:aiHealthProbeResp = $null
+    $script:aiHealthProbeStream = $null
+    $script:aiHealthProbeReadIar = $null
+    $script:aiHealthProbeBuf = $null
+    $script:aiHealthProbeBytes = 0
+    $script:aiHealthProbeIsPayload = $false
+    $script:aiHealthStartedMono = 0.0
+}
+
+function Stop-AiProxy {
+    Reset-AiHealthProbe
+    $script:aiWakeRecoveryPending = $false
+    $script:aiHealthFailCount = 0
+    $script:aiPortDeadStreak = 0
+    try { [UnityMeshAiProxyShield]::Stop() } catch {}
+    Stop-AiProxyProcessOnly
+    Write-DaemonLog "AI Proxy stopped (:$($script:aiProxyListenPort))."
+}
+
+function Start-AiProxy([string]$profileId = "") {
+    if (-not [bool]$script:state.ai_proxy_enabled) {
+        Stop-AiProxy
+        return $null
+    }
+    Reset-AiHealthProbe
+    $targetId = if (-not [string]::IsNullOrWhiteSpace($profileId)) { $profileId } elseif (-not [string]::IsNullOrWhiteSpace($script:aiProxyProfileId)) { $script:aiProxyProfileId } else { "xhttp-443" }
+    $prof = $null
+    foreach ($vp in $script:vpnProfiles) {
+        if ($vp.id -eq $targetId) { $prof = $vp; break }
+    }
+    if ($null -eq $prof) {
+        $prof = $script:vpnProfiles[0]
+    }
+    $script:aiProxyProfileId = [string]$prof.id
+
+    try {
+        if (-not [UnityMeshAiProxyShield]::IsListening) {
+            [UnityMeshAiProxyShield]::Start([int]$script:aiProxyListenPort, [int]$script:aiProxyBackendPort)
+        }
+        [UnityMeshAiProxyShield]::SetVpnActive($true)
+        [UnityMeshAiProxyShield]::BeginRecovery()
+    } catch {
+        Write-DaemonLog "WARNING: Failed to start AI proxy shield on :$($script:aiProxyListenPort): $_"
+    }
+
+    $cfgPath = Prepare-AiProxyRuntimeConfig $prof
+    Stop-AiProxyProcessOnly
+
+    Rotate-LogFile "$logDir\xray-ai.log" 1048576
+    Rotate-LogFile "$logDir\xray-ai.err.log" 1048576
+
+    $p = Start-Process -FilePath $xrayExe `
+        -ArgumentList @("run", "-c", $cfgPath) `
+        -WorkingDirectory $binDir `
+        -WindowStyle Hidden `
+        -RedirectStandardOutput "$logDir\xray-ai.log" `
+        -RedirectStandardError "$logDir\xray-ai.err.log" `
+        -PassThru
+    try { $p.PriorityClass = [System.Diagnostics.ProcessPriorityClass]::AboveNormal } catch {}
+    $script:aiProxyProc = $p
+    $nowMono = Get-MonoSec
+    $script:lastAiStartMono = $nowMono
+    $script:aiHealthLastProbeMono = $nowMono
+    $script:aiHealthFailCount = 0
+    $script:aiPortDeadStreak = 0
+    Write-DaemonLog "Started AI proxy xray.exe PID=$($p.Id) profile=$($prof.id) (:$($script:aiProxyListenPort) -> :$($script:aiProxyBackendPort))"
+
+    $deadlineMono = (Get-MonoSec) + 10.0
+    while ((Get-MonoSec) -lt $deadlineMono) {
+        if ($p.HasExited) {
+            Write-DaemonLog "ERROR: AI proxy xray.exe exited prematurely with code $($p.ExitCode)"
+            $script:aiProxyProc = $null
+            $script:aiCrashStreak++
+            $backoff = [Math]::Min(30.0, [double](5 * $script:aiCrashStreak))
+            $script:aiNextRetryMono = (Get-MonoSec) + $backoff
+            return $null
+        }
+        if (Test-PortListening $script:aiProxyBackendPort) {
+            if (-not $p.HasExited) {
+                try {
+                    [UnityMeshAiProxyShield]::SetVpnActive($true)
+                    [UnityMeshAiProxyShield]::SetBackendReady($true)
+                } catch {}
+                $script:aiCrashStreak = 0
+                $script:aiNextRetryMono = 0.0
+                $script:aiPortDeadStreak = 0
+                Write-DaemonLog "AI proxy listening on 127.0.0.1:$($script:aiProxyListenPort) (profile=$($prof.id))"
+                return $p
+            }
+        }
+        Start-Sleep -Milliseconds 30
+    }
+    Write-DaemonLog "WARNING: Timed out waiting for AI proxy backend 127.0.0.1:$($script:aiProxyBackendPort); killing hung xray.exe."
+    try { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue } catch {}
+    $script:aiProxyProc = $null
+    $script:aiCrashStreak++
+    $backoff = [Math]::Min(30.0, [double](5 * $script:aiCrashStreak))
+    $script:aiNextRetryMono = (Get-MonoSec) + $backoff
+    return $null
+}
+
+function Test-AiServerReachable {
+    $natHost = if (-not [string]::IsNullOrWhiteSpace($script:nativeServerHost)) { $script:nativeServerHost } else { "77.232.143.169" }
+    $natHost = $natHost.Trim('[', ']')
+    $slots = New-Object System.Collections.ArrayList
+    $ok = $false
+    try {
+        foreach ($p in @(443, 8443, 2083)) {
+            $tcp = $null
+            try {
+                [System.Net.IPAddress]$ipParsed = $null
+                if ([System.Net.IPAddress]::TryParse($natHost, [ref]$ipParsed)) {
+                    $tcp = New-Object System.Net.Sockets.TcpClient($ipParsed.AddressFamily)
+                    $iar = $tcp.BeginConnect($ipParsed, [int]$p, $null, $null)
+                } else {
+                    $tcp = New-Object System.Net.Sockets.TcpClient([System.Net.Sockets.AddressFamily]::InterNetworkV6)
+                    try { $tcp.Client.DualMode = $true } catch {}
+                    $iar = $tcp.BeginConnect($natHost, [int]$p, $null, $null)
+                }
+                [void]$slots.Add(@{ tcp = $tcp; iar = $iar; done = $false })
+            } catch {
+                if ($null -ne $tcp) { try { $tcp.Close() } catch {} }
+            }
+        }
+        if ($slots.Count -eq 0) { return $false }
+        $deadlineMono = (Get-MonoSec) + 1.5
+        while ((Get-MonoSec) -lt $deadlineMono) {
+            $pending = 0
+            foreach ($s in $slots) {
+                if ($s.done) { continue }
+                if ($s.iar.IsCompleted) {
+                    $s.done = $true
+                    try {
+                        $s.tcp.EndConnect($s.iar)
+                        $ok = $true
+                        break
+                    } catch {}
+                } else {
+                    $pending++
+                }
+            }
+            if ($ok -or $pending -eq 0) { break }
+            Start-Sleep -Milliseconds 25
+        }
+    } finally {
+        foreach ($s in $slots) {
+            try { $s.iar.AsyncWaitHandle.Close() } catch {}
+            try { $s.tcp.Close() } catch {}
+        }
+    }
+    return $ok
+}
+
+function Start-AiHealthProbe {
+    Reset-AiHealthProbe
+    try {
+        $script:aiHealthProbeCounter++
+        $isPayload = ((($script:aiHealthProbeCounter % 6) -eq 0) -or $script:aiHealthLastFailedPayload)
+        $script:aiHealthProbeIsPayload = $isPayload
+        $script:aiHealthProbeBytes = 0
+        $script:aiHealthProbeToggle = -not $script:aiHealthProbeToggle
+        if ($isPayload) {
+            $url = if ($script:aiHealthLastFailedPayload -and $script:aiHealthProbeToggle) { $script:probe36kFallbackUrl } else { $script:probe36kPrimaryUrl }
+            $toMs = 8000
+        } else {
+            $url = if ($script:aiHealthProbeToggle) { "http://cp.cloudflare.com/generate_204" } else { "http://www.gstatic.com/generate_204" }
+            $toMs = $script:aiHealthTimeoutMs
+        }
+        $req = [System.Net.HttpWebRequest]::Create($url)
+        $req.Method = "GET"
+        $req.Proxy = New-Object System.Net.WebProxy("http://127.0.0.1:$($script:aiProxyBackendPort)")
+        $req.KeepAlive = $false
+        $req.AllowAutoRedirect = $false
+        $req.Timeout = $toMs
+        $req.ReadWriteTimeout = $toMs
+        $script:aiHealthProbeReq = $req
+        $script:aiHealthStartedMono = Get-MonoSec
+        $script:aiHealthProbeIar = $req.BeginGetResponse($null, $null)
+    } catch {
+        Reset-AiHealthProbe
+    }
+}
+
+function Step-AiHealthProbe {
+    if ($null -eq $script:aiHealthProbeReq) { return }
+    if ($null -eq $script:aiHealthProbeIar -and $null -eq $script:aiHealthProbeReadIar) { return }
+    $done = $false
+    $ok = $false
+    $maxWaitSec = if ($script:aiHealthProbeIsPayload) { 8.5 } else { 6.5 }
+    if ($null -ne $script:aiHealthProbeIar -and $script:aiHealthProbeIar.IsCompleted) {
+        try {
+            $resp = $script:aiHealthProbeReq.EndGetResponse($script:aiHealthProbeIar)
+            $script:aiHealthProbeIar = $null
+            if ($script:aiHealthProbeIsPayload -and $null -ne $resp) {
+                $script:aiHealthProbeResp = $resp
+                $script:aiHealthProbeStream = $resp.GetResponseStream()
+                $script:aiHealthProbeBuf = New-Object byte[] 16384
+                $script:aiHealthProbeReadIar = $script:aiHealthProbeStream.BeginRead($script:aiHealthProbeBuf, 0, $script:aiHealthProbeBuf.Length, $null, $null)
+            } else {
+                $done = $true
+                if ($null -ne $resp) { $resp.Close() }
+                $ok = $true
+            }
+        } catch {
+            $done = $true
+            $ok = $false
+        }
+    } elseif ($null -ne $script:aiHealthProbeReadIar -and $script:aiHealthProbeReadIar.IsCompleted) {
+        try {
+            $n = $script:aiHealthProbeStream.EndRead($script:aiHealthProbeReadIar)
+            $script:aiHealthProbeReadIar = $null
+            if ($n -gt 0) {
+                $script:aiHealthProbeBytes += $n
+            }
+            if ($script:aiHealthProbeBytes -ge $script:probe36kMinBytes) {
+                $done = $true
+                $ok = $true
+            } elseif ($n -le 0) {
+                $done = $true
+                $ok = $false
+            } else {
+                $script:aiHealthProbeReadIar = $script:aiHealthProbeStream.BeginRead($script:aiHealthProbeBuf, 0, $script:aiHealthProbeBuf.Length, $null, $null)
+            }
+        } catch {
+            $done = $true
+            $ok = $false
+        }
+    } elseif ($script:aiHealthStartedMono -gt 0 -and (((Get-MonoSec) - $script:aiHealthStartedMono) -ge $maxWaitSec)) {
+        $done = $true
+        $ok = $false
+        try { $script:aiHealthProbeReq.Abort() } catch {}
+    }
+
+    if (-not $done) { return }
+    $nowMono = Get-MonoSec
+    $wasPayload = $script:aiHealthProbeIsPayload
+    Reset-AiHealthProbe
+
+    if ($ok) {
+        $script:aiHealthFailCount = 0
+        $script:aiHealthLastFailedPayload = $false
+        return
+    }
+    if ($wasPayload) {
+        $script:aiHealthLastFailedPayload = $true
+        Write-DaemonLog "WARNING: AI Proxy 36KB payload check failed (possible TSPU cutoff)"
+    } else {
+        $script:aiHealthLastFailedPayload = $false
+    }
+
+    $script:aiHealthFailCount++
+    if ($script:aiHealthFailCount -lt 3) {
+        $script:aiHealthLastProbeMono = $nowMono - [double]($script:aiHealthIntervalSec - $script:aiHealthRetrySec)
+        return
+    }
+
+    $script:aiHealthFailCount = 0
+    $script:aiHealthLastFailedPayload = $false
+    $fp = Get-NetFingerprint
+    if ($fp.has_net -and (Test-AiServerReachable)) {
+        $curIdx = [Array]::IndexOf($script:aiProfileOrder, $script:aiProxyProfileId)
+        $nextIdx = if ($curIdx -ge 0) { ($curIdx + 1) % $script:aiProfileOrder.Count } else { 0 }
+        $nextId = [string]$script:aiProfileOrder[$nextIdx]
+        Write-DaemonLog "AI Proxy failed 3x on $($script:aiProxyProfileId); switching to fallback $nextId"
+        Start-AiProxy $nextId | Out-Null
+    } else {
+        Write-DaemonLog "AI Proxy health check failed 3x (network/VPS unreachable); keeping $($script:aiProxyProfileId)"
+        $script:aiHealthLastProbeMono = $nowMono - [double]($script:aiHealthIntervalSec - 10)
+    }
+}
+
+function Step-AiWakeRecovery {
+    if (-not $script:aiWakeRecoveryPending) { return }
+    if (-not [bool]$script:state.ai_proxy_enabled) {
+        $script:aiWakeRecoveryPending = $false
+        return
+    }
+    $nowMono = Get-MonoSec
+    if (($nowMono - $script:aiWakeLastCheckMono) -lt 0.25) { return }
+    $script:aiWakeLastCheckMono = $nowMono
+
+    $fp = Get-NetFingerprint
+    if ($fp.has_net -and (Test-AiServerReachable)) {
+        $script:aiWakeRecoveryPending = $false
+        if (-not $script:vpnEnabled) {
+            $script:lastHasNet = $fp.has_net
+            $script:lastNetFingerprint = $fp.fingerprint
+            Refresh-NetCache -Force
+        }
+        Start-AiProxy | Out-Null
+        return
+    }
+
+    if ($nowMono -ge $script:aiWakeDeadlineMono) {
+        $script:aiWakeRecoveryPending = $false
+        if (-not $script:vpnEnabled) {
+            $script:lastHasNet = $false
+            $script:lastNetFingerprint = ""
+        }
+        if ($script:aiProxyProc -and (-not $script:aiProxyProc.HasExited) -and (Test-PortListening $script:aiProxyBackendPort)) {
+            try {
+                [UnityMeshAiProxyShield]::SetVpnActive($true)
+                [UnityMeshAiProxyShield]::SetBackendReady($true)
+            } catch {}
+        }
+        Write-DaemonLog "AI Proxy Wake: VPS not reachable yet after 25s; waiting for network return."
     }
 }
 
@@ -6587,7 +7088,16 @@ function Disable-Vpn([switch]$CleanupHooks) {
     Refresh-NetCache -Force
     $remSb = @([System.Diagnostics.Process]::GetProcessesByName("sing-box"))
     $remXr = @([System.Diagnostics.Process]::GetProcessesByName("xray"))
-    Write-DaemonLog "Disable-Vpn complete (remaining sing-box=$($remSb.Count), xray=$($remXr.Count))."
+    $aiPidsRem = @(Get-AiProxyProcessIds)
+    $remMainXr = 0
+    foreach ($rx in $remXr) {
+        try {
+            if (-not ($aiPidsRem -contains [int]$rx.Id)) { $remMainXr++ }
+        } catch {}
+        try { $rx.Dispose() } catch {}
+    }
+    foreach ($rs in $remSb) { try { $rs.Dispose() } catch {} }
+    Write-DaemonLog "Disable-Vpn complete (remaining sing-box=$($remSb.Count), xray=$remMainXr, ai_xray=$($aiPidsRem.Count))."
 }
 
 $script:wakeRecoveryPending     = $false
@@ -6658,13 +7168,24 @@ function Step-WakeRecovery {
 
 function Invoke-WakeRecovery([string]$reason) {
     $nowMono = Get-MonoSec
-    $shieldStalled = ($script:vpnEnabled -and ((-not [UnityMeshHttpProxyShield]::IsBackendReady) -or (-not [UnityMeshAppProxyShield]::IsBackendReady)))
-    if ($script:wakeRecoveryPending -or ((-not $shieldStalled) -and (($nowMono - $script:lastWakeMono) -lt 4.0))) {
+    $aiShieldStalled = ([bool]$script:state.ai_proxy_enabled -and (-not [UnityMeshAiProxyShield]::IsBackendReady))
+    $shieldStalled = (($script:vpnEnabled -and ((-not [UnityMeshHttpProxyShield]::IsBackendReady) -or (-not [UnityMeshAppProxyShield]::IsBackendReady))) -or $aiShieldStalled)
+    if (($script:wakeRecoveryPending -or $script:aiWakeRecoveryPending) -or ((-not $shieldStalled) -and (($nowMono - $script:lastWakeMono) -lt 4.0))) {
         try { [UnityMeshNetWatcher]::ConsumeWake() | Out-Null } catch {}
         return
     }
     $script:lastWakeAt = Get-Date
     $script:lastWakeMono = $nowMono
+    if ([bool]$script:state.ai_proxy_enabled) {
+        Write-DaemonLog "AI Proxy: wake/resume recovery ($reason)..."
+        try { [UnityMeshAiProxyShield]::BeginRecovery() } catch {}
+        Reset-AiHealthProbe
+        $script:aiHealthFailCount = 0
+        $script:aiWakeDeadlineMono = $nowMono + 25.0
+        $script:aiWakeLastCheckMono = -10000.0
+        $script:aiWakeRecoveryPending = $true
+        Step-AiWakeRecovery
+    }
     if (-not $script:vpnEnabled) {
         try { [UnityMeshNetWatcher]::ConsumeWake() | Out-Null } catch {}
         try { [UnityMeshNetWatcher]::ConsumeNetChange(0) | Out-Null } catch {}
@@ -6877,12 +7398,18 @@ function Apply-PendingGeodataUpdate([switch]$Force) {
             Stop-Process -Id $script:xrayProc.Id -Force -ErrorAction SilentlyContinue
             try { $script:xrayProc.WaitForExit(2000) | Out-Null } catch {}
         }
-        Stop-ByExactPath $xrayExe
+        $aiPids = @(Get-AiProxyProcessIds)
+        Stop-ByExactPath $xrayExe -ExcludePids $aiPids
         $stopDeadlineMono = (Get-MonoSec) + 3.0
         while ((Get-MonoSec) -lt $stopDeadlineMono) {
             $stillXray = @([System.Diagnostics.Process]::GetProcessesByName("xray"))
-            $stillCnt = $stillXray.Count
-            foreach ($sx in $stillXray) { try { $sx.Dispose() } catch {} }
+            $stillCnt = 0
+            foreach ($sx in $stillXray) {
+                try {
+                    if (-not ($aiPids -contains [int]$sx.Id)) { $stillCnt++ }
+                } catch {}
+                try { $sx.Dispose() } catch {}
+            }
             if ($stillCnt -eq 0 -and (-not (Test-PortListening 10894)) -and (-not (Test-PortListening 20808)) -and (-not (Test-PortListening 20812))) { break }
             Start-Sleep -Milliseconds 100
         }
@@ -7324,8 +7851,9 @@ function Get-StatusJson {
         "77.232.143.169"
     }
     $subsCnt = [int]$script:subscriptions.Count
+    $aiProxyRunning = ($null -ne $script:aiProxyProc -and (-not $script:aiProxyProc.HasExited) -and [UnityMeshAiProxyShield]::IsListening -and [UnityMeshAiProxyShield]::IsBackendReady)
     $b = { param([bool]$v) if ($v) { "true" } else { "false" } }
-    return ('{{"vpn_enabled":{0},"discord_tun_enabled":{1},"autostart_vpn":{2},"bypass_ru":{3},"full_vpn":{24},"xray_running":{4},"xray_mode":"{5}","singbox_running":{6},"socks_listening":{7},"tun_up":{8},"tun_metric":{9},"default_route_iface":"{10}","nrpt_active":{11},"uptime_sec":{12},"active_profile":"{13}","active_profile_label":"{14}","active_port":{15},"preferred_profile":"{16}","latency_ms":{17},"custom_direct_domains":{18},"custom_proxy_domains":{19},"apps":{20},"server_host":"{21}","starting":{22},"subscriptions_count":{23}}}' -f `
+    return ('{{"vpn_enabled":{0},"discord_tun_enabled":{1},"autostart_vpn":{2},"bypass_ru":{3},"full_vpn":{24},"ai_proxy_enabled":{25},"ai_proxy_running":{26},"ai_proxy_port":{27},"ai_proxy_profile":"{28}","xray_running":{4},"xray_mode":"{5}","singbox_running":{6},"socks_listening":{7},"tun_up":{8},"tun_metric":{9},"default_route_iface":"{10}","nrpt_active":{11},"uptime_sec":{12},"active_profile":"{13}","active_profile_label":"{14}","active_port":{15},"preferred_profile":"{16}","latency_ms":{17},"custom_direct_domains":{18},"custom_proxy_domains":{19},"apps":{20},"server_host":"{21}","starting":{22},"subscriptions_count":{23}}}' -f `
         (& $b $script:vpnEnabled),
         (& $b $discEnabled),
         (& $b $script:state.autostart_vpn),
@@ -7350,7 +7878,11 @@ function Get-StatusJson {
         (Escape-JsonAscii $srvHost),
         (& $b $script:vpnStarting),
         $subsCnt,
-        (& $b ([bool]$script:state.full_vpn)))
+        (& $b ([bool]$script:state.full_vpn)),
+        (& $b ([bool]$script:state.ai_proxy_enabled)),
+        (& $b $aiProxyRunning),
+        ([int]$script:aiProxyListenPort),
+        (Escape-JsonAscii $script:aiProxyProfileId))
 }
 
 function Send-HttpResponse($client, [int]$statusCode, [string]$statusText, [string]$jsonBody) {
@@ -7725,6 +8257,28 @@ function Handle-ControlRequest($client) {
                         Start-Xray $true | Out-Null
                     }
                     Sync-SingBoxAndNrpt
+                }
+                Send-HttpResponse $client 200 "OK" (Get-StatusJson)
+            }
+            "POST /config/ai_proxy/on" {
+                $script:state.ai_proxy_enabled = $true
+                Save-State
+                Write-DaemonLog "Dedicated AI proxy enabled"
+                Start-AiProxy | Out-Null
+                Send-HttpResponse $client 200 "OK" (Get-StatusJson)
+            }
+            "POST /config/ai_proxy/off" {
+                $script:state.ai_proxy_enabled = $false
+                Save-State
+                Write-DaemonLog "Dedicated AI proxy disabled"
+                Stop-AiProxy
+                Send-HttpResponse $client 200 "OK" (Get-StatusJson)
+            }
+            "POST /config/ai_proxy/reconnect" {
+                if ([bool]$script:state.ai_proxy_enabled) {
+                    Write-DaemonLog "Dedicated AI proxy reconnect requested"
+                    Reset-AiHealthProbe
+                    Start-AiProxy | Out-Null
                 }
                 Send-HttpResponse $client 200 "OK" (Get-StatusJson)
             }
@@ -8339,13 +8893,17 @@ function Invoke-SelfHeal([switch]$FullRepair) {
     Write-DaemonLog "Self-heal FULL REPAIR requested..."
     $wasEnabled = [bool]$script:vpnEnabled
     Reset-HealthProbe
+    Reset-AiHealthProbe
     $script:healthFailCount = 0
     $script:failoverStreak = 0
     $script:highRttStreak = 0
     $script:socksDeadStreak = 0
+    $script:aiHealthFailCount = 0
+    $script:aiPortDeadStreak = 0
     try {
         [UnityMeshHttpProxyShield]::BeginRecovery()
         [UnityMeshAppProxyShield]::BeginRecovery()
+        if ([bool]$script:state.ai_proxy_enabled) { [UnityMeshAiProxyShield]::BeginRecovery() }
     } catch {}
     Stop-UnityMeshProcesses
     Remove-DiscordNrpt
@@ -8354,6 +8912,11 @@ function Invoke-SelfHeal([switch]$FullRepair) {
         Enable-Vpn
     } else {
         Disable-Vpn
+    }
+    if ([bool]$script:state.ai_proxy_enabled) {
+        Start-AiProxy | Out-Null
+    } else {
+        Stop-AiProxy
     }
     Write-DaemonLog "Self-heal FULL REPAIR finished."
 }
@@ -8400,6 +8963,9 @@ try {
         Write-DaemonLog "WARNING: Failed to start HTTP proxy shield on :10813: $_"
     }
     Sync-AppProxyShieldPorts
+    if ([bool]$script:state.ai_proxy_enabled) {
+        Start-AiProxy | Out-Null
+    }
     Drain-PendingStatusRequests
 
     Invoke-SelfHeal
@@ -8464,8 +9030,18 @@ try {
             $lastUnbiasedSec = Get-UnbiasedSeconds
         } elseif ($netEvt -and (-not $script:wakeRecoveryPending)) {
             $fpEvt = Get-NetFingerprint
-            if ($script:vpnEnabled -and $fpEvt.has_net -and ((-not $script:lastHasNet) -or ($fpEvt.fingerprint -ne $script:lastNetFingerprint))) {
-                Invoke-NetChangeRecovery "system NetworkChange event" $fpEvt
+            if ($fpEvt.has_net -and ((-not $script:lastHasNet) -or ($fpEvt.fingerprint -ne $script:lastNetFingerprint))) {
+                $oldFpStr = $script:lastNetFingerprint
+                if ($script:vpnEnabled) {
+                    Invoke-NetChangeRecovery "system NetworkChange event" $fpEvt
+                } elseif ([bool]$script:state.ai_proxy_enabled) {
+                    Refresh-NetCache -Force
+                }
+                if ([bool]$script:state.ai_proxy_enabled -and (-not $script:aiWakeRecoveryPending)) {
+                    Write-DaemonLog "AI Proxy: restarting on network change ($oldFpStr -> $($fpEvt.fingerprint))"
+                    Reset-AiHealthProbe
+                    Start-AiProxy | Out-Null
+                }
                 $lastLoopTick = Get-Date
                 $lastUnbiasedSec = Get-UnbiasedSeconds
             }
@@ -8474,6 +9050,7 @@ try {
         }
 
         Step-WakeRecovery
+        Step-AiWakeRecovery
 
         while ($listener.Pending()) {
             $client = $listener.AcceptTcpClient()
@@ -8489,6 +9066,15 @@ try {
                 $script:lastHealthProbeAt = Get-Date
                 $script:lastHealthProbeMono = $nowMono
                 Start-HealthProbe
+            }
+        }
+        if ([bool]$script:state.ai_proxy_enabled -and (-not $script:aiWakeRecoveryPending) -and $script:aiProxyProc -and (-not $script:aiProxyProc.HasExited)) {
+            Step-AiHealthProbe
+            if ($script:lastHasNet -and ($null -eq $script:aiHealthProbeReq) -and
+                (($nowMono - $script:lastAiStartMono) -ge 15.0) -and
+                (($nowMono - $script:aiHealthLastProbeMono) -ge [double]$script:aiHealthIntervalSec)) {
+                $script:aiHealthLastProbeMono = $nowMono
+                Start-AiHealthProbe
             }
         }
 
@@ -8586,15 +9172,61 @@ try {
                 }
             }
 
-            if ($script:vpnEnabled -and (-not $script:wakeRecoveryPending)) {
+            if ([bool]$script:state.ai_proxy_enabled -and (-not $script:aiWakeRecoveryPending)) {
+                if (-not [UnityMeshAiProxyShield]::IsListening) {
+                    Write-DaemonLog "Watchdog: AI proxy shield stopped; restarting :$($script:aiProxyListenPort)..."
+                    try {
+                        [UnityMeshAiProxyShield]::Start([int]$script:aiProxyListenPort, [int]$script:aiProxyBackendPort)
+                        if ($script:aiProxyProc -and (-not $script:aiProxyProc.HasExited) -and (Test-PortListening $script:aiProxyBackendPort)) {
+                            [UnityMeshAiProxyShield]::SetVpnActive($true)
+                            [UnityMeshAiProxyShield]::SetBackendReady($true)
+                        }
+                    } catch {}
+                }
+                if ($null -eq $script:aiProxyProc -or $script:aiProxyProc.HasExited) {
+                    if ($nowMono -ge $script:aiNextRetryMono) {
+                        $aec = if ($script:aiProxyProc) { $script:aiProxyProc.ExitCode } else { "null" }
+                        Write-DaemonLog "Watchdog: AI proxy xray.exe stopped (exit=$aec), restarting..."
+                        $script:aiPortDeadStreak = 0
+                        Start-AiProxy | Out-Null
+                    }
+                } elseif (Test-PortListening $script:aiProxyBackendPort) {
+                    $script:aiPortDeadStreak = 0
+                    if (-not [UnityMeshAiProxyShield]::IsBackendReady) {
+                        Write-DaemonLog "Watchdog: AI proxy shield not-ready while :$($script:aiProxyBackendPort) listening; re-arming."
+                        try {
+                            [UnityMeshAiProxyShield]::SetVpnActive($true)
+                            [UnityMeshAiProxyShield]::SetBackendReady($true)
+                        } catch {}
+                    }
+                } elseif (($nowMono - $script:lastAiStartMono) -ge 20.0) {
+                    $script:aiPortDeadStreak++
+                    if ($script:aiPortDeadStreak -ge 3) {
+                        Write-DaemonLog "Watchdog: AI proxy xray.exe alive (PID=$($script:aiProxyProc.Id)) but :$($script:aiProxyBackendPort) unresponsive 3x; restarting..."
+                        $script:aiPortDeadStreak = 0
+                        Start-AiProxy | Out-Null
+                    }
+                }
+            }
+
+            if ($script:vpnEnabled -or [bool]$script:state.ai_proxy_enabled) {
                 $fp = Get-NetFingerprint
                 if ($fp.has_net -and ((-not $script:lastHasNet) -or ($fp.fingerprint -ne $script:lastNetFingerprint))) {
                     Start-Sleep -Milliseconds 600
                     $fp = Get-NetFingerprint
                     if ($fp.has_net) {
-                        Invoke-NetChangeRecovery "watchdog network/Wi-Fi change" $fp
+                        if ($script:vpnEnabled -and (-not $script:wakeRecoveryPending)) {
+                            Invoke-NetChangeRecovery "watchdog network/Wi-Fi change" $fp
+                        } else {
+                            Refresh-NetCache -Force
+                        }
+                        if ([bool]$script:state.ai_proxy_enabled -and (-not $script:aiWakeRecoveryPending)) {
+                            Write-DaemonLog "AI Proxy: watchdog detected network/Wi-Fi change, restarting..."
+                            Reset-AiHealthProbe
+                            Start-AiProxy | Out-Null
+                        }
                     }
-                } elseif ($plan.need_singbox -and $fp.has_net -and $fp.dns -and $script:activeSingBoxLocalDns -and ($fp.dns -ne $script:activeSingBoxLocalDns)) {
+                } elseif ($script:vpnEnabled -and (-not $script:wakeRecoveryPending) -and $plan.need_singbox -and $fp.has_net -and $fp.dns -and $script:activeSingBoxLocalDns -and ($fp.dns -ne $script:activeSingBoxLocalDns)) {
                     Write-DaemonLog "Detected Wi-Fi/Router DNS change ($($script:activeSingBoxLocalDns) -> $($fp.dns)), reloading sing-box..."
                     Refresh-NetCache -Force
                     Sync-SingBoxAndNrpt
@@ -8605,7 +9237,7 @@ try {
             }
         }
 
-        if ($script:wakeRecoveryPending) {
+        if ($script:wakeRecoveryPending -or $script:aiWakeRecoveryPending) {
             Start-Sleep -Milliseconds 50
         } else {
             Start-Sleep -Milliseconds 100
@@ -8616,7 +9248,9 @@ try {
     try { [UnityMeshNetWatcher]::Stop() } catch {}
     try { [UnityMeshAppProxyShield]::Stop() } catch {}
     try { [UnityMeshHttpProxyShield]::Stop() } catch {}
+    try { [UnityMeshAiProxyShield]::Stop() } catch {}
     try { Reset-HealthProbe } catch {}
+    try { Reset-AiHealthProbe } catch {}
     if ($listener) {
         try { $listener.Stop() } catch {}
     }

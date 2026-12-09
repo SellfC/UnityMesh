@@ -114,7 +114,7 @@ foreach ($sysFile in @("$base\UnityMeshService.exe", "$base\run-vpn.ps1", "$base
         & icacls.exe $sysFile /reset /C | Out-Null
     }
 }
-foreach ($secFile in @("$base\xray.json", "$base\xray-direct.json", "$base\xray.runtime.json", "$base\xray.rules.json", "$base\sing-box.json", "$base\sing-box.runtime.json", "$base\subscriptions.json", "$base\hy2-relay.json")) {
+foreach ($secFile in @("$base\xray.json", "$base\xray-direct.json", "$base\xray.runtime.json", "$base\xray-ai.runtime.json", "$base\xray.rules.json", "$base\sing-box.json", "$base\sing-box.runtime.json", "$base\subscriptions.json", "$base\hy2-relay.json")) {
     if (Test-Path -LiteralPath $secFile) {
         & icacls.exe $secFile /inheritance:r /grant:r "*S-1-5-18:(F)" /grant:r "*S-1-5-32-544:(F)" | Out-Null
     }
