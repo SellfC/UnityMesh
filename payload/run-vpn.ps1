@@ -2727,6 +2727,19 @@ function Test-IsJetBrainsIde([string]$exePath) {
     return ($leaf -match '^(studio64|studio|idea64|idea|pycharm64|pycharm|webstorm64|webstorm|rider64|rider|clion64|clion|goland64|goland|phpstorm64|phpstorm|datagrip64|datagrip|rubymine64|rubymine)\.exe$')
 }
 
+$script:antigravityCoreDomains = @(
+    "daily-cloudcode-pa.googleapis.com",
+    "cloudcode-pa.googleapis.com",
+    "generativelanguage.googleapis.com",
+    "aicode.googleapis.com",
+    "antigravity.google",
+    "antigravity-unleash.goog",
+    "codeassist.google.com",
+    "ide-pa.googleapis.com",
+    "oauth2.googleapis.com",
+    "play.googleapis.com"
+)
+
 function Resolve-CustomAppPreset([string]$exePath) {
     if ([string]::IsNullOrWhiteSpace($exePath)) { return $null }
     $leaf = [System.IO.Path]::GetFileName($exePath.Trim().Trim('"')).ToLowerInvariant()
@@ -2787,6 +2800,9 @@ function Resolve-CustomAppPreset([string]$exePath) {
         }
         '^cursor\.exe$' {
             return @{ domains = "cursor.sh, cursor.com, openai.com, anthropic.com, googleapis.com"; is_discord_fork = $false; is_telegram_fork = $false }
+        }
+        '^antigravity\.exe$' {
+            return @{ domains = ($script:antigravityCoreDomains -join ", "); is_discord_fork = $false; is_telegram_fork = $false }
         }
     }
     return (Scan-ExeForEcosystemDomains $exePath)
@@ -3415,6 +3431,31 @@ function Get-AntigravityMcpDomains {
     return @($res)
 }
 
+$script:cachedExternalNrptSet = @{}
+$script:lastExternalNrptMono = -10000.0
+
+function Get-ExternalNrptNamespaces([switch]$Force) {
+    $nowMono = Get-MonoSec
+    if ((-not $Force) -and ($null -ne $script:cachedExternalNrptSet) -and (($nowMono - $script:lastExternalNrptMono) -lt 30.0)) {
+        return $script:cachedExternalNrptSet
+    }
+    $set = @{}
+    try {
+        $rules = @(Get-DnsClientNrptRule -ErrorAction SilentlyContinue | Where-Object { [string]$_.Comment -ne "UnityMeshDiscord" })
+        foreach ($r in $rules) {
+            foreach ($nsRaw in @($r.Namespace)) {
+                $nsClean = ([string]$nsRaw).Trim().TrimStart('.').ToLowerInvariant()
+                if (-not [string]::IsNullOrWhiteSpace($nsClean)) {
+                    $set[$nsClean] = $true
+                }
+            }
+        }
+    } catch {}
+    $script:cachedExternalNrptSet = $set
+    $script:lastExternalNrptMono = $nowMono
+    return $script:cachedExternalNrptSet
+}
+
 function Get-ActiveTunPlan {
     $disc = Get-AppById "discord"
     $ser  = Get-AppById "serein"
@@ -3430,6 +3471,7 @@ function Get-ActiveTunPlan {
     foreach ($dd in @(Parse-DomainInput $script:state.custom_direct_domains)) {
         $directSet[$dd.ToLowerInvariant()] = $true
     }
+    $extNrptSet = Get-ExternalNrptNamespaces
 
     $domains = @()
     $tunProcs = @()
@@ -3492,8 +3534,16 @@ function Get-ActiveTunPlan {
                 foreach ($agProc in @("language_server.exe", "language_server_windows_x64.exe", "antigravity-tools.exe")) {
                     if ($tunProcs -notcontains $agProc) { $tunProcs += $agProc }
                 }
+                foreach ($agDom in @($script:antigravityCoreDomains)) {
+                    $agLow = $agDom.ToLowerInvariant()
+                    if (-not $directSet.ContainsKey($agLow) -and (-not $extNrptSet.ContainsKey($agLow))) {
+                        if ($customDomains -notcontains $agDom) { $customDomains += $agDom }
+                        if ($domains -notcontains $agDom) { $domains += $agDom }
+                    }
+                }
                 foreach ($mcpDom in @(Get-AntigravityMcpDomains)) {
-                    if (-not $directSet.ContainsKey($mcpDom.ToLowerInvariant())) {
+                    $mcpLow = $mcpDom.ToLowerInvariant()
+                    if (-not $directSet.ContainsKey($mcpLow) -and (-not $extNrptSet.ContainsKey($mcpLow))) {
                         if ($customDomains -notcontains $mcpDom) { $customDomains += $mcpDom }
                         if ($domains -notcontains $mcpDom) { $domains += $mcpDom }
                     }
@@ -3501,7 +3551,8 @@ function Get-ActiveTunPlan {
             }
             if ($appDoms.Count -gt 0) {
                 foreach ($d in $appDoms) {
-                    if ($directSet.ContainsKey($d.ToLowerInvariant())) { continue }
+                    $dLow = $d.ToLowerInvariant()
+                    if ($directSet.ContainsKey($dLow) -or $extNrptSet.ContainsKey($dLow)) { continue }
                     if ($customDomains -notcontains $d) { $customDomains += $d }
                     if ($domains -notcontains $d) { $domains += $d }
                     if ($d -eq "discord.com") { $appDiscordVoice = $true; $anyDiscordVoice = $true }
@@ -3532,7 +3583,8 @@ function Get-ActiveTunPlan {
         }
     }
     foreach ($cpd in @(Parse-DomainInput $script:state.custom_proxy_domains)) {
-        if (-not $directSet.ContainsKey($cpd.ToLowerInvariant())) {
+        $cpdLow = $cpd.ToLowerInvariant()
+        if (-not $directSet.ContainsKey($cpdLow) -and (-not $extNrptSet.ContainsKey($cpdLow))) {
             if ($customDomains -notcontains $cpd) { $customDomains += $cpd }
             if ($domains -notcontains $cpd) { $domains += $cpd }
         }
@@ -6599,6 +6651,7 @@ function Sync-SingBoxAndNrpt {
         Remove-DiscordNrpt
         return
     }
+    $null = Get-ExternalNrptNamespaces -Force
     $plan = Get-ActiveTunPlan
     if ($plan.need_singbox) {
         $sbStarted = Start-SingBox $plan
@@ -7023,6 +7076,7 @@ function Enable-Vpn {
         $script:sbFailStreak = 0
         $script:sbNextRetryMono = 0.0
         $script:wakeRecoveryPending = $false
+        $null = Get-ExternalNrptNamespaces -Force
         $plan = Get-ActiveTunPlan
         Write-DaemonLog "Enable-Vpn requested (discord=$($plan.discord_on), full_vpn=$($plan.full_vpn), domains=$($plan.domains.Count))"
         Drain-PendingStatusRequests
