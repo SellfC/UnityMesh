@@ -114,7 +114,12 @@ foreach ($sysFile in @("$base\UnityMeshService.exe", "$base\run-vpn.ps1", "$base
         & icacls.exe $sysFile /reset /C | Out-Null
     }
 }
-foreach ($secFile in @("$base\xray.json", "$base\xray-direct.json", "$base\xray.runtime.json", "$base\xray-ai.runtime.json", "$base\xray.rules.json", "$base\sing-box.json", "$base\sing-box.runtime.json", "$base\subscriptions.json", "$base\hy2-relay.json")) {
+foreach ($staleFile in @("$base\xray.json", "$base\xray-ai.runtime.json", "$base\logs\xray-ai.log", "$base\logs\xray-ai.err.log")) {
+    if (Test-Path -LiteralPath $staleFile) {
+        try { [System.IO.File]::Delete($staleFile) } catch { Remove-Item -LiteralPath $staleFile -Force -ErrorAction SilentlyContinue }
+    }
+}
+foreach ($secFile in @("$base\xray-direct.json", "$base\xray.runtime.json", "$base\xray.rules.json", "$base\sing-box.json", "$base\sing-box.runtime.json", "$base\subscriptions.json", "$base\hy2-relay.json")) {
     if (Test-Path -LiteralPath $secFile) {
         & icacls.exe $secFile /inheritance:r /grant:r "*S-1-5-18:(F)" /grant:r "*S-1-5-32-544:(F)" | Out-Null
     }
@@ -123,7 +128,6 @@ foreach ($secFile in @("$base\xray.json", "$base\xray-direct.json", "$base\xray.
 try {
     $cfgShas = @{}
     foreach ($pair in @(
-        @{ RepoPath = "payload/xray.json";        LocalPath = "$base\xray.json" },
         @{ RepoPath = "payload/xray-direct.json"; LocalPath = "$base\xray-direct.json" },
         @{ RepoPath = "payload/sing-box.json";    LocalPath = "$base\sing-box.json" }
     )) {
