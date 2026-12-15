@@ -2719,7 +2719,7 @@ namespace UnityMeshVPNApp
                                 }
                                 else
                                 {
-                                    finalMsg = "Серверы подписки не ответили \u2014 активен встроенный канал";
+                                    finalMsg = "Серверы подписки не ответили \u2014 проверьте сеть или обновите подписку";
                                     msgHex = "#D8C3A0";
                                 }
                             }
@@ -2937,10 +2937,11 @@ namespace UnityMeshVPNApp
                 StackPanel right = new StackPanel { Orientation = WpfOrientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
                 if (n.RttMs > 0)
                 {
+                    string rttHex = (n.RttMs <= 120) ? "#A8C4B2" : ((n.RttMs <= 250) ? "#C2A679" : "#D4A19C");
                     right.Children.Add(new TextBlock
                     {
                         Text = n.RttMs + " мс",
-                        Foreground = MainWindow.BrushFromHex((n.RttMs <= 160) ? "#A8C4B2" : "#C2A679"),
+                        Foreground = MainWindow.BrushFromHex(rttHex),
                         FontSize = 10.0,
                         FontWeight = FontWeights.Medium,
                         Margin = new Thickness(0, 0, 6, 0),
@@ -8706,6 +8707,20 @@ namespace UnityMeshVPNApp
                         RunActionPost("/config/profile", "{\"profile\":\"auto\"}", "Автоподбор...", "Подбираем самый быстрый сервер из подписок...");
                     }));
 
+                if (_lastStatus != null && _lastStatus.VpnEnabled && _lastStatus.TotalNodes > 1)
+                {
+                    _popoverItemsHost.Children.Add(CreatePopoverMenuRow(
+                        "\u21BB",
+                        "Подобрать другой быстрый",
+                        "Авто",
+                        "#DEDAD2",
+                        false,
+                        delegate
+                        {
+                            RunActionPost("/config/reselect", "{\"exclude_current\":true}", "Переподбор...", "Ищем другой быстрый и стабильный сервер...");
+                        }));
+                }
+
                 Border sepSubs = new Border();
                 sepSubs.Height = 1;
                 sepSubs.Background = BrushFromHex("#282D34");
@@ -11426,6 +11441,17 @@ namespace UnityMeshVPNApp
             };
             _trayChannelItems["auto"] = autoItem;
             _trayChannelMenu.DropDownItems.Add(autoItem);
+
+            WinForms.ToolStripMenuItem reselectItem = new WinForms.ToolStripMenuItem("Подобрать другой быстрый сервер");
+            reselectItem.Click += delegate
+            {
+                Dispatcher.BeginInvoke(new Action(delegate()
+                {
+                    if (_exiting || _allowClose || _actionInFlight || _lastStatus == null || !_lastStatus.Online || !_lastStatus.VpnEnabled || _lastStatus.TotalNodes <= 1) return;
+                    RunActionPost("/config/reselect", "{\"exclude_current\":true}", "Переподбор...", "Ищем другой быстрый сервер...");
+                }));
+            };
+            _trayChannelMenu.DropDownItems.Add(reselectItem);
 
             if (_cachedSubs != null && _cachedSubs.Count > 0)
             {
