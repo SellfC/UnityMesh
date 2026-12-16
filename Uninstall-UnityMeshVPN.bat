@@ -63,10 +63,10 @@ if ($t) {
 }
 Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object {
     $_.ExecutablePath -eq "$base\UnityMeshService.exe" -or
+    $_.ExecutablePath -eq "$base\UnityMeshVPN.exe" -or
     $_.ExecutablePath -eq "$base\bin\xray.exe" -or
     $_.ExecutablePath -eq "$base\bin\sing-box.exe" -or
-    $_.ExecutablePath -like '*UnityMeshVPN*' -or
-    ($_.CommandLine -and $_.CommandLine -like '*UnityMeshVPN*')
+    ($_.Name -eq 'powershell.exe' -and $_.CommandLine -and ($_.CommandLine -match 'UnityMeshVPN\\(run-vpn|logs\\geodata-worker)\.ps1'))
 } | ForEach-Object {
     if ($_.ProcessId -ne $PID) { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
 }

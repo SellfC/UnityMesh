@@ -22,9 +22,11 @@ namespace UnityMeshServiceHost
         );
 
         private volatile bool _stopping;
+        private int _stopInitiated;
         private Thread _worker;
         private Process _child;
         private readonly object _procLock = new object();
+        private static readonly object _logLock = new object();
 
         public UnityMeshSvc()
         {
@@ -36,33 +38,37 @@ namespace UnityMeshServiceHost
 
         private static void WriteSvcLog(string msg)
         {
-            try
+            lock (_logLock)
             {
-                string dir = Path.GetDirectoryName(LogPath);
-                if (!Directory.Exists(dir)) Directory.CreateDirectory(dir);
                 try
                 {
-                    if (File.Exists(LogPath) && (new FileInfo(LogPath)).Length > 524288)
+                    string dir = Path.GetDirectoryName(LogPath);
+                    if (!Directory.Exists(dir)) Directory.CreateDirectory(dir);
+                    try
                     {
-                        string prev = LogPath + ".prev";
-                        if (File.Exists(prev)) File.Delete(prev);
-                        File.Move(LogPath, prev);
+                        if (File.Exists(LogPath) && (new FileInfo(LogPath)).Length > 524288)
+                        {
+                            string prev = LogPath + ".prev";
+                            if (File.Exists(prev)) File.Delete(prev);
+                            File.Move(LogPath, prev);
+                        }
                     }
+                    catch { }
+                    string line = "[" + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + "] " + msg + Environment.NewLine;
+                    File.AppendAllText(LogPath, line, new UTF8Encoding(false));
                 }
                 catch { }
-                string line = "[" + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + "] " + msg + Environment.NewLine;
-                File.AppendAllText(LogPath, line, new UTF8Encoding(false));
             }
-            catch { }
         }
 
         private static bool IsControlPortListening()
         {
             TcpClient tcp = null;
+            IAsyncResult iar = null;
             try
             {
                 tcp = new TcpClient();
-                IAsyncResult iar = tcp.BeginConnect("127.0.0.1", 10810, null, null);
+                iar = tcp.BeginConnect("127.0.0.1", 10810, null, null);
                 if (iar.AsyncWaitHandle.WaitOne(200))
                 {
                     tcp.EndConnect(iar);
@@ -72,6 +78,7 @@ namespace UnityMeshServiceHost
             catch { }
             finally
             {
+                if (iar != null) { try { iar.AsyncWaitHandle.Close(); } catch { } }
                 if (tcp != null) { try { tcp.Close(); } catch { } }
             }
             return false;
@@ -112,6 +119,8 @@ namespace UnityMeshServiceHost
                         continue;
                     }
 
+                    int pid = -1;
+                    try { pid = p.Id; } catch { }
                     lock (_procLock)
                     {
                         if (_stopping)
@@ -122,23 +131,33 @@ namespace UnityMeshServiceHost
                         }
                         _child = p;
                     }
-                    WriteSvcLog("Launched run-vpn.ps1 PID=" + p.Id);
+                    WriteSvcLog("Launched run-vpn.ps1 PID=" + pid);
 
-                    while (!_stopping && !p.HasExited)
+                    try
                     {
-                        p.WaitForExit(500);
+                        while (!_stopping && !p.HasExited)
+                        {
+                            p.WaitForExit(500);
+                        }
                     }
+                    catch (ObjectDisposedException) { }
+                    catch (InvalidOperationException) { }
 
-                    int code = -1;
-                    try { if (p.HasExited) code = p.ExitCode; } catch { }
+                    bool ownedBySupervisor = false;
                     lock (_procLock)
                     {
-                        if (object.ReferenceEquals(_child, p)) _child = null;
+                        if (!_stopping && object.ReferenceEquals(_child, p))
+                        {
+                            _child = null;
+                            ownedBySupervisor = true;
+                        }
                     }
-                    try { p.Dispose(); } catch { }
 
-                    if (!_stopping)
+                    if (ownedBySupervisor)
                     {
+                        int code = -1;
+                        try { if (p.HasExited) code = p.ExitCode; } catch { }
+                        try { p.Dispose(); } catch { }
                         WriteSvcLog("Daemon exited unexpectedly (code=" + code + "), restarting in 3s...");
                         for (int i = 0; i < 6 && !_stopping; i++) Thread.Sleep(500);
                     }
@@ -154,6 +173,7 @@ namespace UnityMeshServiceHost
 
         private void StopDaemonCleanly()
         {
+            if (Interlocked.Exchange(ref _stopInitiated, 1) != 0) return;
             _stopping = true;
             WriteSvcLog("Stopping daemon cleanly...");
 
@@ -176,7 +196,15 @@ namespace UnityMeshServiceHost
                     using (WebResponse resp = req.GetResponse()) { disableOk = true; }
                 }
             }
-            catch { }
+            catch (WebException wex)
+            {
+                try { if (wex.Response != null) wex.Response.Close(); } catch { }
+                WriteSvcLog("POST /vpn/disable failed: " + wex.Message);
+            }
+            catch (Exception ex)
+            {
+                WriteSvcLog("POST /vpn/disable error: " + ex.Message);
+            }
 
             bool forcedKill = false;
             Process p = null;
@@ -197,7 +225,6 @@ namespace UnityMeshServiceHost
                     }
                 }
                 catch { }
-                try { p.Dispose(); } catch { }
             }
 
             try
@@ -205,6 +232,11 @@ namespace UnityMeshServiceHost
                 if (_worker != null && _worker.IsAlive) _worker.Join(5000);
             }
             catch { }
+
+            if (p != null)
+            {
+                try { p.Dispose(); } catch { }
+            }
 
             string binPrefix = (BaseDir + @"\bin\").ToLowerInvariant();
             foreach (string procName in new string[] { "xray", "sing-box" })
@@ -301,6 +333,7 @@ namespace UnityMeshServiceHost
         protected override void OnStart(string[] args)
         {
             _stopping = false;
+            Interlocked.Exchange(ref _stopInitiated, 0);
             _worker = new Thread(new ThreadStart(SupervisorLoop));
             _worker.IsBackground = true;
             _worker.Start();
@@ -308,13 +341,13 @@ namespace UnityMeshServiceHost
 
         protected override void OnStop()
         {
-            try { RequestAdditionalTime(15000); } catch { }
+            try { RequestAdditionalTime(30000); } catch { }
             StopDaemonCleanly();
         }
 
         protected override void OnShutdown()
         {
-            try { RequestAdditionalTime(15000); } catch { }
+            try { RequestAdditionalTime(30000); } catch { }
             StopDaemonCleanly();
         }
 

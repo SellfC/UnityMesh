@@ -3581,7 +3581,7 @@ namespace UnityMeshVPNApp
         private string _lastTrayMode = "";
         private string _lastTrayTooltip = "";
         private string _lastAppsSig = "";
-        private static string _cachedToken = "";
+        private static volatile string _cachedToken = "";
         private DaemonStatus _lastStatus;
         private int _diagSeq;
         private long _lastUpdaterLaunchTicks;
@@ -4331,6 +4331,11 @@ namespace UnityMeshVPNApp
                     return sr.ReadToEnd();
                 }
             }
+            catch (WebException wex)
+            {
+                try { if (wex.Response != null) wex.Response.Close(); } catch { }
+                return "";
+            }
             catch
             {
                 return "";
@@ -4818,9 +4823,10 @@ namespace UnityMeshVPNApp
                    _mapConnectingPulseActive || _powerOrbitActive || (_powerOrbitOpacity > 0.005) ||
                    _powerPulseActive || _powerDetentActive ||
                    _tabSlideActive || _tabPillSpringActive || _tabTextBlendActive ||
-                   _popoverAnimActive || _popoverHoverPillSpringActive ||
-                   (_popoverHoverPillVisible && _popoverPillOpacity < 0.99) ||
-                   (!_popoverHoverPillVisible && _popoverPillOpacity > 0.01) ||
+                   _popoverAnimActive ||
+                   (_popoverVisible && (_popoverHoverPillSpringActive ||
+                    (_popoverHoverPillVisible && _popoverPillOpacity < 0.99) ||
+                    (!_popoverHoverPillVisible && _popoverPillOpacity > 0.01))) ||
                    _updateProgAnimActive;
         }
 
@@ -5589,6 +5595,10 @@ namespace UnityMeshVPNApp
                     {
                         _popoverLayer.Visibility = Visibility.Collapsed;
                         _popoverVisible = false;
+                        _popoverHoverPillSpringActive = false;
+                        _popoverHoverPillVisible = false;
+                        _popoverPillOpacity = 0.0;
+                        if (_popoverHoverPill != null) _popoverHoverPill.Opacity = 0.0;
                         if (_popoverItemsHost != null) _popoverItemsHost.Children.Clear();
                     }
                 }
@@ -8495,10 +8505,12 @@ namespace UnityMeshVPNApp
                 _popoverHoverPillSpringActive = false;
                 _popoverHoverPillVisible = false;
                 _popoverPillOpacity = 0.0;
+                if (_popoverHoverPill != null) _popoverHoverPill.Opacity = 0.0;
                 _popoverVisible = false;
                 ClearPanelGpuCache(_popoverCard);
                 _popoverLayer.Visibility = Visibility.Collapsed;
                 if (_popoverItemsHost != null) _popoverItemsHost.Children.Clear();
+                if (!AnyVisualAnimRunning()) HookMapRendering(false);
                 return;
             }
             if (_popoverAnimActive && !_popoverAnimatingOpen) return;
@@ -8684,7 +8696,7 @@ namespace UnityMeshVPNApp
 
         private void OpenChannelPopover(UIElement anchor)
         {
-            if (_popoverItemsHost == null) return;
+            if (_popoverItemsHost == null || _lastStatus == null) return;
             if (_popoverVisible)
             {
                 ClosePopover(false);
@@ -9693,7 +9705,12 @@ namespace UnityMeshVPNApp
                 {
                     string userJs = System.IO.Path.Combine(dir, "user.js");
                     string existing = File.Exists(userJs) ? File.ReadAllText(userJs, utf8) : "";
-                    string cleaned = Regex.Replace(existing, @"(?s)\r?\n?// --- UnityMeshVPN Start ---.*?// --- UnityMeshVPN End ---\r?\n?", "");
+                    string cleaned = Regex.Replace(existing, @"(?s)(\r?\n)?// --- UnityMeshVPN Start ---.*?// --- UnityMeshVPN End ---(\r?\n)?", delegate(Match m)
+                    {
+                        if (m.Groups[1].Success && m.Groups[2].Success) return m.Groups[1].Value;
+                        if (!m.Groups[1].Success && m.Groups[2].Success && m.Index > 0 && (m.Index + m.Length) < existing.Length) return m.Groups[2].Value;
+                        return "";
+                    });
                     if (enable && socksPort > 0)
                     {
                         StringBuilder block = new StringBuilder();
@@ -10490,6 +10507,11 @@ namespace UnityMeshVPNApp
                     upBytes = up;
                     return true;
                 }
+            }
+            catch (WebException wex)
+            {
+                try { if (wex.Response != null) wex.Response.Close(); } catch { }
+                return false;
             }
             catch { return false; }
         }
@@ -11376,7 +11398,7 @@ namespace UnityMeshVPNApp
             bool showRoute = (path == "/vpn/on" || path == "/vpn/reconnect")
                 ? true
                 : ((path == "/vpn/off") ? false : (_lastStatus != null && _lastStatus.VpnEnabled));
-            bool isServerSwitchAction = ((path == "/config/profile" || path == "/vpn/reconnect") && _lastStatus != null && _lastStatus.VpnEnabled && IsWindowActivelyShown());
+            bool isServerSwitchAction = ((path == "/config/profile" || path == "/config/reselect" || path == "/vpn/reconnect") && _lastStatus != null && _lastStatus.VpnEnabled && IsWindowActivelyShown());
             if (isServerSwitchAction)
             {
                 _switchRequestedByAction = true;
@@ -11428,7 +11450,13 @@ namespace UnityMeshVPNApp
         {
             if (_trayChannelMenu == null) return;
             _trayChannelItems.Clear();
+            WinForms.ToolStripItem[] oldItems = new WinForms.ToolStripItem[_trayChannelMenu.DropDownItems.Count];
+            _trayChannelMenu.DropDownItems.CopyTo(oldItems, 0);
             _trayChannelMenu.DropDownItems.Clear();
+            foreach (WinForms.ToolStripItem oldIt in oldItems)
+            {
+                try { oldIt.Dispose(); } catch { }
+            }
 
             WinForms.ToolStripMenuItem autoItem = new WinForms.ToolStripMenuItem("Авто (все подписки)");
             autoItem.Click += delegate
@@ -11556,8 +11584,8 @@ namespace UnityMeshVPNApp
             sb.AppendLine("if ($svc) { if ($svc.Status -ne 'Stopped') { Stop-Service -Name 'UnityMeshVPN' -Force -ErrorAction SilentlyContinue; try { $svc.WaitForStatus('Stopped', [TimeSpan]::FromSeconds(8)) } catch {} }; & sc.exe delete UnityMeshVPN | Out-Null }");
             sb.AppendLine("$t = Get-ScheduledTask -TaskName 'UnityMeshVPN' -ErrorAction SilentlyContinue");
             sb.AppendLine("if ($t) { Stop-ScheduledTask -TaskName 'UnityMeshVPN' -ErrorAction SilentlyContinue; Unregister-ScheduledTask -TaskName 'UnityMeshVPN' -Confirm:$false -ErrorAction SilentlyContinue }");
-            sb.AppendLine("Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { $_.ExecutablePath -eq \"$base\\UnityMeshService.exe\" -or $_.ExecutablePath -eq \"$base\\bin\\xray.exe\" -or $_.ExecutablePath -eq \"$base\\bin\\sing-box.exe\" -or $_.ExecutablePath -like '*UnityMeshVPN*' -or ($_.CommandLine -and $_.CommandLine -like '*UnityMeshVPN*') } | ForEach-Object { if ($_.ProcessId -ne $PID) { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue } }");
-            sb.AppendLine("foreach ($pn in @('UnityMeshService','xray','sing-box')) { Get-Process -Name $pn -ErrorAction SilentlyContinue | Where-Object { $_.Path -and $_.Path -like '*UnityMeshVPN*' } | Stop-Process -Force -ErrorAction SilentlyContinue }");
+            sb.AppendLine("Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { $_.ExecutablePath -eq \"$base\\UnityMeshService.exe\" -or $_.ExecutablePath -eq \"$base\\UnityMeshVPN.exe\" -or $_.ExecutablePath -eq \"$base\\bin\\xray.exe\" -or $_.ExecutablePath -eq \"$base\\bin\\sing-box.exe\" -or ($_.Name -eq 'powershell.exe' -and $_.CommandLine -and ($_.CommandLine -match 'UnityMeshVPN\\\\(run-vpn|logs\\\\geodata-worker)\\.ps1')) } | ForEach-Object { if ($_.ProcessId -ne $PID) { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue } }");
+            sb.AppendLine("foreach ($pn in @('UnityMeshService','xray','sing-box')) { Get-Process -Name $pn -ErrorAction SilentlyContinue | Where-Object { $_.Path -and $_.Path -like \"$base\\*\" } | Stop-Process -Force -ErrorAction SilentlyContinue }");
             sb.AppendLine("Get-DnsClientNrptRule -ErrorAction SilentlyContinue | Where-Object { $_.Comment -eq 'UnityMeshDiscord' } | Remove-DnsClientNrptRule -Force -ErrorAction SilentlyContinue");
             sb.AppendLine("foreach ($pk in @('HKLM:\\SOFTWARE\\Policies\\Microsoft\\Edge','HKLM:\\SOFTWARE\\Policies\\Google\\Chrome','HKLM:\\SOFTWARE\\Policies\\BraveSoftware\\Brave','HKLM:\\SOFTWARE\\Policies\\Vivaldi','HKLM:\\SOFTWARE\\Policies\\Chromium')) {");
             sb.AppendLine("  $o = Get-ItemProperty -Path $pk -Name 'ProxySettings' -ErrorAction SilentlyContinue");
@@ -11714,19 +11742,43 @@ namespace UnityMeshVPNApp
                     try
                     {
                         Stopwatch sw = Stopwatch.StartNew();
-                        using (TcpClient tcp = new TcpClient())
+                        string cleanDiagHost = diagHost.Trim().Trim('[', ']');
+                        IPAddress diagIp;
+                        TcpClient tcp = null;
+                        try
                         {
-                            IAsyncResult iar = tcp.BeginConnect(diagHost, diagPort, null, null);
-                            if (iar.AsyncWaitHandle.WaitOne(5000))
+                            if (IPAddress.TryParse(cleanDiagHost, out diagIp))
                             {
-                                tcp.EndConnect(iar);
-                                sw.Stop();
-                                pingStr = sw.ElapsedMilliseconds + " мс";
+                                tcp = new TcpClient(diagIp.AddressFamily);
                             }
                             else
                             {
-                                pingStr = "таймаут";
+                                tcp = new TcpClient();
                             }
+                            IAsyncResult iar = (diagIp != null)
+                                ? tcp.BeginConnect(diagIp, diagPort, null, null)
+                                : tcp.BeginConnect(cleanDiagHost, diagPort, null, null);
+                            try
+                            {
+                                if (iar.AsyncWaitHandle.WaitOne(5000))
+                                {
+                                    tcp.EndConnect(iar);
+                                    sw.Stop();
+                                    pingStr = sw.ElapsedMilliseconds + " мс";
+                                }
+                                else
+                                {
+                                    pingStr = "таймаут";
+                                }
+                            }
+                            finally
+                            {
+                                try { if (iar != null && iar.AsyncWaitHandle != null) iar.AsyncWaitHandle.Close(); } catch { }
+                            }
+                        }
+                        finally
+                        {
+                            if (tcp != null) { try { tcp.Close(); } catch { } }
                         }
                     }
                     catch
@@ -11824,7 +11876,7 @@ namespace UnityMeshVPNApp
 
         private void LogsBtn_Click(object sender, RoutedEventArgs e)
         {
-            try { Process.Start("explorer.exe", LogsDir); } catch { }
+            try { using (Process p = Process.Start("explorer.exe", LogsDir)) { } } catch { }
         }
 
         private static void CopyTextToClipboardSafe(string text)
@@ -12062,6 +12114,7 @@ namespace UnityMeshVPNApp
                 psi.StandardOutputEncoding = Encoding.UTF8;
                 using (Process p = Process.Start(psi))
                 {
+                    if (p == null) return "ERROR||start_failed";
                     Task<string> readTask = Task.Factory.StartNew(delegate()
                     {
                         try { return p.StandardOutput.ReadToEnd(); } catch { return ""; }
@@ -12224,7 +12277,7 @@ namespace UnityMeshVPNApp
                 psiBat.FileName = updaterPath;
                 psiBat.WorkingDirectory = updaterDir;
                 psiBat.UseShellExecute = true;
-                Process.Start(psiBat);
+                using (Process pBat = Process.Start(psiBat)) { }
                 _diagText.Text = "Запущено обновление с GitHub \u2014 подтвердите UAC в открывшемся окне";
                 _diagText.Foreground = BrushFromHex("#A8C4B2");
             }
@@ -12447,6 +12500,8 @@ namespace UnityMeshVPNApp
             s = Regex.Replace(s, @"github_pat_[A-Za-z0-9_]{10,}", "<REDACTED_GH_PAT>");
             s = Regex.Replace(s, @"(?i)(Bearer\s+)[A-Za-z0-9\-._~+/]+=*", "$1<REDACTED>");
             s = Regex.Replace(s, @"(?i)(X-UnityMesh-Token:\s*)\S+", "$1<REDACTED>");
+            s = Regex.Replace(s, @"(?i)\b(?:vless|trojan|vmess|ss|hysteria2|hy2)://[^\s""'<>]+", "<REDACTED_PROXY_URI>");
+            s = Regex.Replace(s, @"(?i)(\b(?:pbk|sid|obfs-password|password)=)[^&\s""'#]+", "$1<REDACTED>");
             s = Regex.Replace(s, @"(?i)(""(?:pass|password|publicKey|shortId|id|token)""\s*:\s*"")[^""]*("")", "$1<REDACTED>$2");
             s = Regex.Replace(s, @"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b", "<REDACTED_UUID>");
             s = Regex.Replace(s, @"(?i)C:\\Users\\[^\\/\r\n]+\\", @"C:\Users\<USER>\");
@@ -12868,10 +12923,17 @@ namespace UnityMeshVPNApp
                 using (TcpClient tcp = new TcpClient())
                 {
                     IAsyncResult iar = tcp.BeginConnect("127.0.0.1", port, null, null);
-                    if (iar.AsyncWaitHandle.WaitOne(timeoutMs))
+                    try
                     {
-                        tcp.EndConnect(iar);
-                        return true;
+                        if (iar.AsyncWaitHandle.WaitOne(timeoutMs))
+                        {
+                            tcp.EndConnect(iar);
+                            return true;
+                        }
+                    }
+                    finally
+                    {
+                        try { if (iar != null && iar.AsyncWaitHandle != null) iar.AsyncWaitHandle.Close(); } catch { }
                     }
                 }
             }

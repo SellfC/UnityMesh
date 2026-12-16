@@ -112,6 +112,7 @@ $safeToken = ($ghToken -replace '[\r\n"]', '')
 
 function Test-LocalProxyListening([string]$hostIp = "127.0.0.1", [int]$port = 10813, [int]$timeoutMs = 150) {
     $tcp = $null
+    $iar = $null
     try {
         $tcp = New-Object System.Net.Sockets.TcpClient
         $iar = $tcp.BeginConnect($hostIp, $port, $null, $null)
@@ -121,6 +122,7 @@ function Test-LocalProxyListening([string]$hostIp = "127.0.0.1", [int]$port = 10
         }
     } catch {}
     finally {
+        if ($null -ne $iar -and $null -ne $iar.AsyncWaitHandle) { try { $iar.AsyncWaitHandle.Close() } catch {} }
         if ($tcp) { try { $tcp.Close() } catch {} }
     }
     return $false
@@ -181,6 +183,7 @@ function Get-DownloadRoutes {
 function Invoke-CurlFileWithWorkingDir([string]$workingDir, [string[]]$configLines, [string[]]$cliArgs, [int]$timeoutMs = 30000) {
     $cfgName = "req_" + [Guid]::NewGuid().ToString("N").Substring(0, 8) + ".cfg"
     $cfgPath = Join-Path $workingDir $cfgName
+    $p = $null
     try {
         [System.IO.File]::WriteAllLines($cfgPath, $configLines, [System.Text.Encoding]::ASCII)
         $psi = New-Object System.Diagnostics.ProcessStartInfo
@@ -192,6 +195,7 @@ function Invoke-CurlFileWithWorkingDir([string]$workingDir, [string[]]$configLin
         $psi.RedirectStandardError = $true
         $psi.CreateNoWindow = $true
         $p = [System.Diagnostics.Process]::Start($psi)
+        if ($null -eq $p) { return @{ ExitCode = 1; Error = "start_failed" } }
         $errTask = $p.StandardError.ReadToEndAsync()
         if (-not $p.WaitForExit($timeoutMs)) {
             try { $p.Kill() } catch {}
@@ -204,6 +208,7 @@ function Invoke-CurlFileWithWorkingDir([string]$workingDir, [string[]]$configLin
     } catch {
         return @{ ExitCode = 1; Error = $_.Exception.Message }
     } finally {
+        if ($null -ne $p) { try { $p.Dispose() } catch {} }
         try { if ([System.IO.File]::Exists($cfgPath)) { [System.IO.File]::Delete($cfgPath) } } catch {}
     }
 }
@@ -372,6 +377,12 @@ if ((-not $ForceUpdate) -and (-not $DryRun) -and [System.IO.File]::Exists($local
         [version]$rv = $null
         if ([version]::TryParse($lvStr, [ref]$lv) -and [version]::TryParse($rvStr, [ref]$rv)) {
             if ($lv -ge $rv) {
+                try {
+                    New-Item -ItemType Directory -Force -Path $updaterDir | Out-Null
+                    if ($selfBat -and [System.IO.File]::Exists($selfBat) -and ($selfBat -ine $updaterBat)) {
+                        [System.IO.File]::Copy($selfBat, $updaterBat, $true)
+                    }
+                } catch {}
                 Write-Host ("  У вас уже установлена актуальная версия UnityMesh VPN (v{0}). Обновление не требуется." -f $lv) -ForegroundColor Green
                 Write-Host "  (Для полной переустановки запустите с параметром --force)" -ForegroundColor DarkGray
                 Remove-DirFast $workDir
@@ -406,6 +417,7 @@ function Invoke-ZipballFallback {
         $cfgLines.Add('location')
         $cfgLines.Add('retry = 1')
         $cfgLines.Add('connect-timeout = 15')
+        $cfgLines.Add('max-time = 180')
         $cfgLines.Add('speed-limit = 16384')
         $cfgLines.Add('speed-time = 15')
         $cfgLines.Add(('header = "Authorization: Bearer ' + $safeToken + '"'))
@@ -417,6 +429,7 @@ function Invoke-ZipballFallback {
 
         $cfgName = "zip_" + [Guid]::NewGuid().ToString("N").Substring(0, 8) + ".cfg"
         $cfgPath = Join-Path $workDir $cfgName
+        $p = $null
         try {
             [System.IO.File]::WriteAllLines($cfgPath, $cfgLines.ToArray(), [System.Text.Encoding]::ASCII)
             $psi = New-Object System.Diagnostics.ProcessStartInfo
@@ -426,12 +439,16 @@ function Invoke-ZipballFallback {
             $psi.UseShellExecute = $false
             $psi.CreateNoWindow = $false
             $p = [System.Diagnostics.Process]::Start($psi)
-            $p.WaitForExit()
-            if ($p.ExitCode -eq 0 -and [System.IO.File]::Exists($zipPath)) {
-                $ok = $true
-                break
+            if ($null -ne $p) {
+                if (-not $p.WaitForExit(190000)) {
+                    try { $p.Kill() } catch {}
+                } elseif ($p.ExitCode -eq 0 -and [System.IO.File]::Exists($zipPath)) {
+                    $ok = $true
+                    break
+                }
             }
         } finally {
+            if ($null -ne $p) { try { $p.Dispose() } catch {} }
             try { if ([System.IO.File]::Exists($cfgPath)) { [System.IO.File]::Delete($cfgPath) } } catch {}
         }
     }
@@ -643,42 +660,49 @@ if ($treeBlobs -and $parallelOk) {
 
             $cfgName = "par_" + [Guid]::NewGuid().ToString("N").Substring(0, 8) + ".cfg"
             $cfgPath = Join-Path $dlDir $cfgName
-            [System.IO.File]::WriteAllLines($cfgPath, $cfgLines.ToArray(), [System.Text.Encoding]::ASCII)
+            $p = $null
+            try {
+                [System.IO.File]::WriteAllLines($cfgPath, $cfgLines.ToArray(), [System.Text.Encoding]::ASCII)
 
-            $cliArgs = @()
-            if ($route.Extra -contains "-4") { $cliArgs += "-4" }
-            $cliArgs += @("--parallel", "--parallel-max", "8", "-K", $cfgName)
-            $psi = New-Object System.Diagnostics.ProcessStartInfo
-            $psi.FileName = "curl.exe"
-            $psi.Arguments = ($cliArgs -join " ")
-            $psi.WorkingDirectory = $dlDir
-            $psi.UseShellExecute = $false
-            $psi.RedirectStandardError = $true
-            $psi.CreateNoWindow = $true
-            $p = [System.Diagnostics.Process]::Start($psi)
-            $errTask = $p.StandardError.ReadToEndAsync()
-            $parDeadline = (Get-Date).AddSeconds(300)
+                $cliArgs = @()
+                if ($route.Extra -contains "-4") { $cliArgs += "-4" }
+                $cliArgs += @("--parallel", "--parallel-max", "8", "-K", $cfgName)
+                $psi = New-Object System.Diagnostics.ProcessStartInfo
+                $psi.FileName = "curl.exe"
+                $psi.Arguments = ($cliArgs -join " ")
+                $psi.WorkingDirectory = $dlDir
+                $psi.UseShellExecute = $false
+                $psi.RedirectStandardError = $true
+                $psi.CreateNoWindow = $true
+                $p = [System.Diagnostics.Process]::Start($psi)
+                if ($null -ne $p) {
+                    $errTask = $p.StandardError.ReadToEndAsync()
+                    $parDeadline = (Get-Date).AddSeconds(300)
 
-            while (-not $p.HasExited) {
-                if ((Get-Date) -ge $parDeadline) {
-                    try { $p.Kill() } catch {}
-                    break
-                }
-                [long]$curActive = 0
-                foreach ($pj in $pending) {
-                    if ([System.IO.File]::Exists($pj.PartPath)) {
-                        try { $curActive += (New-Object System.IO.FileInfo($pj.PartPath)).Length } catch {}
+                    while (-not $p.HasExited) {
+                        if ((Get-Date) -ge $parDeadline) {
+                            try { $p.Kill() } catch {}
+                            break
+                        }
+                        [long]$curActive = 0
+                        foreach ($pj in $pending) {
+                            if ([System.IO.File]::Exists($pj.PartPath)) {
+                                try { $curActive += (New-Object System.IO.FileInfo($pj.PartPath)).Length } catch {}
+                            }
+                        }
+                        [long]$curTotal = [Math]::Min($dlFileBytes, ($completedBytesFixed + $curActive))
+                        $sec = [Math]::Max(0.2, $swDl.Elapsed.TotalSeconds)
+                        $mbps = ($curTotal / 1MB) / $sec
+                        $pct = if ($dlFileBytes -gt 0) { [int][Math]::Min(100, ($curTotal * 100.0 / $dlFileBytes)) } else { 100 }
+                        Write-Host -NoNewline ("`r  Загрузка: {0:F1} / {1:F1} МБ ({2}%) • {3:F1} МБ/с   " -f ($curTotal / 1MB), ($dlFileBytes / 1MB), $pct, $mbps)
+                        Start-Sleep -Milliseconds 250
                     }
+                    try { $null = $errTask.Wait(2000) } catch {}
                 }
-                [long]$curTotal = [Math]::Min($dlFileBytes, ($completedBytesFixed + $curActive))
-                $sec = [Math]::Max(0.2, $swDl.Elapsed.TotalSeconds)
-                $mbps = ($curTotal / 1MB) / $sec
-                $pct = if ($dlFileBytes -gt 0) { [int][Math]::Min(100, ($curTotal * 100.0 / $dlFileBytes)) } else { 100 }
-                Write-Host -NoNewline ("`r  Загрузка: {0:F1} / {1:F1} МБ ({2}%) • {3:F1} МБ/с   " -f ($curTotal / 1MB), ($dlFileBytes / 1MB), $pct, $mbps)
-                Start-Sleep -Milliseconds 250
+            } finally {
+                if ($null -ne $p) { try { $p.Dispose() } catch {} }
+                try { if ([System.IO.File]::Exists($cfgPath)) { [System.IO.File]::Delete($cfgPath) } } catch {}
             }
-            try { $null = $errTask.Wait(2000) } catch {}
-            try { if ([System.IO.File]::Exists($cfgPath)) { [System.IO.File]::Delete($cfgPath) } } catch {}
 
             foreach ($pj in $pending) {
                 if ([System.IO.File]::Exists($pj.PartPath)) {
@@ -791,12 +815,15 @@ Write-Host ""
 Write-Host "[4/5] Запрос прав администратора UAC, установка службы и запуск..." -ForegroundColor Cyan
 $admScript = Join-Path $stageDir "install-laptop-admin.ps1"
 $uacExit = 1
+$pAdm = $null
 try {
     $pAdm = Start-Process -FilePath "powershell.exe" -Verb RunAs -Wait -PassThru -ArgumentList ('-NoProfile -ExecutionPolicy Bypass -File "' + $admScript + '"')
-    $uacExit = $pAdm.ExitCode
+    if ($null -ne $pAdm) { $uacExit = $pAdm.ExitCode }
 } catch {
     Write-Host ("[ОШИБКА] Не удалось запросить права администратора: " + $_.Exception.Message) -ForegroundColor Red
     $uacExit = 1
+} finally {
+    if ($null -ne $pAdm) { try { $pAdm.Dispose() } catch {} }
 }
 
 if ($uacExit -ne 0) {

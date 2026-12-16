@@ -93,6 +93,7 @@ function Compare-AppVersions([string]$localVer, [string]$remoteVer) {
 
 function Test-LocalProxyListening([string]$hostIp = "127.0.0.1", [int]$port = 10813, [int]$timeoutMs = 150) {
     $tcp = $null
+    $iar = $null
     try {
         $tcp = New-Object System.Net.Sockets.TcpClient
         $iar = $tcp.BeginConnect($hostIp, $port, $null, $null)
@@ -102,6 +103,7 @@ function Test-LocalProxyListening([string]$hostIp = "127.0.0.1", [int]$port = 10
         }
     } catch {}
     finally {
+        if ($null -ne $iar -and $null -ne $iar.AsyncWaitHandle) { try { $iar.AsyncWaitHandle.Close() } catch {} }
         if ($tcp) {
             try { $tcp.Close() } catch {}
         }
@@ -141,7 +143,7 @@ function Test-CurlParallelSupport {
 function New-CurlAuthConfigFile([string]$token) {
     New-Item -ItemType Directory -Force -Path $workDir | Out-Null
     $cfgPath = Join-Path $workDir ("curl_auth_" + [Guid]::NewGuid().ToString("N") + ".cfg")
-    $safeTok = ($token -replace '[\r\n"]', '')
+    $safeTok = ($token -replace '[\r\n"\\]', '')
     [System.IO.File]::WriteAllText($cfgPath, ("header = `"Authorization: Bearer " + $safeTok + "`"`r`n"), (New-Object System.Text.UTF8Encoding($false)))
     return $cfgPath
 }
@@ -277,7 +279,7 @@ function Download-GitBlobsBatch([array]$items, [string]$token, [string]$rawRef =
     New-Item -ItemType Directory -Force -Path $dlDir | Out-Null
 
     $routes = @(Get-CurlProxyOrder)
-    $safeTok = ($token -replace '[\r\n"]', '')
+    $safeTok = ($token -replace '[\r\n"\\]', '')
     $parallelArgs = if (Test-CurlParallelSupport) { @("--parallel", "--parallel-max", "6") } else { @() }
     $sourceModes = @("raw", "blob")
 
@@ -301,9 +303,13 @@ function Download-GitBlobsBatch([array]$items, [string]$token, [string]$rawRef =
                     $cfgLines.Add('location')
                     $cfgLines.Add('retry = 1')
                     $cfgLines.Add('connect-timeout = 12')
+                    $cfgLines.Add('max-time = 90')
                     if ($i -lt ($routes.Count - 1) -or $mode -eq "raw") {
                         $cfgLines.Add('speed-limit = 16384')
                         $cfgLines.Add('speed-time = 15')
+                    } else {
+                        $cfgLines.Add('speed-limit = 4096')
+                        $cfgLines.Add('speed-time = 25')
                     }
                     $cfgLines.Add(('header = "Authorization: Bearer ' + $safeTok + '"'))
                     $cfgLines.Add('header = "User-Agent: UnityMeshVPN-Updater"')
@@ -329,44 +335,51 @@ function Download-GitBlobsBatch([array]$items, [string]$token, [string]$rawRef =
                 $psi.UseShellExecute = $false
                 $psi.RedirectStandardError = $true
                 $psi.CreateNoWindow = $true
-                $p = [System.Diagnostics.Process]::Start($psi)
-                $errTask = $p.StandardError.ReadToEndAsync()
-                $totalExpected = $expectedBytes
-                if ($totalExpected -le 0) {
-                    foreach ($pm in $partMap) {
-                        try { $totalExpected += [long]$pm.Item.Size } catch {}
-                    }
-                }
-                $lastPctSent = -1
-                while (-not $p.WaitForExit(140)) {
-                    if ($totalExpected -gt 0) {
-                        [long]$curBytes = 0
+                $p = $null
+                $allOk = $false
+                try {
+                    $p = [System.Diagnostics.Process]::Start($psi)
+                    if ($null -eq $p) { continue }
+                    $errTask = $p.StandardError.ReadToEndAsync()
+                    $totalExpected = $expectedBytes
+                    if ($totalExpected -le 0) {
                         foreach ($pm in $partMap) {
-                            try {
-                                if ([System.IO.File]::Exists($pm.PartPath)) {
-                                    $curBytes += (New-Object System.IO.FileInfo($pm.PartPath)).Length
-                                }
-                            } catch {}
+                            try { $totalExpected += [long]$pm.Item.Size } catch {}
                         }
-                        if ($curBytes -gt 0) {
-                            $frac = [Math]::Min(1.0, ([double]$curBytes) / ([double]$totalExpected))
-                            $pctNow = 40 + [int][Math]::Round($frac * 38.0)
-                            if ($pctNow -gt $lastPctSent) {
-                                $lastPctSent = $pctNow
-                                $curKb = [Math]::Max(1, [int][Math]::Floor($curBytes / 1024.0))
-                                $totKb = [Math]::Max(1, [int][Math]::Ceiling($totalExpected / 1024.0))
-                                if ($curKb -gt $totKb) { $curKb = $totKb }
-                                Write-UpdProgress $pctNow ("Загрузка обновления (" + $curKb + " / " + $totKb + " КБ)...")
+                    }
+                    $lastPctSent = -1
+                    while (-not $p.WaitForExit(140)) {
+                        if ($totalExpected -gt 0) {
+                            [long]$curBytes = 0
+                            foreach ($pm in $partMap) {
+                                try {
+                                    if ([System.IO.File]::Exists($pm.PartPath)) {
+                                        $curBytes += (New-Object System.IO.FileInfo($pm.PartPath)).Length
+                                    }
+                                } catch {}
+                            }
+                            if ($curBytes -gt 0) {
+                                $frac = [Math]::Min(1.0, ([double]$curBytes) / ([double]$totalExpected))
+                                $pctNow = 40 + [int][Math]::Round($frac * 38.0)
+                                if ($pctNow -gt $lastPctSent) {
+                                    $lastPctSent = $pctNow
+                                    $curKb = [Math]::Max(1, [int][Math]::Floor($curBytes / 1024.0))
+                                    $totKb = [Math]::Max(1, [int][Math]::Ceiling($totalExpected / 1024.0))
+                                    if ($curKb -gt $totKb) { $curKb = $totKb }
+                                    Write-UpdProgress $pctNow ("Загрузка обновления (" + $curKb + " / " + $totKb + " КБ)...")
+                                }
                             }
                         }
                     }
+                    try { $null = $errTask.GetAwaiter().GetResult() } catch {}
+                    $allOk = ($p.ExitCode -eq 0)
+                } finally {
+                    if ($null -ne $p) { try { $p.Dispose() } catch {} }
+                    try { if ([System.IO.File]::Exists($cfgPath)) { [System.IO.File]::Delete($cfgPath) } } catch {}
                 }
-                try { $null = $errTask.GetAwaiter().GetResult() } catch {}
-                try { if ([System.IO.File]::Exists($cfgPath)) { [System.IO.File]::Delete($cfgPath) } } catch {}
 
                 Write-UpdProgress 82 "Проверка целостности файлов..."
 
-                $allOk = ($p.ExitCode -eq 0)
                 if ($allOk) {
                     foreach ($pm in $partMap) {
                         if ((Get-GitBlobSha $pm.PartPath) -ne $pm.Item.Sha) {
@@ -595,7 +608,8 @@ function Sync-VersionedAppIconShortcuts([string]$basePath) {
             }
         }
         try {
-            foreach ($c in $changed) {
+            $orderedChanged = @($changed | Where-Object { $_.Path -ne "payload/version.txt" }) + @($changed | Where-Object { $_.Path -eq "payload/version.txt" })
+            foreach ($c in $orderedChanged) {
                 $src = Join-Path $stagePayload $c.Rel
                 $dst = Join-Path $baseDir $c.Rel
                 $dstDir = Split-Path -Parent $dst
@@ -667,8 +681,12 @@ function Sync-VersionedAppIconShortcuts([string]$basePath) {
             if ($Silent) { $spArgs["WindowStyle"] = "Hidden" }
             $p = Start-Process @spArgs
             if ($p) {
-                $p.WaitForExit()
-                $uacExit = $p.ExitCode
+                try {
+                    $p.WaitForExit()
+                    $uacExit = $p.ExitCode
+                } finally {
+                    try { $p.Dispose() } catch {}
+                }
             }
         } catch {
             Write-Host "[ОШИБКА] Не удалось запросить права администратора: $_" -ForegroundColor Red
@@ -823,11 +841,13 @@ try {
         } else {
             Write-Host ("Маршрут загрузки: " + $route.Label) -ForegroundColor DarkGray
         }
-        $speedArgs = @()
-        if ($i -lt ($routes.Count - 1)) {
-            $speedArgs = @("--speed-limit", "65536", "--speed-time", "15")
+        $speedArgs = if ($i -lt ($routes.Count - 1)) {
+            @("--speed-limit", "65536", "--speed-time", "15")
+        } else {
+            @("--speed-limit", "8192", "--speed-time", "25")
         }
-        $curlDlArgs = @("-fL", "--retry", "2", "--connect-timeout", "15", "-K", $authCfgZip) + $speedArgs + $route.Args + @(
+        $curlFlags = if ($Silent) { "-fsSL" } else { "-fL" }
+        $curlDlArgs = @($curlFlags, "--retry", "2", "--connect-timeout", "15", "--max-time", "180", "-K", $authCfgZip) + $speedArgs + $route.Args + @(
             "-H", "Accept: application/vnd.github+json",
             "-H", "User-Agent: UnityMeshVPN-Updater",
             $apiUrl,
@@ -882,6 +902,7 @@ try {
     }
     Get-ChildItem -LiteralPath $stageDir -Recurse -File -ErrorAction SilentlyContinue | Unblock-File -ErrorAction SilentlyContinue
 } catch {
+    Write-UpdError "Ошибка распаковки архива обновления"
     Write-Host "[ОШИБКА] Ошибка распаковки: $_" -ForegroundColor Red
     Remove-Item -LiteralPath $workDir -Recurse -Force -ErrorAction SilentlyContinue
     Wait-BeforeExit -RequireKey
@@ -899,8 +920,12 @@ try {
     if ($Silent) { $spArgs["WindowStyle"] = "Hidden" }
     $p = Start-Process @spArgs
     if ($p) {
-        $p.WaitForExit()
-        $uacExit = $p.ExitCode
+        try {
+            $p.WaitForExit()
+            $uacExit = $p.ExitCode
+        } finally {
+            try { $p.Dispose() } catch {}
+        }
     }
 } catch {
     Write-Host "[ОШИБКА] Не удалось запросить права администратора: $_" -ForegroundColor Red

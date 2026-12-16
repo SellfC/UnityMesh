@@ -14,6 +14,7 @@ function Write-InstallLog([string]$msg) {
 
 function Test-LocalPort([int]$port) {
     $tcp = $null
+    $iar = $null
     try {
         $tcp = New-Object System.Net.Sockets.TcpClient
         $iar = $tcp.BeginConnect("127.0.0.1", $port, $null, $null)
@@ -23,6 +24,7 @@ function Test-LocalPort([int]$port) {
         }
     } catch {
     } finally {
+        if ($null -ne $iar -and $null -ne $iar.AsyncWaitHandle) { try { $iar.AsyncWaitHandle.Close() } catch {} }
         if ($null -ne $tcp) { try { $tcp.Close() } catch {} }
     }
     return $false
@@ -103,15 +105,22 @@ Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { $ha
 }
 
 # 2. Harden installation folder & ensure auth.token, ui-settings.json, state.json ACLs (universal SIDs)
-& icacls.exe $base /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)(F)" /grant:r "*S-1-5-32-544:(OI)(CI)(F)" /grant:r "*S-1-5-32-545:(OI)(CI)(RX)" | Out-Null
+function Invoke-IcaclsChecked([string]$targetPath, [string[]]$icaclsArgs) {
+    & icacls.exe $targetPath @icaclsArgs | Out-Null
+    if ($LASTEXITCODE -ne 0) {
+        Write-InstallLog "WARNING: icacls.exe failed (exit=$LASTEXITCODE) on $targetPath"
+    }
+}
+
+Invoke-IcaclsChecked $base @("/inheritance:r", "/grant:r", "*S-1-5-18:(OI)(CI)(F)", "/grant:r", "*S-1-5-32-544:(OI)(CI)(F)", "/grant:r", "*S-1-5-32-545:(OI)(CI)(RX)")
 foreach ($subDir in @("$base\bin", "$base\logs", "$base\src")) {
     if (Test-Path -LiteralPath $subDir) {
-        & icacls.exe $subDir /reset /T /C | Out-Null
+        Invoke-IcaclsChecked $subDir @("/reset", "/T", "/C")
     }
 }
 foreach ($sysFile in @("$base\UnityMeshService.exe", "$base\run-vpn.ps1", "$base\install-admin.ps1", "$base\uninstall-admin.ps1", "$base\install-admin.cmd", "$base\Uninstall-UnityMeshVPN.cmd")) {
     if (Test-Path -LiteralPath $sysFile) {
-        & icacls.exe $sysFile /reset /C | Out-Null
+        Invoke-IcaclsChecked $sysFile @("/reset", "/C")
     }
 }
 foreach ($staleFile in @("$base\xray.json", "$base\xray-ai.runtime.json", "$base\logs\xray-ai.log", "$base\logs\xray-ai.err.log")) {
@@ -121,8 +130,11 @@ foreach ($staleFile in @("$base\xray.json", "$base\xray-ai.runtime.json", "$base
 }
 foreach ($secFile in @("$base\xray-direct.json", "$base\xray.runtime.json", "$base\xray.rules.json", "$base\sing-box.json", "$base\sing-box.runtime.json", "$base\subscriptions.json", "$base\hy2-relay.json")) {
     if (Test-Path -LiteralPath $secFile) {
-        & icacls.exe $secFile /inheritance:r /grant:r "*S-1-5-18:(F)" /grant:r "*S-1-5-32-544:(F)" | Out-Null
+        Invoke-IcaclsChecked $secFile @("/inheritance:r", "/grant:r", "*S-1-5-18:(F)", "/grant:r", "*S-1-5-32-544:(F)")
     }
+}
+if (Test-Path -LiteralPath "$base\probe") {
+    Invoke-IcaclsChecked "$base\probe" @("/inheritance:r", "/grant:r", "*S-1-5-18:(OI)(CI)(F)", "/grant:r", "*S-1-5-32-544:(OI)(CI)(F)")
 }
 
 try {
@@ -136,13 +148,14 @@ try {
     }
     $cfgShasPath = "$base\config-shas.json"
     [System.IO.File]::WriteAllText($cfgShasPath, ($cfgShas | ConvertTo-Json -Compress), $utf8NoBom)
-    & icacls.exe $cfgShasPath /inheritance:r /grant:r "*S-1-5-18:(F)" /grant:r "*S-1-5-32-544:(F)" /grant:r "*S-1-5-32-545:(R)" | Out-Null
+    Invoke-IcaclsChecked $cfgShasPath @("/inheritance:r", "/grant:r", "*S-1-5-18:(F)", "/grant:r", "*S-1-5-32-544:(F)", "/grant:r", "*S-1-5-32-545:(R)")
 } catch {
     Write-InstallLog "WARNING: Failed writing config-shas.json: $_"
 }
 
 $tokenPath = "$base\auth.token"
-$existingTok = if (Test-Path -LiteralPath $tokenPath) { (Get-Content -LiteralPath $tokenPath -Raw -ErrorAction SilentlyContinue).Trim() } else { "" }
+$rawTok = if (Test-Path -LiteralPath $tokenPath) { [string](Get-Content -LiteralPath $tokenPath -Raw -ErrorAction SilentlyContinue) } else { "" }
+$existingTok = $rawTok.Trim()
 if ([string]::IsNullOrWhiteSpace($existingTok)) {
     $rng = New-Object System.Security.Cryptography.RNGCryptoServiceProvider
     $bytes = New-Object byte[] 32
@@ -154,7 +167,7 @@ if ([string]::IsNullOrWhiteSpace($existingTok)) {
 } else {
     Write-InstallLog "Preserved existing auth.token."
 }
-& icacls.exe $tokenPath /inheritance:r /grant:r "*S-1-5-18:(F)" /grant:r "*S-1-5-32-544:(F)" /grant:r "*S-1-5-32-545:(R)" | Out-Null
+Invoke-IcaclsChecked $tokenPath @("/inheritance:r", "/grant:r", "*S-1-5-18:(F)", "/grant:r", "*S-1-5-32-544:(F)", "/grant:r", "*S-1-5-32-545:(R)")
 Write-InstallLog "Applied hardened ACLs to install folder, configs, and auth.token."
 
 $uiSettingsPath = "$base\ui-settings.json"
@@ -168,7 +181,7 @@ if (-not (Test-Path -LiteralPath $statePath)) {
 }
 foreach ($userWritable in @($statePath, $uiSettingsPath, "$base\UnityMeshVPN.exe", "$base\update-from-github.ps1", "$base\version.txt", "$base\app.ico")) {
     if (Test-Path -LiteralPath $userWritable) {
-        & icacls.exe $userWritable /inheritance:r /grant:r "*S-1-5-18:(F)" /grant:r "*S-1-5-32-544:(F)" /grant:r "*S-1-5-32-545:(M)" | Out-Null
+        Invoke-IcaclsChecked $userWritable @("/inheritance:r", "/grant:r", "*S-1-5-18:(F)", "/grant:r", "*S-1-5-32-544:(F)", "/grant:r", "*S-1-5-32-545:(M)")
     }
 }
 
@@ -216,10 +229,11 @@ $usedWinService = $false
 
 if (Test-Path -LiteralPath $svcExe -PathType Leaf) {
     $existingSvc = Get-Service -Name $svcName -ErrorAction SilentlyContinue
+    $svcBinPath = '\"' + $svcExe + '\"'
     if ($existingSvc) {
-        & sc.exe config $svcName binPath= $svcExe start= auto obj= LocalSystem DisplayName= "UnityMesh VPN Service" | Out-Null
+        & sc.exe config $svcName binPath= $svcBinPath start= auto obj= LocalSystem DisplayName= "UnityMesh VPN Service" | Out-Null
     } else {
-        & sc.exe create $svcName binPath= $svcExe start= auto obj= LocalSystem DisplayName= "UnityMesh VPN Service" | Out-Null
+        & sc.exe create $svcName binPath= $svcBinPath start= auto obj= LocalSystem DisplayName= "UnityMesh VPN Service" | Out-Null
     }
     if ($LASTEXITCODE -eq 0) {
         & sc.exe description $svcName "UnityMesh VPN background controller (auto-starts reliably on boot regardless of Windows Energy Saver)" | Out-Null
@@ -256,7 +270,9 @@ if (-not $usedWinService) {
 # Register Windows Apps & Features uninstaller entry
 try {
     $uninstKey = "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\UnityMeshVPN"
-    $verStr = if (Test-Path -LiteralPath "$base\version.txt") { (Get-Content -LiteralPath "$base\version.txt" -Raw -ErrorAction SilentlyContinue).Trim() } else { "1.8.4" }
+    $rawVer = if (Test-Path -LiteralPath "$base\version.txt") { [string](Get-Content -LiteralPath "$base\version.txt" -Raw -ErrorAction SilentlyContinue) } else { "" }
+    $verStr = $rawVer.Trim()
+    if ([string]::IsNullOrWhiteSpace($verStr)) { $verStr = "3.18.1" }
     $uninstCmd = "`"$base\UnityMeshVPN.exe`" --uninstall"
     if (-not (Test-Path -LiteralPath "$base\UnityMeshVPN.exe") -and (Test-Path -LiteralPath "$base\Uninstall-UnityMeshVPN.cmd")) {
         $uninstCmd = "cmd.exe /c `"$base\Uninstall-UnityMeshVPN.cmd`""
@@ -337,6 +353,8 @@ if (-not $daemonSpawned) {
 Write-InstallLog "Waiting up to 45s for 127.0.0.1:10810 and VPN readiness..."
 
 function Get-DaemonLiveStatus([string]$tok) {
+    $resp = $null
+    $sr = $null
     try {
         if ([string]::IsNullOrWhiteSpace($tok)) { return $null }
         $req = [System.Net.HttpWebRequest]::Create("http://127.0.0.1:10810/status")
@@ -346,16 +364,21 @@ function Get-DaemonLiveStatus([string]$tok) {
         $req.ReadWriteTimeout = 1500
         $req.Headers["x-unitymesh-token"] = $tok
         $resp = $req.GetResponse()
-        try {
-            $sr = New-Object System.IO.StreamReader($resp.GetResponseStream(), [System.Text.Encoding]::UTF8)
-            $json = $sr.ReadToEnd()
-            if (-not [string]::IsNullOrWhiteSpace($json)) {
-                return ($json | ConvertFrom-Json)
-            }
-        } finally {
-            try { $resp.Close() } catch {}
+        $sr = New-Object System.IO.StreamReader($resp.GetResponseStream(), [System.Text.Encoding]::UTF8)
+        $json = $sr.ReadToEnd()
+        if (-not [string]::IsNullOrWhiteSpace($json)) {
+            return ($json | ConvertFrom-Json)
         }
-    } catch {}
+    } catch {
+        try {
+            $ex = $_.Exception
+            if ($null -ne $ex -and $ex -is [System.Net.WebException] -and $null -ne $ex.Response) { $ex.Response.Close() }
+            elseif ($null -ne $ex -and $null -ne $ex.InnerException -and $ex.InnerException -is [System.Net.WebException] -and $null -ne $ex.InnerException.Response) { $ex.InnerException.Response.Close() }
+        } catch {}
+    } finally {
+        if ($null -ne $sr) { try { $sr.Dispose() } catch {} }
+        if ($null -ne $resp) { try { $resp.Close() } catch {} }
+    }
     return $null
 }
 
@@ -363,7 +386,8 @@ $ready = $false
 $socksOk = $false
 $apiOk = $false
 $tunOk = $true
-$tokVal = if (Test-Path -LiteralPath $tokenPath) { (Get-Content -LiteralPath $tokenPath -Raw -ErrorAction SilentlyContinue).Trim() } else { "" }
+$rawTokVal = if (Test-Path -LiteralPath $tokenPath) { [string](Get-Content -LiteralPath $tokenPath -Raw -ErrorAction SilentlyContinue) } else { "" }
+$tokVal = $rawTokVal.Trim()
 $deadline = (Get-Date).AddSeconds(45)
 while ((Get-Date) -lt $deadline) {
     $apiOk   = Test-LocalPort 10810
@@ -372,7 +396,7 @@ while ((Get-Date) -lt $deadline) {
     if ($null -ne $liveSt) {
         $isStarting = [bool]$liveSt.starting
         $socksOk = [bool]$liveSt.socks_listening
-        $needTun = [bool]$liveSt.vpn_enabled
+        $needTun = [bool]$liveSt.vpn_enabled -and ([bool]$liveSt.full_vpn -or [bool]$liveSt.discord_tun_enabled -or [bool]$liveSt.singbox_running)
         if ($needTun) {
             $iface = Get-NetIPInterface -InterfaceAlias "unitymesh-discord" -AddressFamily IPv4 -ErrorAction SilentlyContinue
             $dns   = Get-DnsClientServerAddress -InterfaceAlias "unitymesh-discord" -AddressFamily IPv4 -ErrorAction SilentlyContinue

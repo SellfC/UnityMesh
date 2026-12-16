@@ -137,7 +137,7 @@ Get-ChildItem "Registry::HKEY_USERS" -ErrorAction SilentlyContinue | ForEach-Obj
                                 if ($pl -and $pl.ProfileImagePath) { $profPath = [string]$pl.ProfileImagePath }
                             } catch {}
                         }
-                        if ($profPath) { $deskStr = $deskStr -replace '%USERPROFILE%', $profPath }
+                        if ($profPath) { $deskStr = [regex]::Replace($deskStr, '%USERPROFILE%', { param($m) $profPath }, [System.Text.RegularExpressions.RegexOptions]::IgnoreCase) }
                     }
                     $deskStr = [Environment]::ExpandEnvironmentVariables($deskStr)
                     if ((Test-Path -LiteralPath $deskStr) -and (-not $allDesktopDirs.Contains($deskStr))) {
