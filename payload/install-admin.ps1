@@ -93,13 +93,14 @@ $happPaths = @(
     "C:\Program Files\FlyFrogLLC\Happ\tun\sing-box.exe",
     "C:\Program Files\FlyFrogLLC\Happ\tun2\tun2proxy-bin.exe"
 )
+$happFilter = "Name='xray.exe' OR Name='sing-box.exe' OR Name='tun2proxy-bin.exe'"
 $waitEnd = (Get-Date).AddSeconds(5)
 while ((Get-Date) -lt $waitEnd) {
-    $lingering = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { $happPaths -contains $_.ExecutablePath }
+    $lingering = Get-CimInstance Win32_Process -Filter $happFilter -ErrorAction SilentlyContinue | Where-Object { $happPaths -contains $_.ExecutablePath }
     if (-not $lingering) { break }
     Start-Sleep -Milliseconds 300
 }
-Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { $happPaths -contains $_.ExecutablePath } | ForEach-Object {
+Get-CimInstance Win32_Process -Filter $happFilter -ErrorAction SilentlyContinue | Where-Object { $happPaths -contains $_.ExecutablePath } | ForEach-Object {
     Write-InstallLog "Force-stopping lingering Happ child PID=$($_.ProcessId) ($($_.ExecutablePath))"
     Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue
 }
@@ -113,7 +114,7 @@ function Invoke-IcaclsChecked([string]$targetPath, [string[]]$icaclsArgs) {
 }
 
 Invoke-IcaclsChecked $base @("/inheritance:r", "/grant:r", "*S-1-5-18:(OI)(CI)(F)", "/grant:r", "*S-1-5-32-544:(OI)(CI)(F)", "/grant:r", "*S-1-5-32-545:(OI)(CI)(RX)")
-foreach ($subDir in @("$base\bin", "$base\logs", "$base\src")) {
+foreach ($subDir in @("$base\bin", "$base\lib", "$base\logs", "$base\src")) {
     if (Test-Path -LiteralPath $subDir) {
         Invoke-IcaclsChecked $subDir @("/reset", "/T", "/C")
     }
@@ -212,7 +213,7 @@ if ($curSvc -and $curSvc.Status -ne 'Stopped') {
     try { $curSvc.WaitForStatus('Stopped', [TimeSpan]::FromSeconds(8)) } catch {}
 }
 
-Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object {
+Get-CimInstance Win32_Process -Filter "Name='UnityMeshService.exe' OR Name='xray.exe' OR Name='sing-box.exe' OR Name='powershell.exe'" -ErrorAction SilentlyContinue | Where-Object {
     $_.ExecutablePath -eq $svcExe -or
     $_.ExecutablePath -eq "$base\bin\xray.exe" -or
     $_.ExecutablePath -eq "$base\bin\sing-box.exe" -or
@@ -272,7 +273,7 @@ try {
     $uninstKey = "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\UnityMeshVPN"
     $rawVer = if (Test-Path -LiteralPath "$base\version.txt") { [string](Get-Content -LiteralPath "$base\version.txt" -Raw -ErrorAction SilentlyContinue) } else { "" }
     $verStr = $rawVer.Trim()
-    if ([string]::IsNullOrWhiteSpace($verStr)) { $verStr = "3.18.1" }
+    if ([string]::IsNullOrWhiteSpace($verStr)) { $verStr = "3.19.0" }
     $uninstCmd = "`"$base\UnityMeshVPN.exe`" --uninstall"
     if (-not (Test-Path -LiteralPath "$base\UnityMeshVPN.exe") -and (Test-Path -LiteralPath "$base\Uninstall-UnityMeshVPN.cmd")) {
         $uninstCmd = "cmd.exe /c `"$base\Uninstall-UnityMeshVPN.cmd`""
@@ -297,7 +298,7 @@ Write-InstallLog "Checking if daemon spawned (up to 6s)..."
 $daemonSpawned = $false
 $spawnDeadline = (Get-Date).AddSeconds(6)
 while ((Get-Date) -lt $spawnDeadline) {
-    $dProc = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object {
+    $dProc = Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" -ErrorAction SilentlyContinue | Where-Object {
         $_.Name -eq "powershell.exe" -and $_.CommandLine -and ($_.CommandLine -match 'UnityMeshVPN\\run-vpn\.ps1')
     } | Select-Object -First 1
     if ($dProc -or (Test-LocalPort 10810)) {

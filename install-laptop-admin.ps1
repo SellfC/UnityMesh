@@ -28,7 +28,7 @@ if ($oldTask) {
     Stop-ScheduledTask -TaskName "UnityMeshVPN" -ErrorAction SilentlyContinue
     Start-Sleep -Milliseconds 500
 }
-Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object {
+Get-CimInstance Win32_Process -Filter "Name='UnityMeshService.exe' OR Name='xray.exe' OR Name='sing-box.exe' OR Name='powershell.exe'" -ErrorAction SilentlyContinue | Where-Object {
     $_.ExecutablePath -eq "$targetDir\UnityMeshService.exe" -or
     $_.ExecutablePath -eq "$targetDir\bin\xray.exe" -or
     $_.ExecutablePath -eq "$targetDir\bin\sing-box.exe" -or
@@ -40,7 +40,7 @@ $stopDeadline = (Get-Date).AddSeconds(6)
 while ((Get-Date) -lt $stopDeadline) {
     $guiAlive = Get-Process -Name "UnityMeshVPN" -ErrorAction SilentlyContinue
     $svcAlive = Get-Process -Name "UnityMeshService" -ErrorAction SilentlyContinue
-    $coreAlive = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object {
+    $coreAlive = Get-CimInstance Win32_Process -Filter "Name='xray.exe' OR Name='sing-box.exe' OR Name='powershell.exe'" -ErrorAction SilentlyContinue | Where-Object {
         $_.ExecutablePath -eq "$targetDir\bin\xray.exe" -or
         $_.ExecutablePath -eq "$targetDir\bin\sing-box.exe" -or
         ($_.Name -eq "powershell.exe" -and $_.CommandLine -and ($_.CommandLine -match 'UnityMeshVPN\\(run-vpn|logs\\geodata-worker)\.ps1'))

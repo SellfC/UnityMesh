@@ -1,4 +1,4 @@
-# UnityMesh VPN (v3.18.1)
+# UnityMesh VPN (v3.19.0)
 
 Лёгкий сплит-туннельный VPN-клиент для Windows (и опциональный режим «Полный VPN»), работающий на пользовательских подписках (`VLESS`, `Trojan`, `VMess`, `Shadowsocks`, `Hysteria2`) с **автоматическим умным выбором лучшего узла** и точной маршрутизацией браузеров, Discord, Telegram, Antigravity, Android Studio и выбранных программ.
 
@@ -115,11 +115,14 @@ UnityMeshVPN-Laptop/
 ├── install-laptop-admin.ps1               # Повышенная часть установки (копирование + служба)
 ├── install-laptop-user.ps1                # Пользовательская часть (ярлыки, автозапуск, GUI)
 ├── README.md                              # Полное описание приложения
+├── tests/
+│   └── Run-AllTests.ps1                   # Набор автотестов (PS 5.1, без side effects)
 └── payload/
     ├── UnityMeshVPN.exe                   # Скомпилированный WPF-клиент (.NET 4.x x64)
     ├── UnityMeshService.exe               # Нативный хост системной службы Windows (LocalSystem)
     ├── version.txt                        # Текущая версия релиза
-    ├── run-vpn.ps1                        # Основной демон-контроллер (SYSTEM + HTTP API)
+    ├── run-vpn.ps1                        # Точка входа демона-контроллера и цикл событий (SYSTEM)
+    ├── lib/                               # Модули демона (core-types, subscriptions, hooks-tun, config-builders, prober, control-api)
     ├── install-admin.ps1                  # Регистрация службы Windows, ACL и остановка конфликтов
     ├── uninstall-admin.ps1                # Полная очистка системы при удалении
     ├── Uninstall-UnityMeshVPN.cmd         # Встраиваемый батник удаления в папке установки
@@ -127,7 +130,7 @@ UnityMeshVPN-Laptop/
     ├── sing-box.json                      # Базовый шаблон конфига sing-box TUN
     ├── xray-direct.json                   # Прямой конфиг Xray при выключенном VPN
     ├── src/
-    │   ├── UnityMeshVPN.cs                # Исходный код WPF-клиента (C#)
+    │   ├── gui/                           # Исходный код WPF-клиента (partial classes C#)
     │   └── UnityMeshService.cs            # Исходный код службы Windows (C#)
     └── bin/
         ├── xray.exe                       # Ядро Xray
