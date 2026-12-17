@@ -25,74 +25,20 @@ $script:telegramCidrs = @(
 $script:telegramIpv6Cidrs = @(
     "2001:b28:f230::/44", "2001:67c:4e8::/48", "2a0a:f280::/32"
 )
-# Six browser AI services handled via external AI Unlocker (bypass UnityMeshVPN in both Split-VPN & Full VPN)
-$script:aiBypassDomains = @(
-    # Gemini
-    "gemini.google.com", "gemini.google", "gemini.gstatic.com", "geminiweb-pa.clients6.google.com",
-    "bard.google.com", "robinfrontend-pa.googleapis.com", "proactivebackend-pa.googleapis.com",
-    # Google AI Studio
-    "aistudio.google.com", "ai.studio", "makersuite.google.com", "alkalimakersuite-pa.clients6.google.com",
-    "alkalimakersuite-pa.googleapis.com", "alkalicore-pa.clients6.google.com", "generativelanguage.googleapis.com", "ai.google.dev",
-    # ChatGPT / OpenAI
-    "chatgpt.com", "openai.com", "oaistatic.com", "oaiusercontent.com",
-    "chatgpt.livekit.cloud", "openaimerge.com", "openai-api.arkoselabs.com", "chat.com", "sora.com", "oaistatsig.com",
-    # Claude / Anthropic
-    "claude.ai", "claude.com", "claude.app", "clau.de", "claude.site",
-    "anthropic.com", "claudeusercontent.com", "claudemcpcontent.com",
-    # NotebookLM
-    "notebooklm.google.com", "notebooklm.google", "notebook.google.com", "notebook.google",
-    "notebooklm-pa.googleapis.com", "notebooklm-pa.clients6.google.com",
-    # Google Flow (+ Flow Music)
-    "flow.google.com", "flow.google", "labs.google", "labs.google.com",
-    "aisandbox-pa.googleapis.com", "aisandbox-pa.clients6.google.com", "aisandbox-pa-webchannel.clients6.google.com",
-    "flowmusic.app", "flowmusic.google", "producer.ai"
-)
-$script:aiUnlockerProcessNames = @("ag_unlocker.exe", "AGUnlocker.exe", "ag_dns.exe", "AG_DNS.exe", "ag_launch.exe", "AGLaunch.exe")
-
-function Test-IsAiBypassDomain([string]$hostName) {
-    if ([string]::IsNullOrWhiteSpace($hostName)) { return $false }
-    $h = $hostName.Trim().Trim('.').ToLowerInvariant()
-    if ([string]::IsNullOrWhiteSpace($h)) { return $false }
-    foreach ($d in $script:aiBypassDomains) {
-        if ($h -eq $d -or $h.EndsWith("." + $d)) { return $true }
-    }
-    return $false
-}
 
 function Get-ChromiumProxyBypassList([string]$separator = ",") {
-    $items = New-Object System.Collections.Generic.List[string]
     if ($separator -eq ";") {
-        foreach ($b in @("localhost", "127.0.0.1", "127.0.0.0/8", "[::1]", "192.168.*", "10.*", "172.16.0.0/12", "<local>")) {
-            $items.Add($b)
-        }
-    } else {
-        foreach ($b in @("localhost", "127.0.0.1", "127.0.0.0/8", "[::1]", "192.168.0.0/16", "10.0.0.0/8", "172.16.0.0/12", "<local>")) {
-            $items.Add($b)
-        }
+        return "localhost;127.0.0.1;127.0.0.0/8;[::1];192.168.*;10.*;172.16.0.0/12;<local>"
     }
-    foreach ($d in $script:aiBypassDomains) {
-        if (-not $items.Contains($d)) { $items.Add($d) }
-        $wc = "*." + $d
-        if (-not $items.Contains($wc)) { $items.Add($wc) }
-    }
-    return ($items.ToArray() -join $separator)
+    return "localhost,127.0.0.1,127.0.0.0/8,[::1],192.168.0.0/16,10.0.0.0/8,172.16.0.0/12,<local>"
 }
 
 function Get-GeckoNoProxiesOn {
-    $items = New-Object System.Collections.Generic.List[string]
-    foreach ($b in @("localhost", "127.0.0.1", "127.0.0.0/8", "192.168.0.0/16", "10.0.0.0/8", "172.16.0.0/12")) {
-        $items.Add($b)
-    }
-    foreach ($d in $script:aiBypassDomains) {
-        if (-not $items.Contains($d)) { $items.Add($d) }
-        $dotD = "." + $d
-        if (-not $items.Contains($dotD)) { $items.Add($dotD) }
-    }
-    return ($items.ToArray() -join ", ")
+    return "localhost, 127.0.0.1, 127.0.0.0/8, 192.168.0.0/16, 10.0.0.0/8, 172.16.0.0/12"
 }
 
-function Get-DesiredChromiumProxyPolicy([int]$port, [bool]$fullVpn) {
-    if ($fullVpn -or $port -le 0) { return "" }
+function Get-DesiredChromiumProxyPolicy([int]$port, [bool]$fullVpn = $false) {
+    if ($port -le 0) { return "" }
     $bypass = Get-ChromiumProxyBypassList ","
     return '{"ProxyMode":"fixed_servers","ProxyServer":"socks5://127.0.0.1:' + $port + '","ProxyBypassList":"' + (Escape-JsonAscii $bypass) + '"}'
 }
@@ -100,10 +46,6 @@ function Get-DesiredChromiumProxyPolicy([int]$port, [bool]$fullVpn) {
 function Sync-PacBypassDomains {
     try {
         $list = New-Object System.Collections.Generic.List[string]
-        foreach ($ad in @($script:aiBypassDomains)) {
-            $s = ([string]$ad).Trim().Trim('.').ToLowerInvariant()
-            if (-not [string]::IsNullOrWhiteSpace($s) -and (-not $list.Contains($s))) { $list.Add($s) }
-        }
         if ($script:state -and $script:state.custom_direct_domains) {
             foreach ($cd in @($script:state.custom_direct_domains)) {
                 $s = ([string]$cd).Trim().Trim('.').ToLowerInvariant()

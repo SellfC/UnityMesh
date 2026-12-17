@@ -804,12 +804,11 @@ function Update-GeckoProfiles([string]$geckoRel, [int]$port, [bool]$enable, [boo
 
 function Apply-BrowserAutoConfig($app) {
     if ($null -eq $app -or [int]$app.port -le 0) { return }
-    $isFullVpn = [bool]$script:state.full_vpn
     $spec = Resolve-BrowserSpec ([string]$app.exe) ""
     if ($null -eq $spec) {
         if (-not [bool]$app.builtin) {
             if ($app.mode -eq "chromium" -or (Test-IsChromiumApp ([string]$app.exe))) {
-                Update-BrowserShortcuts ([string]$app.exe) ([int]$app.port) (-not $isFullVpn)
+                Update-BrowserShortcuts ([string]$app.exe) ([int]$app.port) $true
             } elseif ($app.mode -eq "proxy_env" -and [int]$app.port -gt 0 -and [int]$app.http_port -gt 0) {
                 if (Test-IsJetBrainsIde ([string]$app.exe)) {
                     Update-ProxyEnvShortcuts ([string]$app.exe) 0 0 $false
@@ -826,15 +825,10 @@ function Apply-BrowserAutoConfig($app) {
             if (-not (Test-Path $spec.policy_key)) {
                 New-Item -Path $spec.policy_key -Force | Out-Null
             }
-            $desired = Get-DesiredChromiumProxyPolicy ([int]$app.port) ([bool]$script:state.full_vpn)
+            $desired = Get-DesiredChromiumProxyPolicy ([int]$app.port) $false
             $curObj = Get-ItemProperty -Path $spec.policy_key -Name "ProxySettings" -ErrorAction SilentlyContinue
             $curVal = if ($curObj) { [string]$curObj.ProxySettings } else { "" }
-            if ([string]::IsNullOrEmpty($desired)) {
-                if ($curVal -match '127\.0\.0\.1:108\d\d') {
-                    Remove-ItemProperty -Path $spec.policy_key -Name "ProxySettings" -ErrorAction SilentlyContinue
-                    Write-DaemonLog "Suspended Chromium ProxySettings for $($spec.name) in Full VPN mode (allows AI Unlocker extension while Full VPN TUN routes traffic)"
-                }
-            } elseif ($curVal -ne $desired) {
+            if ($curVal -ne $desired -and (-not [string]::IsNullOrEmpty($desired))) {
                 Set-ItemProperty -Path $spec.policy_key -Name "ProxySettings" -Value $desired -Type String -ErrorAction Stop
                 Write-DaemonLog "Set Chromium policy ProxySettings ($($spec.name) -> socks5://127.0.0.1:$($app.port))"
             }
@@ -857,17 +851,9 @@ function Apply-BrowserAutoConfig($app) {
             Write-DaemonLog "ERROR setting Chromium policy for $($spec.name): $_"
         }
     } elseif ($spec.mode -eq "gecko") {
-        if ($isFullVpn) {
-            Update-GeckoProfiles $spec.gecko_rel 0 $false $false
-        } else {
-            Update-GeckoProfiles $spec.gecko_rel ([int]$app.port) $true ($app.id -eq "zen")
-        }
+        Update-GeckoProfiles $spec.gecko_rel ([int]$app.port) $true ($app.id -eq "zen")
     } elseif ($spec.mode -eq "chromium_lnk") {
-        if ($isFullVpn) {
-            Update-BrowserShortcuts $spec.exe 0 $false
-        } else {
-            Update-BrowserShortcuts $spec.exe ([int]$app.port) $true
-        }
+        Update-BrowserShortcuts $spec.exe ([int]$app.port) $true
     }
 }
 
@@ -1387,14 +1373,14 @@ function Get-ActiveTunPlan {
                 }
                 foreach ($agDom in @($script:antigravityCoreDomains)) {
                     $agLow = $agDom.ToLowerInvariant()
-                    if (-not $directSet.ContainsKey($agLow) -and (-not $extNrptSet.ContainsKey($agLow)) -and (-not (Test-IsAiBypassDomain $agLow))) {
+                    if (-not $directSet.ContainsKey($agLow) -and (-not $extNrptSet.ContainsKey($agLow))) {
                         if ($customDomains -notcontains $agDom) { $customDomains += $agDom }
                         if ($domains -notcontains $agDom) { $domains += $agDom }
                     }
                 }
                 foreach ($mcpDom in @(Get-AntigravityMcpDomains)) {
                     $mcpLow = $mcpDom.ToLowerInvariant()
-                    if (-not $directSet.ContainsKey($mcpLow) -and (-not $extNrptSet.ContainsKey($mcpLow)) -and (-not (Test-IsAiBypassDomain $mcpLow))) {
+                    if (-not $directSet.ContainsKey($mcpLow) -and (-not $extNrptSet.ContainsKey($mcpLow))) {
                         if ($customDomains -notcontains $mcpDom) { $customDomains += $mcpDom }
                         if ($domains -notcontains $mcpDom) { $domains += $mcpDom }
                     }
@@ -1403,7 +1389,7 @@ function Get-ActiveTunPlan {
             if ($appDoms.Count -gt 0) {
                 foreach ($d in $appDoms) {
                     $dLow = $d.ToLowerInvariant()
-                    if ($directSet.ContainsKey($dLow) -or $extNrptSet.ContainsKey($dLow) -or (Test-IsAiBypassDomain $dLow)) { continue }
+                    if ($directSet.ContainsKey($dLow) -or $extNrptSet.ContainsKey($dLow)) { continue }
                     if ($customDomains -notcontains $d) { $customDomains += $d }
                     if ($domains -notcontains $d) { $domains += $d }
                     if ($d -eq "discord.com") { $appDiscordVoice = $true; $anyDiscordVoice = $true }
@@ -1435,7 +1421,7 @@ function Get-ActiveTunPlan {
     }
     foreach ($cpd in @(Parse-DomainInput $script:state.custom_proxy_domains)) {
         $cpdLow = $cpd.ToLowerInvariant()
-        if (-not $directSet.ContainsKey($cpdLow) -and (-not $extNrptSet.ContainsKey($cpdLow)) -and (-not (Test-IsAiBypassDomain $cpdLow))) {
+        if (-not $directSet.ContainsKey($cpdLow) -and (-not $extNrptSet.ContainsKey($cpdLow))) {
             if ($customDomains -notcontains $cpd) { $customDomains += $cpd }
             if ($domains -notcontains $cpd) { $domains += $cpd }
         }
@@ -1597,11 +1583,7 @@ function Diagnose-AppTraffic($app) {
         if ($direct -gt 0 -and -not $isTunApp) {
             $status = "warn"
             $summary = "Часть идёт через VPN (прокси: $viaProxy, Mini-TUN: $viaTun), но ещё $direct напрямую."
-            if ($mode -in @("chromium_policy", "gecko", "chromium_lnk")) {
-                $hint = "Прямые соединения могут относиться к обходу AI-сервисов/LAN или к старым вкладкам. Если сайты идут мимо VPN — нажмите «Починить»."
-            } else {
-                $hint = "Старые сокеты остались в обход VPN до обновления маршрутов. Нажмите «Починить» ниже."
-            }
+            $hint = "Старые сокеты остались в обход VPN до обновления маршрутов. Нажмите «Починить» ниже."
         } else {
             $status = "ok"
             $summary = "Трафик программы идёт через VPN (прокси: $viaProxy, Mini-TUN: $viaTun)."

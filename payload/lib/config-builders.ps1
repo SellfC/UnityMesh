@@ -65,19 +65,10 @@ function Build-XrayRoutingRules([string[]]$proxyTags, [string[]]$directTags, [bo
             $rules += ('{{"type":"field","domain":{0},"outboundTag":"direct"}}' -f (Format-JsonStringArray $custDirect))
         }
     }
-    if ($script:aiBypassDomains -and $script:aiBypassDomains.Count -gt 0) {
-        $aiDirect = @()
-        foreach ($ad in $script:aiBypassDomains) {
-            if (-not [string]::IsNullOrWhiteSpace($ad)) { $aiDirect += ("domain:" + $ad) }
-        }
-        if ($aiDirect.Count -gt 0) {
-            $rules += ('{{"type":"field","domain":{0},"outboundTag":"direct"}}' -f (Format-JsonStringArray $aiDirect))
-        }
-    }
     if ($script:state.custom_proxy_domains -and $script:state.custom_proxy_domains.Count -gt 0 -and $proxyTags.Count -gt 0) {
         $custProxy = @()
         foreach ($cp in $script:state.custom_proxy_domains) {
-            if (-not [string]::IsNullOrWhiteSpace($cp) -and (-not (Test-IsAiBypassDomain $cp))) { $custProxy += ("domain:" + $cp) }
+            if (-not [string]::IsNullOrWhiteSpace($cp)) { $custProxy += ("domain:" + $cp) }
         }
         if ($custProxy.Count -gt 0) {
             $rules += ('{{"type":"field","inboundTag":{0},"domain":{1},"outboundTag":"proxy"}}' -f (Format-JsonStringArray $proxyTags), (Format-JsonStringArray $custProxy))
@@ -390,10 +381,6 @@ function Prepare-XrayRuntimeConfig([bool]$vpnOn) {
             '{"address":"https://8.8.8.8/dns-query","skipFallback":false}'
         )
         $localDnsIp = if ($script:cachedLocalDns -match '^\d{1,3}(\.\d{1,3}){3}$' -and ($script:cachedLocalDns -notmatch '^(127\.|172\.20\.0\.)')) { $script:cachedLocalDns } else { "77.88.8.8" }
-        if ($script:aiBypassDomains -and $script:aiBypassDomains.Count -gt 0) {
-            $aiDnsDoms = @($script:aiBypassDomains | ForEach-Object { "domain:" + $_ })
-            $dnsServers += ('{{"address":"{0}","domains":{1},"skipFallback":true}}' -f (Escape-JsonAscii $localDnsIp), (Format-JsonStringArray $aiDnsDoms))
-        }
         if ([bool]$script:state.bypass_ru) {
             $ruDns = $localDnsIp
             $ruDnsDomains = @("domain:ru", "domain:su", "domain:xn--p1ai")
@@ -697,14 +684,6 @@ function Prepare-SingBoxRuntimeConfig($plan) {
             $excludeAddrsJson = Format-JsonStringArray $excludeAddrs.ToArray()
 
             $directDomainsClean = New-Object System.Collections.Generic.List[string]
-            if ($script:aiBypassDomains) {
-                foreach ($aiRaw in @($script:aiBypassDomains)) {
-                    $aiStr = ([string]$aiRaw).Trim().TrimStart('.').ToLowerInvariant()
-                    if (-not [string]::IsNullOrWhiteSpace($aiStr) -and (-not $directDomainsClean.Contains($aiStr))) {
-                        $directDomainsClean.Add($aiStr)
-                    }
-                }
-            }
             if ($script:state.custom_direct_domains) {
                 foreach ($cdRaw in @($script:state.custom_direct_domains)) {
                     $cdStr = ([string]$cdRaw).Trim().TrimStart('.').ToLowerInvariant()
@@ -715,11 +694,6 @@ function Prepare-SingBoxRuntimeConfig($plan) {
             }
 
             $fullDirectProcs = @("xray.exe", "sing-box.exe", "UnityMeshService.exe")
-            if ($script:aiUnlockerProcessNames) {
-                foreach ($agp in @($script:aiUnlockerProcessNames)) {
-                    if ($fullDirectProcs -notcontains $agp) { $fullDirectProcs += $agp }
-                }
-            }
             $fullRouteRules = @(
                 ('{{"process_name":{0},"outbound":"direct"}}' -f (Format-JsonStringArray $fullDirectProcs)),
                 '{"port":53,"action":"hijack-dns"}',
@@ -810,28 +784,11 @@ function Prepare-SingBoxRuntimeConfig($plan) {
         $routeAddrsJson = Format-JsonStringArray $routeAddrs
 
         $splitDirectProcs = @("xray.exe", "sing-box.exe")
-        if ($script:aiUnlockerProcessNames) {
-            foreach ($agp in @($script:aiUnlockerProcessNames)) {
-                if ($splitDirectProcs -notcontains $agp) { $splitDirectProcs += $agp }
-            }
-        }
-        $aiSbDomains = @()
-        if ($script:aiBypassDomains) {
-            foreach ($aiRaw in @($script:aiBypassDomains)) {
-                $aiStr = ([string]$aiRaw).Trim().TrimStart('.').ToLowerInvariant()
-                if (-not [string]::IsNullOrWhiteSpace($aiStr) -and ($aiSbDomains -notcontains $aiStr)) {
-                    $aiSbDomains += $aiStr
-                }
-            }
-        }
 
         $routeRules = @()
         $routeRules += ('{{"process_name":{0},"outbound":"direct"}}' -f (Format-JsonStringArray $splitDirectProcs))
         $routeRules += '{"port":53,"action":"hijack-dns"}'
         $routeRules += '{"port":[80,443],"action":"sniff"}'
-        if ($aiSbDomains.Count -gt 0) {
-            $routeRules += ('{{"domain_suffix":{0},"outbound":"direct"}}' -f (Format-JsonStringArray $aiSbDomains))
-        }
         if ($plan.cdn_proxy_domains -and $plan.cdn_proxy_domains.Count -gt 0) {
             $routeRules += ('{{"domain_suffix":{0},"outbound":"proxy"}}' -f (Format-JsonStringArray $plan.cdn_proxy_domains))
         }
@@ -846,9 +803,6 @@ function Prepare-SingBoxRuntimeConfig($plan) {
         }
 
         $dnsRules = @()
-        if ($aiSbDomains.Count -gt 0) {
-            $dnsRules += ('{{"domain_suffix":{0},"server":"dns-local"}}' -f (Format-JsonStringArray $aiSbDomains))
-        }
         if ($plan.domains.Count -gt 0) {
             $dnsRules += ('{{"domain_suffix":{0},"query_type":["A"],"server":"dns-fakeip"}}' -f $domJson)
             $dnsRules += ('{{"domain_suffix":{0},"query_type":["AAAA","HTTPS","SVCB"],"action":"predefined","rcode":"NOERROR"}}' -f $domJson)

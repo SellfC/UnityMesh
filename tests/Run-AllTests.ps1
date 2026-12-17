@@ -403,10 +403,11 @@ try {
         Assert-True ($null -ne $asmSvc.EntryPoint) "UnityMeshService.exe missing EntryPoint"
     }
 
-    Invoke-TestCase "T11_AI_Bypass_Xray_SingBox_Browsers" {
-        # 1. Authoritative AI bypass list & helper checks (positive + negative)
-        Assert-True ($null -ne $script:aiBypassDomains -and $script:aiBypassDomains.Count -ge 25) "Missing or incomplete aiBypassDomains list"
-        $requiredAiHosts = @(
+    Invoke-TestCase "T11_AI_Services_Routed_Through_VPN" {
+        Assert-True ($null -eq $script:aiBypassDomains -or @($script:aiBypassDomains).Count -eq 0) "aiBypassDomains should be removed so AI services route through VPN"
+        Assert-True ($null -eq $script:aiUnlockerProcessNames -or @($script:aiUnlockerProcessNames).Count -eq 0) "aiUnlockerProcessNames should be removed"
+
+        $aiHostsToTunnel = @(
             "gemini.google.com", "bard.google.com", "gemini.google", "gemini.gstatic.com", "geminiweb-pa.clients6.google.com",
             "aistudio.google.com", "ai.studio", "makersuite.google.com", "alkalimakersuite-pa.clients6.google.com", "generativelanguage.googleapis.com", "ai.google.dev",
             "chatgpt.com", "api.chatgpt.com", "openai.com", "auth.openai.com", "api.openai.com", "oaistatic.com", "cdn.oaistatic.com", "oaiusercontent.com", "files.oaiusercontent.com", "chatgpt.livekit.cloud",
@@ -414,21 +415,7 @@ try {
             "notebooklm.google.com", "notebooklm.google", "notebook.google.com", "notebook.google", "notebooklm-pa.googleapis.com",
             "labs.google", "labs.google.com", "flow.google.com", "aisandbox-pa.googleapis.com", "aisandbox-pa-webchannel.clients6.google.com"
         )
-        foreach ($h in $requiredAiHosts) {
-            Assert-True (Test-IsAiBypassDomain $h) "Expected AI host to match bypass: $h"
-        }
 
-        $mustStayProxied = @(
-            "youtube.com", "www.youtube.com", "googlevideo.com", "rr1---sn.googlevideo.com", "i.ytimg.com", "yt3.ggpht.com",
-            "google.com", "www.google.com", "accounts.google.com", "mail.google.com", "drive.google.com", "docs.google.com",
-            "play.google.com", "googleapis.com", "ajax.googleapis.com", "fonts.googleapis.com", "gstatic.com", "www.gstatic.com",
-            "clients6.google.com", "signaler-pa.clients6.google.com", "cloudcode-pa.googleapis.com", "daily-cloudcode-pa.googleapis.com"
-        )
-        foreach ($pHost in $mustStayProxied) {
-            Assert-True (-not (Test-IsAiBypassDomain $pHost)) "Broad/non-AI host must NOT be bypassed: $pHost"
-        }
-
-        # 2. Xray routing rules in BOTH Split-VPN and Full VPN (and bypass_ru=$false)
         $origFull = [bool]$script:state.full_vpn
         $origBypassRu = [bool]$script:state.bypass_ru
         $origCustDirect = @($script:state.custom_direct_domains)
@@ -436,37 +423,27 @@ try {
         $origSubs = $script:subscriptions
         $origActProf = $script:state.active_profile
         try {
-            $script:state.custom_direct_domains = @()
+            $script:state.custom_direct_domains = @("custom-direct.example")
             $script:state.custom_proxy_domains = @("youtube.com", "chatgpt.com")
             foreach ($fullFlag in @($false, $true)) {
-                $script:state.full_vpn = $fullFlag
-                $script:state.bypass_ru = $false
-                $rJson = Build-XrayRoutingRules @("in-browser-chrome", "in-singbox") @() $true
-                $rObj = $rJson | ConvertFrom-Json
-                $aiRuleIdx = -1
-                $proxyRuleIdx = -1
-                $aiRuleDoms = @()
-                for ($i = 0; $i -lt $rObj.rules.Count; $i++) {
-                    $rl = $rObj.rules[$i]
-                    if ($rl.outboundTag -eq "direct" -and $rl.domain -and ($rl.domain -contains "domain:gemini.google.com")) {
-                        $aiRuleIdx = $i
-                        $aiRuleDoms = @($rl.domain)
+                foreach ($bypassFlag in @($false, $true)) {
+                    $script:state.full_vpn = $fullFlag
+                    $script:state.bypass_ru = $bypassFlag
+                    $rJson = Build-XrayRoutingRules @("in-browser-chrome", "in-singbox") @() $true
+                    $rObj = $rJson | ConvertFrom-Json
+                    $hasCustomDirect = $false
+                    foreach ($rl in $rObj.rules) {
+                        if ($rl.outboundTag -eq "direct" -and $rl.domain) {
+                            if ($rl.domain -contains "domain:custom-direct.example") { $hasCustomDirect = $true }
+                            foreach ($aiH in @("domain:gemini.google.com", "domain:chatgpt.com", "domain:claude.ai", "domain:aistudio.google.com", "domain:notebooklm.google.com", "domain:labs.google")) {
+                                Assert-True ($rl.domain -notcontains $aiH) "AI domain $aiH must NOT be forced direct in Xray routing (full_vpn=$fullFlag, bypass_ru=$bypassFlag)"
+                            }
+                        }
                     }
-                    if ($rl.outboundTag -eq "proxy" -and $rl.inboundTag -and (-not $rl.domain) -and $proxyRuleIdx -lt 0) {
-                        $proxyRuleIdx = $i
-                    }
-                }
-                Assert-True ($aiRuleIdx -ge 0) "Missing AI direct rule in Xray routing (full_vpn=$fullFlag)"
-                Assert-True ($proxyRuleIdx -gt $aiRuleIdx) "AI direct rule must precede catch-all proxy rule (full_vpn=$fullFlag)"
-                foreach ($mustDom in @("domain:gemini.google.com", "domain:bard.google.com", "domain:aistudio.google.com", "domain:generativelanguage.googleapis.com", "domain:chatgpt.com", "domain:openai.com", "domain:oaistatic.com", "domain:oaiusercontent.com", "domain:claude.ai", "domain:anthropic.com", "domain:claude.com", "domain:notebooklm.google.com", "domain:notebooklm.google", "domain:labs.google", "domain:flow.google.com", "domain:aisandbox-pa.googleapis.com")) {
-                    Assert-True ($aiRuleDoms -contains $mustDom) "Xray AI direct rule missing $mustDom (full_vpn=$fullFlag)"
-                }
-                foreach ($forbidDom in @("domain:google.com", "domain:googleapis.com", "domain:youtube.com", "domain:gstatic.com", "domain:clients6.google.com")) {
-                    Assert-True ($aiRuleDoms -notcontains $forbidDom) "Xray AI direct rule contains overly broad domain $forbidDom"
+                    Assert-True $hasCustomDirect "custom_direct_domains rule must remain direct in Xray routing"
                 }
             }
 
-            # Verify Prepare-XrayRuntimeConfig passes real xray -test and has local DNS rule for AI domains
             $testSubNode = Parse-SubscriptionUri "vless://11111111-2222-3333-4444-555555555555@93.184.216.34:443?type=xhttp&security=tls&sni=example.com&fp=chrome#AI_Test" "sub_ai" 0
             $script:subscriptions = New-Object System.Collections.ArrayList
             [void]$script:subscriptions.Add([ordered]@{ id = "sub_ai"; name = "Test"; url = "https://example.com"; nodes = @($testSubNode) })
@@ -476,18 +453,14 @@ try {
             $xrPath = Prepare-XrayRuntimeConfig $true
             Assert-True (-not [string]::IsNullOrWhiteSpace($xrPath) -and (Test-Path -LiteralPath $xrPath)) "Prepare-XrayRuntimeConfig failed"
             $xrObj = ([System.IO.File]::ReadAllText($xrPath, $utf8NoBom)) | ConvertFrom-Json
-            $hasAiDns = $false
             foreach ($ds in $xrObj.dns.servers) {
-                if ($ds.domains -and ($ds.domains -contains "domain:gemini.google.com") -and ($ds.domains -contains "domain:chatgpt.com")) {
-                    $hasAiDns = $true
-                    Assert-Equal ([bool]$ds.skipFallback) $true "Xray AI local DNS server must set skipFallback=true so non-AI blocked domains never fall back to local ISP DNS"
+                if ($ds.domains) {
+                    Assert-True ($ds.domains -notcontains "domain:gemini.google.com" -and $ds.domains -notcontains "domain:chatgpt.com") "Xray DNS must NOT route AI domains to local ISP DNS"
                 }
             }
-            Assert-True $hasAiDns "Xray runtime DNS missing local resolution rule for AI bypass domains"
             & $xrayExe run -test -c $xrPath >$null 2>$null
-            Assert-Equal $LASTEXITCODE 0 "Generated xray.runtime.json with AI bypass failed xray -test"
+            Assert-Equal $LASTEXITCODE 0 "Generated xray.runtime.json failed xray -test"
 
-            # 3. sing-box runtime config (Split Mini-TUN + Full VPN) & Get-ActiveTunPlan exclusion
             foreach ($fullFlag in @($false, $true)) {
                 $script:state.full_vpn = $fullFlag
                 $script:state.bypass_ru = $false
@@ -508,75 +481,57 @@ try {
                 $sbPath = Prepare-SingBoxRuntimeConfig $planSb
                 Assert-True (-not [string]::IsNullOrWhiteSpace($sbPath) -and (Test-Path -LiteralPath $sbPath)) "Prepare-SingBoxRuntimeConfig failed (full_vpn=$fullFlag)"
                 $sbObj = ([System.IO.File]::ReadAllText($sbPath, $utf8NoBom)) | ConvertFrom-Json
-                $hasAiRoute = $false
-                $hasAgProc = $false
                 foreach ($rr in $sbObj.route.rules) {
-                    if ($rr.outbound -eq "direct" -and $rr.domain_suffix -and ($rr.domain_suffix -contains "gemini.google.com") -and ($rr.domain_suffix -contains "chatgpt.com") -and ($rr.domain_suffix -contains "claude.ai") -and ($rr.domain_suffix -contains "labs.google") -and ($rr.domain_suffix -contains "notebooklm.google.com") -and ($rr.domain_suffix -contains "aistudio.google.com")) {
-                        Assert-True ($rr.domain_suffix -notcontains "google.com" -and $rr.domain_suffix -notcontains "googleapis.com" -and $rr.domain_suffix -notcontains "youtube.com") "sing-box AI direct rule too broad"
-                        $hasAiRoute = $true
+                    if ($rr.outbound -eq "direct" -and $rr.domain_suffix) {
+                        foreach ($aiD in @("gemini.google.com", "chatgpt.com", "claude.ai", "aistudio.google.com", "notebooklm.google.com", "labs.google")) {
+                            Assert-True ($rr.domain_suffix -notcontains $aiD) "sing-box route must NOT bypass AI domain $aiD (full_vpn=$fullFlag)"
+                        }
                     }
-                    if ($rr.outbound -eq "direct" -and $rr.process_name -and ($rr.process_name -contains "ag_unlocker.exe") -and ($rr.process_name -contains "ag_dns.exe") -and ($rr.process_name -contains "ag_launch.exe")) {
-                        $hasAgProc = $true
+                    if ($rr.outbound -eq "direct" -and $rr.process_name) {
+                        Assert-True ($rr.process_name -notcontains "ag_unlocker.exe" -and $rr.process_name -notcontains "ag_dns.exe" -and $rr.process_name -notcontains "ag_launch.exe") "sing-box must NOT bypass AI Unlocker processes"
                     }
                 }
-                Assert-True $hasAiRoute "sing-box missing AI direct route rule (full_vpn=$fullFlag)"
-                Assert-True $hasAgProc "sing-box missing ag_unlocker.exe/ag_dns.exe/ag_launch.exe direct process rule (full_vpn=$fullFlag)"
-                $hasSbAiDns = $false
                 foreach ($dr in $sbObj.dns.rules) {
-                    if ($dr.server -eq "dns-local" -and $dr.domain_suffix -and ($dr.domain_suffix -contains "gemini.google.com") -and ($dr.domain_suffix -contains "chatgpt.com")) {
-                        $hasSbAiDns = $true
+                    if ($dr.server -eq "dns-local" -and $dr.domain_suffix) {
+                        Assert-True ($dr.domain_suffix -notcontains "gemini.google.com" -and $dr.domain_suffix -notcontains "chatgpt.com") "sing-box dns-local must NOT capture AI domains"
                     }
                 }
-                Assert-True $hasSbAiDns "sing-box missing dns-local rule for AI bypass domains (full_vpn=$fullFlag)"
                 & $sbExe check -c $sbPath >$null 2>$null
                 Assert-Equal $LASTEXITCODE 0 "Generated sing-box.runtime.json (full_vpn=$fullFlag) failed sing-box check"
             }
 
-            # Get-ActiveTunPlan must exclude AI bypass domains even if in custom_proxy_domains
             $script:state.full_vpn = $false
+            $script:state.custom_direct_domains = @()
             $script:state.custom_proxy_domains = @("youtube.com", "chatgpt.com", "gemini.google.com", "generativelanguage.googleapis.com")
             $tunPlan = Get-ActiveTunPlan
-            Assert-True ($tunPlan.domains -contains "youtube.com") "Non-AI custom_proxy_domain youtube.com should stay in TUN plan"
-            Assert-True ($tunPlan.domains -notcontains "chatgpt.com") "chatgpt.com must not enter TUN/NRPT plan"
-            Assert-True ($tunPlan.domains -notcontains "gemini.google.com") "gemini.google.com must not enter TUN/NRPT plan"
-            Assert-True ($tunPlan.domains -notcontains "generativelanguage.googleapis.com") "generativelanguage.googleapis.com must not enter TUN/NRPT plan"
+            Assert-True ($tunPlan.domains -contains "youtube.com") "youtube.com should stay in TUN plan"
+            Assert-True ($tunPlan.domains -contains "chatgpt.com" -and $tunPlan.domains -contains "gemini.google.com" -and $tunPlan.domains -contains "generativelanguage.googleapis.com") "AI domains in custom_proxy_domains / Antigravity must remain allowed in TUN plan"
 
-            # 4. Chromium ProxyBypassList + Full-VPN Chrome policy suspension + Gecko no_proxies_on
             $chBypass = Get-ChromiumProxyBypassList ","
-            Assert-True ($chBypass.Contains("127.0.0.0/8") -and $chBypass.Contains("[::1]")) "Chromium bypass must include 127.0.0.0/8 (for ag_dns 127.65.71.x) and [::1]"
-            Assert-True ($chBypass.Contains("gemini.google.com") -and $chBypass.Contains("*.gemini.google.com")) "Chromium bypass missing gemini.google.com wildcard pair"
-            Assert-True ($chBypass.Contains("chatgpt.com") -and $chBypass.Contains("*.chatgpt.com") -and $chBypass.Contains("openai.com") -and $chBypass.Contains("*.openai.com")) "Chromium bypass missing ChatGPT/OpenAI"
-            Assert-True ($chBypass.Contains("claude.ai") -and $chBypass.Contains("*.claude.ai") -and $chBypass.Contains("anthropic.com") -and $chBypass.Contains("*.anthropic.com")) "Chromium bypass missing Claude/Anthropic"
-            Assert-True ($chBypass.Contains("notebooklm.google.com") -and $chBypass.Contains("aistudio.google.com") -and $chBypass.Contains("labs.google") -and $chBypass.Contains("flow.google.com") -and $chBypass.Contains("aisandbox-pa.googleapis.com")) "Chromium bypass missing NotebookLM/AI Studio/Flow"
-            Assert-True (-not ($chBypass -match '(^|,)(\*\.)?(google\.com|googleapis\.com|youtube\.com)(,|$)')) "Chromium bypass contains broad Google/YouTube domain"
-
-            foreach ($extraAi in @("robinfrontend-pa.googleapis.com", "proactivebackend-pa.googleapis.com", "alkalicore-pa.clients6.google.com", "openai-api.arkoselabs.com", "claudemcpcontent.com", "notebooklm-pa.clients6.google.com", "aisandbox-pa.clients6.google.com", "flow.google")) {
-                Assert-True (Test-IsAiBypassDomain $extraAi) "Missing specific AI subrequest domain: $extraAi"
+            Assert-True ($chBypass.Contains("127.0.0.0/8") -and $chBypass.Contains("[::1]")) "Chromium bypass must include local loopback ranges"
+            foreach ($aiCheck in $aiHostsToTunnel) {
+                Assert-True (-not $chBypass.Contains($aiCheck)) "Chromium ProxyBypassList must NOT contain AI host: $aiCheck"
             }
-            Assert-True (-not (Test-IsAiBypassDomain "arkoselabs.com")) "Must not bypass broad arkoselabs.com"
 
-            $splitPol = Get-DesiredChromiumProxyPolicy 10820 $false
-            Assert-True (-not [string]::IsNullOrWhiteSpace($splitPol)) "Expected ProxySettings JSON in Split-VPN"
-            $splitPolObj = $splitPol | ConvertFrom-Json
-            Assert-Equal $splitPolObj.ProxyMode "fixed_servers" "Split-VPN ProxyMode mismatch"
-            Assert-Equal $splitPolObj.ProxyServer "socks5://127.0.0.1:10820" "Split-VPN ProxyServer mismatch"
-            Assert-True ($splitPolObj.ProxyBypassList.Contains("gemini.google.com")) "Split-VPN ProxyBypassList missing AI bypass"
-
-            $fullPol = Get-DesiredChromiumProxyPolicy 10820 $true
-            Assert-Equal $fullPol "" "Full VPN must suspend Chromium ProxySettings so chrome.proxy stays free for AI Unlocker"
+            foreach ($fv in @($false, $true)) {
+                $polJson = Get-DesiredChromiumProxyPolicy 10820 $fv
+                Assert-True (-not [string]::IsNullOrWhiteSpace($polJson)) "Expected active ProxySettings JSON (full_vpn=$fv)"
+                $polObj = $polJson | ConvertFrom-Json
+                Assert-Equal $polObj.ProxyMode "fixed_servers" "ProxyMode mismatch (full_vpn=$fv)"
+                Assert-Equal $polObj.ProxyServer "socks5://127.0.0.1:10820" "ProxyServer mismatch (full_vpn=$fv)"
+                Assert-True (-not $polObj.ProxyBypassList.Contains("chatgpt.com") -and -not $polObj.ProxyBypassList.Contains("gemini.google.com")) "ProxyBypassList must not bypass AI hosts"
+            }
 
             $geckoNoProxy = Get-GeckoNoProxiesOn
             Assert-True ($geckoNoProxy.Contains("127.0.0.0/8")) "Gecko no_proxies_on missing 127.0.0.0/8"
-            Assert-True ($geckoNoProxy.Contains("chatgpt.com, .chatgpt.com") -and $geckoNoProxy.Contains("gemini.google.com, .gemini.google.com") -and $geckoNoProxy.Contains("claude.ai, .claude.ai") -and $geckoNoProxy.Contains("notebooklm.google.com, .notebooklm.google.com") -and $geckoNoProxy.Contains("labs.google, .labs.google") -and $geckoNoProxy.Contains("aistudio.google.com, .aistudio.google.com")) "Gecko no_proxies_on must list both apex and leading-dot for AI domains"
-            Assert-True (-not $geckoNoProxy.Contains("*")) "Gecko no_proxies_on must not contain '*' wildcards"
+            Assert-True (-not $geckoNoProxy.Contains("chatgpt.com") -and -not $geckoNoProxy.Contains("gemini.google.com") -and -not $geckoNoProxy.Contains("claude.ai")) "Gecko no_proxies_on must not bypass AI hosts"
 
-            # 5. Exact C# <-> PS1 AI bypass domain parity check
-            $guiAppsCs = [System.IO.File]::ReadAllText((Join-Path $repoRoot "payload\src\gui\MainWindow.Apps.cs"), [System.Text.Encoding]::UTF8)
-            $mCsArr = [regex]::Match($guiAppsCs, '(?s)AiBypassDomains\s*=\s*new\s+string\[\]\s*\{(.*?)\};')
-            Assert-True $mCsArr.Success "Could not find AiBypassDomains array in MainWindow.Apps.cs"
-            $csDomains = @([regex]::Matches($mCsArr.Groups[1].Value, '"([^"]+)"') | ForEach-Object { $_.Groups[1].Value.ToLowerInvariant() } | Sort-Object -Unique)
-            $psDomains = @($script:aiBypassDomains | ForEach-Object { ([string]$_).ToLowerInvariant() } | Sort-Object -Unique)
-            Assert-Equal ($csDomains -join ",") ($psDomains -join ",") "MainWindow.Apps.cs AiBypassDomains drifted out of sync with subscriptions.ps1"
+            $guiAsm = [System.Reflection.Assembly]::LoadFrom((Join-Path $repoRoot "payload\UnityMeshVPN.exe"))
+            $mwT = $guiAsm.GetType("UnityMeshVPNApp.MainWindow")
+            $mNoProxy = $mwT.GetMethod("BuildNoProxyEnvValue", [System.Reflection.BindingFlags]"Public,NonPublic,Static")
+            Assert-True ($null -ne $mNoProxy) "Missing MainWindow.BuildNoProxyEnvValue"
+            $npVal = [string]$mNoProxy.Invoke($null, @())
+            Assert-True (-not $npVal.Contains("chatgpt.com") -and -not $npVal.Contains("gemini.google.com") -and -not $npVal.Contains("claude.ai")) "NO_PROXY env must not bypass AI hosts"
         } finally {
             $script:state.full_vpn = $origFull
             $script:state.bypass_ru = $origBypassRu
@@ -821,8 +776,11 @@ try {
             Assert-Equal ([string]$sc2.Arguments) "--user-flag=1" "Update-BrowserShortcuts disable failed to clean truncated bypass flag: $($sc2.Arguments)"
 
             # 2. Loopback HTTP PAC server check (read-only /pac/<port>.pac without token, rejecting invalid ports)
+            $origCustDirectPac = @($script:state.custom_direct_domains)
             $pacHttpPort = ([UnityMeshFastProber]::FindFreeLoopbackPorts(1, 18940, 18990))[0]
-            [UnityMeshControlHttpServer]::UpdatePacBypassDomains([string[]]$script:aiBypassDomains)
+            $script:state.custom_direct_domains = @("custom-direct.example")
+            Sync-PacBypassDomains
+            $script:state.custom_direct_domains = $origCustDirectPac
             [UnityMeshControlHttpServer]::Start($pacHttpPort, "pac_secret_token")
             try {
                 $t1 = New-Object System.Net.Sockets.TcpClient("127.0.0.1", $pacHttpPort)
@@ -832,24 +790,28 @@ try {
                 $r1 = (New-Object System.IO.StreamReader($s1, $utf8NoBom)).ReadToEnd()
                 $t1.Close()
                 Assert-True ($r1.Contains("200 OK") -and $r1.Contains("application/x-ns-proxy-autoconfig")) "PAC endpoint header mismatch: $r1"
-                Assert-True ($r1.Contains("SOCKS5 127.0.0.1:10821") -and $r1.Contains("gemini.google.com") -and $r1.Contains("chatgpt.com") -and $r1.Contains("claude.ai") -and $r1.Contains("labs.google")) "PAC body missing expected routing: $r1"
+                Assert-True ($r1.Contains("SOCKS5 127.0.0.1:10821") -and $r1.Contains("custom-direct.example")) "PAC body missing expected routing: $r1"
+                Assert-True (-not $r1.Contains("gemini.google.com") -and -not $r1.Contains("chatgpt.com") -and -not $r1.Contains("claude.ai")) "PAC must NOT bypass AI domains by default"
                 Assert-True (-not $r1.Contains("dnsResolve")) "PAC script must NOT call dnsResolve (would leak DNS)"
 
-                # Execute the served PAC JS in Microsoft.JScript to verify actual runtime routing (AI, non-AI, LAN, 127.65.71.x, private IPv6, and public IPv6)
+                # Execute the served PAC JS in Microsoft.JScript to verify actual runtime routing (AI -> VPN, custom direct -> DIRECT, LAN/private IPv6 -> DIRECT, public IPv6 -> VPN)
                 $pacSplitIdx = $r1.IndexOf("`r`n`r`n")
                 Assert-True ($pacSplitIdx -gt 0) "PAC HTTP response missing header/body delimiter"
                 $pacJsBody = $r1.Substring($pacSplitIdx + 4)
                 Add-Type -AssemblyName Microsoft.JScript
                 $jsEng = [Microsoft.JScript.Vsa.VsaEngine]::CreateEngine()
                 $pacCases = @(
-                    @{ h = "gemini.google.com"; exp = "DIRECT" },
-                    @{ h = "sub.gemini.google.com"; exp = "DIRECT" },
-                    @{ h = "chatgpt.com"; exp = "DIRECT" },
-                    @{ h = "api.openai.com"; exp = "DIRECT" },
-                    @{ h = "claude.ai"; exp = "DIRECT" },
-                    @{ h = "notebooklm.google.com"; exp = "DIRECT" },
-                    @{ h = "labs.google"; exp = "DIRECT" },
-                    @{ h = "aisandbox-pa.googleapis.com"; exp = "DIRECT" },
+                    @{ h = "gemini.google.com"; exp = "SOCKS5 127.0.0.1:10821" },
+                    @{ h = "sub.gemini.google.com"; exp = "SOCKS5 127.0.0.1:10821" },
+                    @{ h = "chatgpt.com"; exp = "SOCKS5 127.0.0.1:10821" },
+                    @{ h = "api.openai.com"; exp = "SOCKS5 127.0.0.1:10821" },
+                    @{ h = "claude.ai"; exp = "SOCKS5 127.0.0.1:10821" },
+                    @{ h = "notebooklm.google.com"; exp = "SOCKS5 127.0.0.1:10821" },
+                    @{ h = "labs.google"; exp = "SOCKS5 127.0.0.1:10821" },
+                    @{ h = "aisandbox-pa.googleapis.com"; exp = "SOCKS5 127.0.0.1:10821" },
+                    @{ h = "custom-direct.example"; exp = "DIRECT" },
+                    @{ h = "sub.custom-direct.example"; exp = "DIRECT" },
+                    @{ h = "notcustom-direct.example"; exp = "SOCKS5 127.0.0.1:10821" },
                     @{ h = "localhost"; exp = "DIRECT" },
                     @{ h = "intranet"; exp = "DIRECT" },
                     @{ h = "127.65.71.1"; exp = "DIRECT" },
@@ -858,7 +820,6 @@ try {
                     @{ h = "[::1]"; exp = "DIRECT" },
                     @{ h = "fe80::1"; exp = "DIRECT" },
                     @{ h = "fd00::1234"; exp = "DIRECT" },
-                    @{ h = "evilchatgpt.com"; exp = "SOCKS5 127.0.0.1:10821" },
                     @{ h = "youtube.com"; exp = "SOCKS5 127.0.0.1:10821" },
                     @{ h = "www.google.com"; exp = "SOCKS5 127.0.0.1:10821" },
                     @{ h = "googleapis.com"; exp = "SOCKS5 127.0.0.1:10821" },
@@ -883,15 +844,15 @@ try {
                 [UnityMeshControlHttpServer]::Stop()
             }
 
-            # 3. Full VPN must suspend Gecko & chromium_lnk browser hooks too (not only chromium_policy)
+            # 3. Gecko & chromium_lnk browser hooks stay enabled in BOTH Split-VPN and Full VPN
             $hookTrace = [ordered]@{ geckoEnable = $null; lnkEnable = $null }
             function Update-GeckoProfiles([string]$geckoRel, [int]$port, [bool]$enable, [bool]$isZenBuiltin, [switch]$ResetToSystem) { $hookTrace.geckoEnable = $enable }
             function Update-BrowserShortcuts([string]$exePath, [int]$port, [bool]$enable) { $hookTrace.lnkEnable = $enable }
             $script:state.full_vpn = $true
             Apply-BrowserAutoConfig ([ordered]@{ id = "browser-zen"; exe = "C:\Program Files\Zen Browser\zen.exe"; mode = "gecko"; port = 10808; enabled = $true })
             Apply-BrowserAutoConfig ([ordered]@{ id = "browser-opera"; exe = $fakeOperaExe; mode = "chromium_lnk"; port = 10821; enabled = $true })
-            Assert-Equal $hookTrace.geckoEnable $false "Full VPN must suspend Gecko user.js proxy hook"
-            Assert-Equal $hookTrace.lnkEnable $false "Full VPN must suspend chromium_lnk shortcut proxy hook"
+            Assert-Equal $hookTrace.geckoEnable $true "Full VPN must keep Gecko user.js proxy hook active"
+            Assert-Equal $hookTrace.lnkEnable $true "Full VPN must keep chromium_lnk shortcut proxy hook active"
             $script:state.full_vpn = $false
             Apply-BrowserAutoConfig ([ordered]@{ id = "browser-zen"; exe = "C:\Program Files\Zen Browser\zen.exe"; mode = "gecko"; port = 10808; enabled = $true })
             Apply-BrowserAutoConfig ([ordered]@{ id = "browser-opera"; exe = $fakeOperaExe; mode = "chromium_lnk"; port = 10821; enabled = $true })

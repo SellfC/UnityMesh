@@ -273,7 +273,7 @@ try {
     $uninstKey = "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\UnityMeshVPN"
     $rawVer = if (Test-Path -LiteralPath "$base\version.txt") { [string](Get-Content -LiteralPath "$base\version.txt" -Raw -ErrorAction SilentlyContinue) } else { "" }
     $verStr = $rawVer.Trim()
-    if ([string]::IsNullOrWhiteSpace($verStr)) { $verStr = "3.20.1" }
+    if ([string]::IsNullOrWhiteSpace($verStr)) { $verStr = "3.20.2" }
     $uninstCmd = "`"$base\UnityMeshVPN.exe`" --uninstall"
     if (-not (Test-Path -LiteralPath "$base\UnityMeshVPN.exe") -and (Test-Path -LiteralPath "$base\Uninstall-UnityMeshVPN.cmd")) {
         $uninstCmd = "cmd.exe /c `"$base\Uninstall-UnityMeshVPN.cmd`""

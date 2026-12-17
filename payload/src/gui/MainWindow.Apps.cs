@@ -580,10 +580,6 @@ namespace UnityMeshVPNApp
                 return (st.TunUp && st.NrptActive) ? "Mini-TUN + Mini Apps \u2022 :10816" : "Запуск Mini-TUN...";
             }
             string domNote = string.IsNullOrWhiteSpace(app.Domains) ? "" : " + домены";
-            if (st.FullVpn && st.VpnEnabled && (app.Mode == "chromium_policy" || app.Mode == "gecko" || app.Mode == "chromium_lnk"))
-            {
-                return "Full VPN TUN \u2022 AI напрямую";
-            }
             if (app.Mode == "chromium_policy")
             {
                 return "Авто-прокси браузера • :" + app.Port + domNote;
@@ -707,14 +703,9 @@ namespace UnityMeshVPNApp
                             {
                                 if (added.Mode == "gecko")
                                 {
-                                    TryConfigureGeckoUserJs(added.Exe, added.Port, !st.FullVpn);
+                                    TryConfigureGeckoUserJs(added.Exe, added.Port, true);
                                 }
-                                if (st.FullVpn)
-                                {
-                                    _diagText.Text = added.Name + " добавлен — Full VPN TUN активен, AI-сервисы идут напрямую";
-                                    _diagText.Foreground = BrushFromHex("#A8C4B2");
-                                }
-                                else if (isRunningBrowser)
+                                if (isRunningBrowser)
                                 {
                                     _diagText.Text = added.Name + " добавлен (:" + added.Port + ") — перезапустите браузер (или ? \u2192 Починить) для применения политики";
                                     _diagText.Foreground = BrushFromHex("#C2A679");
@@ -910,7 +901,7 @@ namespace UnityMeshVPNApp
                 psi.EnvironmentVariables["NO_PROXY"] = noProxyVal;
                 psi.EnvironmentVariables["no_proxy"] = noProxyVal;
             }
-            else if (!fullVpn && (mode == "chromium" || mode == "chromium_lnk") && port > 0)
+            else if ((mode == "chromium" || mode == "chromium_lnk") && port > 0)
             {
                 psi.UseShellExecute = false;
                 psi.Arguments = "--proxy-pac-url=\"http://127.0.0.1:10810/pac/" + port + ".pac\" --force-webrtc-ip-handling-policy=disable_non_proxied_udp";
@@ -1169,41 +1160,14 @@ namespace UnityMeshVPNApp
             catch { }
         }
 
-        private static readonly string[] AiBypassDomains = new string[]
-        {
-            "gemini.google.com", "gemini.google", "gemini.gstatic.com", "geminiweb-pa.clients6.google.com",
-            "bard.google.com", "robinfrontend-pa.googleapis.com", "proactivebackend-pa.googleapis.com",
-            "aistudio.google.com", "ai.studio", "makersuite.google.com", "alkalimakersuite-pa.clients6.google.com",
-            "alkalimakersuite-pa.googleapis.com", "alkalicore-pa.clients6.google.com", "generativelanguage.googleapis.com", "ai.google.dev",
-            "chatgpt.com", "openai.com", "oaistatic.com", "oaiusercontent.com",
-            "chatgpt.livekit.cloud", "openaimerge.com", "openai-api.arkoselabs.com", "chat.com", "sora.com", "oaistatsig.com",
-            "claude.ai", "claude.com", "claude.app", "clau.de", "claude.site",
-            "anthropic.com", "claudeusercontent.com", "claudemcpcontent.com",
-            "notebooklm.google.com", "notebooklm.google", "notebook.google.com", "notebook.google",
-            "notebooklm-pa.googleapis.com", "notebooklm-pa.clients6.google.com",
-            "flow.google.com", "flow.google", "labs.google", "labs.google.com",
-            "aisandbox-pa.googleapis.com", "aisandbox-pa.clients6.google.com", "aisandbox-pa-webchannel.clients6.google.com",
-            "flowmusic.app", "flowmusic.google", "producer.ai"
-        };
-
         private static string BuildGeckoNoProxiesOn()
         {
-            StringBuilder sb = new StringBuilder("localhost, 127.0.0.1, 127.0.0.0/8, 192.168.0.0/16, 10.0.0.0/8, 172.16.0.0/12");
-            for (int i = 0; i < AiBypassDomains.Length; i++)
-            {
-                sb.Append(", ").Append(AiBypassDomains[i]).Append(", .").Append(AiBypassDomains[i]);
-            }
-            return sb.ToString();
+            return "localhost, 127.0.0.1, 127.0.0.0/8, 192.168.0.0/16, 10.0.0.0/8, 172.16.0.0/12";
         }
 
         internal static string BuildNoProxyEnvValue()
         {
-            StringBuilder sb = new StringBuilder("localhost,127.0.0.1,127.0.0.0/8,::1,[::1],192.168.0.0/16,10.0.0.0/8,172.16.0.0/12");
-            for (int i = 0; i < AiBypassDomains.Length; i++)
-            {
-                sb.Append(',').Append(AiBypassDomains[i]).Append(",.").Append(AiBypassDomains[i]);
-            }
-            return sb.ToString();
+            return "localhost,127.0.0.1,127.0.0.0/8,::1,[::1],192.168.0.0/16,10.0.0.0/8,172.16.0.0/12";
         }
 
         private static void TryConfigureGeckoUserJs(string exePath, int socksPort, bool enable)
