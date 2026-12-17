@@ -1566,7 +1566,7 @@ function Diagnose-AppTraffic($app) {
             $remPort = [int]$c.RemotePort
             $locIp = [string]$c.LocalAddress
 
-            $isLoop = ($remIp -eq "127.0.0.1" -or $remIp -eq "::1" -or $remIp -eq "0.0.0.0" -or $remIp -eq "::")
+            $isLoop = ($remIp -like "127.*" -or $remIp -eq "::1" -or $remIp -eq "0.0.0.0" -or $remIp -eq "::")
             $isLan = ($remIp -like "192.168.*" -or $remIp -like "10.*" -or $remIp -like "fe80:*" -or $remIp -like "169.254.*")
             if (-not $isLan -and $remIp -match '^172\.(1[6-9]|2[0-9]|3[0-1])\.') { $isLan = $true }
 
@@ -1824,7 +1824,7 @@ function Invoke-AppAutoFix($app) {
         $backendPort = $appPort + 10000
         if ((-not (Test-PortListening $backendPort)) -or (-not (Test-PortListening $appPort))) {
             Write-DaemonLog "AutoFix detected missing proxy listener for '$appName' (shield=:$appPort, backend=:$backendPort); restarting xray..."
-            Start-Xray $true | Out-Null
+            Start-Xray $true -ForceHy2Restart | Out-Null
             Sync-AppProxyShieldPorts
         }
     }
@@ -1958,13 +1958,15 @@ function Invoke-AppAutoFix($app) {
 
     $relaunch = (-not [string]::IsNullOrWhiteSpace($launchExe))
     $relaunchJson = if ($relaunch) { "true" } else { "false" }
+    $fullVpnJson = if ([bool]$script:state.full_vpn) { "true" } else { "false" }
     $msg = "Готово: закрыто процессов=$killedCount"
     if ($addedCidrs.Count -gt 0) { $msg += ", добавлено подсетей=$($addedCidrs.Count)" }
     if ($relaunch) { $msg += ", перезапуск..." }
 
     Write-DaemonLog "AutoFix app='$appName' killed=$killedCount addedCidrs=$($addedCidrs.Count) relaunch=$relaunch exe='$launchExe'"
-    return ('{{"ok":true,"relaunch":{0},"exe":"{1}","mode":"{2}","port":{3},"http_port":{4},"killed":{5},"added_cidrs":{6},"message":"{7}"}}' -f `
+    return ('{{"ok":true,"relaunch":{0},"full_vpn":{1},"exe":"{2}","mode":"{3}","port":{4},"http_port":{5},"killed":{6},"added_cidrs":{7},"message":"{8}"}}' -f `
         $relaunchJson,
+        $fullVpnJson,
         (Escape-JsonAscii $launchExe),
         (Escape-JsonAscii $mode),
         $appPort,

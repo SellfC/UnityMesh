@@ -1956,7 +1956,14 @@ public static class UnityMeshControlHttpServer {
         StringBuilder sb = new StringBuilder();
         sb.Append("function FindProxyForURL(url, host) {\n");
         sb.Append("  var h = (host || \"\").toLowerCase().replace(/\\.$/, \"\");\n");
-        sb.Append("  if (!h || h.indexOf(\".\") === -1 || h === \"localhost\" || h === \"::1\" || h === \"[::1]\" || ");
+        sb.Append("  if (!h) return \"DIRECT\";\n");
+        sb.Append("  var isV6 = (h.indexOf(\":\") !== -1);\n");
+        sb.Append("  var hb = (h.charAt(0) === \"[\" && h.charAt(h.length - 1) === \"]\") ? h.slice(1, -1) : h;\n");
+        sb.Append("  if (isV6) {\n");
+        sb.Append("    if (hb === \"::1\" || /^f[cd][0-9a-f]{0,2}:/.test(hb) || /^fe[89ab][0-9a-f]:/.test(hb) || /^::ffff:(127\\.|10\\.|192\\.168\\.|169\\.254\\.|172\\.(1[6-9]|2\\d|3[01])\\.)/.test(hb)) return \"DIRECT\";\n");
+        sb.Append("    return \"SOCKS5 127.0.0.1:").Append(proxyPort).Append("\";\n");
+        sb.Append("  }\n");
+        sb.Append("  if (h.indexOf(\".\") === -1 || h === \"localhost\" || ");
         sb.Append("/^127\\./.test(h) || /^10\\./.test(h) || /^192\\.168\\./.test(h) || /^169\\.254\\./.test(h) || ");
         sb.Append("/^172\\.(1[6-9]|2\\d|3[01])\\./.test(h)) return \"DIRECT\";\n");
         sb.Append("  var d = [");

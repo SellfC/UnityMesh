@@ -158,6 +158,7 @@ namespace UnityMeshVPNApp
     {
         public bool Ok;
         public bool Relaunch;
+        public bool FullVpn;
         public string Exe = "";
         public string Mode = "";
         public int Port;

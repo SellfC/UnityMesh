@@ -392,7 +392,7 @@ function Prepare-XrayRuntimeConfig([bool]$vpnOn) {
         $localDnsIp = if ($script:cachedLocalDns -match '^\d{1,3}(\.\d{1,3}){3}$' -and ($script:cachedLocalDns -notmatch '^(127\.|172\.20\.0\.)')) { $script:cachedLocalDns } else { "77.88.8.8" }
         if ($script:aiBypassDomains -and $script:aiBypassDomains.Count -gt 0) {
             $aiDnsDoms = @($script:aiBypassDomains | ForEach-Object { "domain:" + $_ })
-            $dnsServers += ('{{"address":"{0}","domains":{1},"skipFallback":false}}' -f (Escape-JsonAscii $localDnsIp), (Format-JsonStringArray $aiDnsDoms))
+            $dnsServers += ('{{"address":"{0}","domains":{1},"skipFallback":true}}' -f (Escape-JsonAscii $localDnsIp), (Format-JsonStringArray $aiDnsDoms))
         }
         if ([bool]$script:state.bypass_ru) {
             $ruDns = $localDnsIp

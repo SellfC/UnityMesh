@@ -992,7 +992,6 @@ namespace UnityMeshVPNApp
             string appName = app.Name;
             string appExe = app.Exe ?? "";
             string appMode = app.Mode ?? "";
-            bool diagFullVpn = (_lastStatus != null && _lastStatus.FullVpn);
             Task.Factory.StartNew(delegate()
             {
                 return CallAppDiagnose(appId);
@@ -1037,7 +1036,7 @@ namespace UnityMeshVPNApp
                             {
                                 try
                                 {
-                                    LaunchAppProcess(fix.Exe, fix.Mode, fix.Port, fix.HttpPort, diagFullVpn);
+                                    LaunchAppProcess(fix.Exe, fix.Mode, fix.Port, fix.HttpPort, fix.FullVpn);
                                     Thread.Sleep(2500);
                                 }
                                 catch (Exception lex)
@@ -1097,10 +1096,24 @@ namespace UnityMeshVPNApp
             return mode == "chromium_policy" || mode == "gecko" || mode == "chromium_lnk";
         }
 
+        internal static bool ShouldGracefulCloseTarget(string mode, string exePath)
+        {
+            if (!ShouldGracefulCloseBeforeAutoFix(mode)) return false;
+            if (string.IsNullOrWhiteSpace(exePath)) return false;
+            string clean = exePath.Trim().Trim('"');
+            try
+            {
+                return System.IO.Path.IsPathRooted(clean) && File.Exists(clean);
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
         private static void TryGracefulCloseBrowserSession1(string exePath, string mode)
         {
-            if (string.IsNullOrWhiteSpace(exePath)) return;
-            if (!ShouldGracefulCloseBeforeAutoFix(mode)) return;
+            if (!ShouldGracefulCloseTarget(mode, exePath)) return;
             string procName = "";
             try { procName = System.IO.Path.GetFileNameWithoutExtension(exePath.Trim().Trim('"')); } catch { }
             if (string.IsNullOrWhiteSpace(procName)) return;

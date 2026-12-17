@@ -273,7 +273,7 @@ function Invoke-ControlRoute($client, [string]$method, [string]$path, [string]$b
                             $null = Select-WorkingProfile "manual reconnect fallback" $true $true
                         }
                         $plan = Get-ActiveTunPlan
-                        Start-Xray $true | Out-Null
+                        Start-Xray $true -ForceHy2Restart | Out-Null
                         if ($plan.need_singbox) {
                             Refresh-NetCache -Force
                             $tunUp = ($null -ne (Get-NetIPInterface -InterfaceAlias "unitymesh-discord" -AddressFamily IPv4 -ErrorAction SilentlyContinue))
@@ -744,8 +744,21 @@ function Invoke-ControlRoute($client, [string]$method, [string]$path, [string]$b
                     $isMatch = ($exPathNorm -eq $normExe) -or $isBrowserKeyMatch -or (((-not $hasDirNew) -or (-not $hasDirEx)) -and ($exLeaf -eq $exeLeaf))
                     if ($isMatch) {
                         $existing.enabled = $true
+                        $idMigrated = $false
                         if ($bSpec) {
                             $existing.mode = $bSpec.mode
+                            if (([string]$existing.id) -match '^app-\d+$') {
+                                $safeDupKey = ($bSpec.key -replace '[^a-z0-9_-]', '')
+                                if (-not [string]::IsNullOrWhiteSpace($safeDupKey)) {
+                                    $canonDupId = "browser-" + $safeDupKey
+                                    if ($null -eq (Get-AppById $canonDupId)) {
+                                        $oldDupId = [string]$existing.id
+                                        $existing.id = $canonDupId
+                                        $idMigrated = $true
+                                        Write-DaemonLog "Migrated legacy browser entry id=$oldDupId -> $canonDupId ('$($existing.name)')"
+                                    }
+                                }
+                            }
                         }
                         if ($exe.Contains("\") -or $exe.Contains("/")) {
                             $existing.exe = $exe
@@ -762,7 +775,7 @@ function Invoke-ControlRoute($client, [string]$method, [string]$path, [string]$b
                         Sync-AppProxyShieldPorts
                         if ($existing.id -eq "spotify") { Sync-SpotifyPrefs }
                         if ($script:vpnEnabled) {
-                            $canHotReuse = ([int]$existing.port -gt 0 -and (Test-PortListening ([int]$existing.port + 10000)))
+                            $canHotReuse = ((-not $idMigrated) -and [int]$existing.port -gt 0 -and (Test-PortListening ([int]$existing.port + 10000)))
                             if ((-not $canHotReuse) -or (-not (Hot-UpdateXrayRouting))) {
                                 Start-Xray $true | Out-Null
                             }

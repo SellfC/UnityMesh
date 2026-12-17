@@ -341,7 +341,7 @@ try {
                     $ec = if ($script:xrayProc) { $script:xrayProc.ExitCode } else { "null" }
                     Write-DaemonLog "Watchdog: xray.exe stopped (exit=$ec), restarting..."
                     $script:socksDeadStreak = 0
-                    Start-Xray $true | Out-Null
+                    Start-Xray $true -ForceHy2Restart | Out-Null
                 } elseif ($null -ne $curWProf -and $curWProf.network -eq "hy2_udp" -and ($null -eq $script:hy2Proc -or $script:hy2Proc.HasExited)) {
                     $hec = if ($script:hy2Proc) { $script:hy2Proc.ExitCode } else { "null" }
                     Write-DaemonLog "Watchdog: Hysteria2 relay stopped (exit=$hec), restarting..."
@@ -365,7 +365,7 @@ try {
                         if ($script:socksDeadStreak -ge 3) {
                             Write-DaemonLog "Watchdog: xray.exe alive (PID=$($script:xrayProc.Id)) but SOCKS :20808/:20812 unresponsive 3x; restarting..."
                             $script:socksDeadStreak = 0
-                            Start-Xray $true | Out-Null
+                            Start-Xray $true -ForceHy2Restart | Out-Null
                         }
                     }
                 }

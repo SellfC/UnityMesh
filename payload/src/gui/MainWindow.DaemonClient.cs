@@ -285,6 +285,7 @@ namespace UnityMeshVPNApp
 
                 res.Ok = GetBool(d, "ok");
                 res.Relaunch = GetBool(d, "relaunch");
+                res.FullVpn = GetBool(d, "full_vpn");
                 res.Exe = GetStr(d, "exe");
                 res.Mode = GetStr(d, "mode");
                 res.Port = GetInt(d, "port");

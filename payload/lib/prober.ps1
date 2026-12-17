@@ -1748,6 +1748,7 @@ function Stop-UnityMeshProcesses {
     Stop-ByExactPath $xrayExe
     $script:sbProc = $null
     $script:hy2Proc = $null
+    $script:hy2ActiveConfigJson = ""
     $script:xrayProc = $null
     $script:xrayMode = "stopped"
 }
@@ -1774,7 +1775,7 @@ function Test-SocksListening {
     return ((Test-PortListening 20808) -and (Test-PortListening 20812))
 }
 
-function Start-Xray([bool]$vpnOn) {
+function Start-Xray([bool]$vpnOn, [switch]$ForceHy2Restart) {
     $mode = if ($vpnOn) { "proxy" } else { "direct" }
     try {
         [UnityMeshHttpProxyShield]::BeginRecovery()
@@ -1789,7 +1790,7 @@ function Start-Xray([bool]$vpnOn) {
         return $null
     }
     if ($vpnOn -and $curProf.network -eq "hy2_udp") {
-        $hy2Ok = Start-Hy2Relay $curProf
+        $hy2Ok = Start-Hy2Relay $curProf -ForceRestart:$ForceHy2Restart
         if ($null -eq $hy2Ok) {
             Write-DaemonLog "ERROR: Aborting Start-Xray because Hysteria2 relay failed to start."
             $script:xrayMode = "stopped"
@@ -2252,7 +2253,7 @@ function Step-HealthProbe {
             $script:healthFailCount = 0
             if ($found) {
                 $script:failoverStreak = 0
-                Start-Xray $true | Out-Null
+                Start-Xray $true -ForceHy2Restart | Out-Null
                 if ([bool]$script:state.full_vpn) {
                     Sync-SingBoxAndNrpt
                 } else {
@@ -2633,7 +2634,7 @@ function Step-WakeRecovery {
         }
         $plan = Get-ActiveTunPlan
         $actProf = Get-ActiveProfile
-        Start-Xray $true | Out-Null
+        Start-Xray $true -ForceHy2Restart | Out-Null
         $script:lastHealthProbeAt = (Get-Date).AddSeconds(-($script:healthIntervalSec - 3))
         $script:lastHealthProbeMono = (Get-MonoSec) - [double]($script:healthIntervalSec - 3)
         if ($plan.need_singbox) {
@@ -2716,7 +2717,7 @@ function Invoke-NetChangeRecovery([string]$reason, $fp) {
         $script:failoverStreak = 0
         $script:highRttStreak = 0
         $found = Select-WorkingProfile $reason $false
-        Start-Xray $true | Out-Null
+        Start-Xray $true -ForceHy2Restart | Out-Null
         if (-not $found) {
             $script:lastHealthProbeAt = (Get-Date).AddSeconds(-($script:healthIntervalSec - 3))
             $script:lastHealthProbeMono = (Get-MonoSec) - [double]($script:healthIntervalSec - 3)
