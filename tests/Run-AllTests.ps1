@@ -402,6 +402,497 @@ try {
         $asmSvc = [System.Reflection.Assembly]::LoadFrom($svcExe)
         Assert-True ($null -ne $asmSvc.EntryPoint) "UnityMeshService.exe missing EntryPoint"
     }
+
+    Invoke-TestCase "T11_AI_Bypass_Xray_SingBox_Browsers" {
+        # 1. Authoritative AI bypass list & helper checks (positive + negative)
+        Assert-True ($null -ne $script:aiBypassDomains -and $script:aiBypassDomains.Count -ge 25) "Missing or incomplete aiBypassDomains list"
+        $requiredAiHosts = @(
+            "gemini.google.com", "bard.google.com", "gemini.google", "gemini.gstatic.com", "geminiweb-pa.clients6.google.com",
+            "aistudio.google.com", "ai.studio", "makersuite.google.com", "alkalimakersuite-pa.clients6.google.com", "generativelanguage.googleapis.com", "ai.google.dev",
+            "chatgpt.com", "api.chatgpt.com", "openai.com", "auth.openai.com", "api.openai.com", "oaistatic.com", "cdn.oaistatic.com", "oaiusercontent.com", "files.oaiusercontent.com", "chatgpt.livekit.cloud",
+            "claude.ai", "api.claude.ai", "anthropic.com", "api.anthropic.com", "claude.com", "platform.claude.com", "claudeusercontent.com", "bridge.claudeusercontent.com",
+            "notebooklm.google.com", "notebooklm.google", "notebook.google.com", "notebook.google", "notebooklm-pa.googleapis.com",
+            "labs.google", "labs.google.com", "flow.google.com", "aisandbox-pa.googleapis.com", "aisandbox-pa-webchannel.clients6.google.com"
+        )
+        foreach ($h in $requiredAiHosts) {
+            Assert-True (Test-IsAiBypassDomain $h) "Expected AI host to match bypass: $h"
+        }
+
+        $mustStayProxied = @(
+            "youtube.com", "www.youtube.com", "googlevideo.com", "rr1---sn.googlevideo.com", "i.ytimg.com", "yt3.ggpht.com",
+            "google.com", "www.google.com", "accounts.google.com", "mail.google.com", "drive.google.com", "docs.google.com",
+            "play.google.com", "googleapis.com", "ajax.googleapis.com", "fonts.googleapis.com", "gstatic.com", "www.gstatic.com",
+            "clients6.google.com", "signaler-pa.clients6.google.com", "cloudcode-pa.googleapis.com", "daily-cloudcode-pa.googleapis.com"
+        )
+        foreach ($pHost in $mustStayProxied) {
+            Assert-True (-not (Test-IsAiBypassDomain $pHost)) "Broad/non-AI host must NOT be bypassed: $pHost"
+        }
+
+        # 2. Xray routing rules in BOTH Split-VPN and Full VPN (and bypass_ru=$false)
+        $origFull = [bool]$script:state.full_vpn
+        $origBypassRu = [bool]$script:state.bypass_ru
+        $origCustDirect = @($script:state.custom_direct_domains)
+        $origCustProxy = @($script:state.custom_proxy_domains)
+        $origSubs = $script:subscriptions
+        $origActProf = $script:state.active_profile
+        try {
+            $script:state.custom_direct_domains = @()
+            $script:state.custom_proxy_domains = @("youtube.com", "chatgpt.com")
+            foreach ($fullFlag in @($false, $true)) {
+                $script:state.full_vpn = $fullFlag
+                $script:state.bypass_ru = $false
+                $rJson = Build-XrayRoutingRules @("in-browser-chrome", "in-singbox") @() $true
+                $rObj = $rJson | ConvertFrom-Json
+                $aiRuleIdx = -1
+                $proxyRuleIdx = -1
+                $aiRuleDoms = @()
+                for ($i = 0; $i -lt $rObj.rules.Count; $i++) {
+                    $rl = $rObj.rules[$i]
+                    if ($rl.outboundTag -eq "direct" -and $rl.domain -and ($rl.domain -contains "domain:gemini.google.com")) {
+                        $aiRuleIdx = $i
+                        $aiRuleDoms = @($rl.domain)
+                    }
+                    if ($rl.outboundTag -eq "proxy" -and $rl.inboundTag -and (-not $rl.domain) -and $proxyRuleIdx -lt 0) {
+                        $proxyRuleIdx = $i
+                    }
+                }
+                Assert-True ($aiRuleIdx -ge 0) "Missing AI direct rule in Xray routing (full_vpn=$fullFlag)"
+                Assert-True ($proxyRuleIdx -gt $aiRuleIdx) "AI direct rule must precede catch-all proxy rule (full_vpn=$fullFlag)"
+                foreach ($mustDom in @("domain:gemini.google.com", "domain:bard.google.com", "domain:aistudio.google.com", "domain:generativelanguage.googleapis.com", "domain:chatgpt.com", "domain:openai.com", "domain:oaistatic.com", "domain:oaiusercontent.com", "domain:claude.ai", "domain:anthropic.com", "domain:claude.com", "domain:notebooklm.google.com", "domain:notebooklm.google", "domain:labs.google", "domain:flow.google.com", "domain:aisandbox-pa.googleapis.com")) {
+                    Assert-True ($aiRuleDoms -contains $mustDom) "Xray AI direct rule missing $mustDom (full_vpn=$fullFlag)"
+                }
+                foreach ($forbidDom in @("domain:google.com", "domain:googleapis.com", "domain:youtube.com", "domain:gstatic.com", "domain:clients6.google.com")) {
+                    Assert-True ($aiRuleDoms -notcontains $forbidDom) "Xray AI direct rule contains overly broad domain $forbidDom"
+                }
+            }
+
+            # Verify Prepare-XrayRuntimeConfig passes real xray -test and has local DNS rule for AI domains
+            $testSubNode = Parse-SubscriptionUri "vless://11111111-2222-3333-4444-555555555555@93.184.216.34:443?type=xhttp&security=tls&sni=example.com&fp=chrome#AI_Test" "sub_ai" 0
+            $script:subscriptions = New-Object System.Collections.ArrayList
+            [void]$script:subscriptions.Add([ordered]@{ id = "sub_ai"; name = "Test"; url = "https://example.com"; nodes = @($testSubNode) })
+            $script:state.active_profile = $testSubNode.id
+            $script:state.full_vpn = $false
+            $script:state.bypass_ru = $false
+            $xrPath = Prepare-XrayRuntimeConfig $true
+            Assert-True (-not [string]::IsNullOrWhiteSpace($xrPath) -and (Test-Path -LiteralPath $xrPath)) "Prepare-XrayRuntimeConfig failed"
+            $xrObj = ([System.IO.File]::ReadAllText($xrPath, $utf8NoBom)) | ConvertFrom-Json
+            $hasAiDns = $false
+            foreach ($ds in $xrObj.dns.servers) {
+                if ($ds.domains -and ($ds.domains -contains "domain:gemini.google.com") -and ($ds.domains -contains "domain:chatgpt.com")) {
+                    $hasAiDns = $true
+                }
+            }
+            Assert-True $hasAiDns "Xray runtime DNS missing local resolution rule for AI bypass domains"
+            & $xrayExe run -test -c $xrPath >$null 2>$null
+            Assert-Equal $LASTEXITCODE 0 "Generated xray.runtime.json with AI bypass failed xray -test"
+
+            # 3. sing-box runtime config (Split Mini-TUN + Full VPN) & Get-ActiveTunPlan exclusion
+            foreach ($fullFlag in @($false, $true)) {
+                $script:state.full_vpn = $fullFlag
+                $script:state.bypass_ru = $false
+                $planSb = [ordered]@{
+                    discord_on            = $true
+                    serein_on             = $false
+                    telegram_on           = $false
+                    full_vpn              = $fullFlag
+                    custom_discord_voice  = $false
+                    custom_telegram_cidrs = $false
+                    custom_domains        = @()
+                    cdn_proxy_domains     = @("rbxcdn.com")
+                    extra_cidrs           = @()
+                    domains               = @("discord.com")
+                    procs                 = @("Discord.exe")
+                    need_singbox          = $true
+                }
+                $sbPath = Prepare-SingBoxRuntimeConfig $planSb
+                Assert-True (-not [string]::IsNullOrWhiteSpace($sbPath) -and (Test-Path -LiteralPath $sbPath)) "Prepare-SingBoxRuntimeConfig failed (full_vpn=$fullFlag)"
+                $sbObj = ([System.IO.File]::ReadAllText($sbPath, $utf8NoBom)) | ConvertFrom-Json
+                $hasAiRoute = $false
+                $hasAgProc = $false
+                foreach ($rr in $sbObj.route.rules) {
+                    if ($rr.outbound -eq "direct" -and $rr.domain_suffix -and ($rr.domain_suffix -contains "gemini.google.com") -and ($rr.domain_suffix -contains "chatgpt.com") -and ($rr.domain_suffix -contains "claude.ai") -and ($rr.domain_suffix -contains "labs.google") -and ($rr.domain_suffix -contains "notebooklm.google.com") -and ($rr.domain_suffix -contains "aistudio.google.com")) {
+                        Assert-True ($rr.domain_suffix -notcontains "google.com" -and $rr.domain_suffix -notcontains "googleapis.com" -and $rr.domain_suffix -notcontains "youtube.com") "sing-box AI direct rule too broad"
+                        $hasAiRoute = $true
+                    }
+                    if ($rr.outbound -eq "direct" -and $rr.process_name -and ($rr.process_name -contains "ag_unlocker.exe") -and ($rr.process_name -contains "ag_dns.exe") -and ($rr.process_name -contains "ag_launch.exe")) {
+                        $hasAgProc = $true
+                    }
+                }
+                Assert-True $hasAiRoute "sing-box missing AI direct route rule (full_vpn=$fullFlag)"
+                Assert-True $hasAgProc "sing-box missing ag_unlocker.exe/ag_dns.exe/ag_launch.exe direct process rule (full_vpn=$fullFlag)"
+                $hasSbAiDns = $false
+                foreach ($dr in $sbObj.dns.rules) {
+                    if ($dr.server -eq "dns-local" -and $dr.domain_suffix -and ($dr.domain_suffix -contains "gemini.google.com") -and ($dr.domain_suffix -contains "chatgpt.com")) {
+                        $hasSbAiDns = $true
+                    }
+                }
+                Assert-True $hasSbAiDns "sing-box missing dns-local rule for AI bypass domains (full_vpn=$fullFlag)"
+                & $sbExe check -c $sbPath >$null 2>$null
+                Assert-Equal $LASTEXITCODE 0 "Generated sing-box.runtime.json (full_vpn=$fullFlag) failed sing-box check"
+            }
+
+            # Get-ActiveTunPlan must exclude AI bypass domains even if in custom_proxy_domains
+            $script:state.full_vpn = $false
+            $script:state.custom_proxy_domains = @("youtube.com", "chatgpt.com", "gemini.google.com", "generativelanguage.googleapis.com")
+            $tunPlan = Get-ActiveTunPlan
+            Assert-True ($tunPlan.domains -contains "youtube.com") "Non-AI custom_proxy_domain youtube.com should stay in TUN plan"
+            Assert-True ($tunPlan.domains -notcontains "chatgpt.com") "chatgpt.com must not enter TUN/NRPT plan"
+            Assert-True ($tunPlan.domains -notcontains "gemini.google.com") "gemini.google.com must not enter TUN/NRPT plan"
+            Assert-True ($tunPlan.domains -notcontains "generativelanguage.googleapis.com") "generativelanguage.googleapis.com must not enter TUN/NRPT plan"
+
+            # 4. Chromium ProxyBypassList + Full-VPN Chrome policy suspension + Gecko no_proxies_on
+            $chBypass = Get-ChromiumProxyBypassList ","
+            Assert-True ($chBypass.Contains("127.0.0.0/8") -and $chBypass.Contains("[::1]")) "Chromium bypass must include 127.0.0.0/8 (for ag_dns 127.65.71.x) and [::1]"
+            Assert-True ($chBypass.Contains("gemini.google.com") -and $chBypass.Contains("*.gemini.google.com")) "Chromium bypass missing gemini.google.com wildcard pair"
+            Assert-True ($chBypass.Contains("chatgpt.com") -and $chBypass.Contains("*.chatgpt.com") -and $chBypass.Contains("openai.com") -and $chBypass.Contains("*.openai.com")) "Chromium bypass missing ChatGPT/OpenAI"
+            Assert-True ($chBypass.Contains("claude.ai") -and $chBypass.Contains("*.claude.ai") -and $chBypass.Contains("anthropic.com") -and $chBypass.Contains("*.anthropic.com")) "Chromium bypass missing Claude/Anthropic"
+            Assert-True ($chBypass.Contains("notebooklm.google.com") -and $chBypass.Contains("aistudio.google.com") -and $chBypass.Contains("labs.google") -and $chBypass.Contains("flow.google.com") -and $chBypass.Contains("aisandbox-pa.googleapis.com")) "Chromium bypass missing NotebookLM/AI Studio/Flow"
+            Assert-True (-not ($chBypass -match '(^|,)(\*\.)?(google\.com|googleapis\.com|youtube\.com)(,|$)')) "Chromium bypass contains broad Google/YouTube domain"
+
+            foreach ($extraAi in @("robinfrontend-pa.googleapis.com", "proactivebackend-pa.googleapis.com", "alkalicore-pa.clients6.google.com", "openai-api.arkoselabs.com", "claudemcpcontent.com", "notebooklm-pa.clients6.google.com", "aisandbox-pa.clients6.google.com", "flow.google")) {
+                Assert-True (Test-IsAiBypassDomain $extraAi) "Missing specific AI subrequest domain: $extraAi"
+            }
+            Assert-True (-not (Test-IsAiBypassDomain "arkoselabs.com")) "Must not bypass broad arkoselabs.com"
+
+            $splitPol = Get-DesiredChromiumProxyPolicy 10820 $false
+            Assert-True (-not [string]::IsNullOrWhiteSpace($splitPol)) "Expected ProxySettings JSON in Split-VPN"
+            $splitPolObj = $splitPol | ConvertFrom-Json
+            Assert-Equal $splitPolObj.ProxyMode "fixed_servers" "Split-VPN ProxyMode mismatch"
+            Assert-Equal $splitPolObj.ProxyServer "socks5://127.0.0.1:10820" "Split-VPN ProxyServer mismatch"
+            Assert-True ($splitPolObj.ProxyBypassList.Contains("gemini.google.com")) "Split-VPN ProxyBypassList missing AI bypass"
+
+            $fullPol = Get-DesiredChromiumProxyPolicy 10820 $true
+            Assert-Equal $fullPol "" "Full VPN must suspend Chromium ProxySettings so chrome.proxy stays free for AI Unlocker"
+
+            $geckoNoProxy = Get-GeckoNoProxiesOn
+            Assert-True ($geckoNoProxy.Contains("127.0.0.0/8")) "Gecko no_proxies_on missing 127.0.0.0/8"
+            Assert-True ($geckoNoProxy.Contains("chatgpt.com, .chatgpt.com") -and $geckoNoProxy.Contains("gemini.google.com, .gemini.google.com") -and $geckoNoProxy.Contains("claude.ai, .claude.ai") -and $geckoNoProxy.Contains("notebooklm.google.com, .notebooklm.google.com") -and $geckoNoProxy.Contains("labs.google, .labs.google") -and $geckoNoProxy.Contains("aistudio.google.com, .aistudio.google.com")) "Gecko no_proxies_on must list both apex and leading-dot for AI domains"
+            Assert-True (-not $geckoNoProxy.Contains("*")) "Gecko no_proxies_on must not contain '*' wildcards"
+
+            # 5. Exact C# <-> PS1 AI bypass domain parity check
+            $guiAppsCs = [System.IO.File]::ReadAllText((Join-Path $repoRoot "payload\src\gui\MainWindow.Apps.cs"), [System.Text.Encoding]::UTF8)
+            $mCsArr = [regex]::Match($guiAppsCs, '(?s)AiBypassDomains\s*=\s*new\s+string\[\]\s*\{(.*?)\};')
+            Assert-True $mCsArr.Success "Could not find AiBypassDomains array in MainWindow.Apps.cs"
+            $csDomains = @([regex]::Matches($mCsArr.Groups[1].Value, '"([^"]+)"') | ForEach-Object { $_.Groups[1].Value.ToLowerInvariant() } | Sort-Object -Unique)
+            $psDomains = @($script:aiBypassDomains | ForEach-Object { ([string]$_).ToLowerInvariant() } | Sort-Object -Unique)
+            Assert-Equal ($csDomains -join ",") ($psDomains -join ",") "MainWindow.Apps.cs AiBypassDomains drifted out of sync with subscriptions.ps1"
+        } finally {
+            $script:state.full_vpn = $origFull
+            $script:state.bypass_ru = $origBypassRu
+            $script:state.custom_direct_domains = $origCustDirect
+            $script:state.custom_proxy_domains = $origCustProxy
+            $script:subscriptions = $origSubs
+            $script:state.active_profile = $origActProf
+        }
+    }
+
+    Invoke-TestCase "T12_Chrome_Add_Remove_ReAdd_And_Watchdog_Perf" {
+        $origApps = @($script:state.apps)
+        $origIgnored = @($script:state.ignored_exes)
+        $origVpnEnabled = $script:vpnEnabled
+        $origVpnStarting = $script:vpnStarting
+        try {
+            $fakeAppsRoot = Join-Path $script:testTempRoot "fakeapps"
+            $fakeChromeDir = Join-Path $fakeAppsRoot "FakeProgFiles\Google\Chrome\Application"
+            $fakeChromeDir86 = Join-Path $fakeAppsRoot "FakeProgFiles86\Google\Chrome\Application"
+            New-Item -ItemType Directory -Force -Path $fakeChromeDir, $fakeChromeDir86 | Out-Null
+            $fakeChromeExe = Join-Path $fakeChromeDir "chrome.exe"
+            $fakeChromeExe86 = Join-Path $fakeChromeDir86 "chrome.exe"
+            [System.IO.File]::WriteAllBytes($fakeChromeExe, [System.Text.Encoding]::ASCII.GetBytes("MZ_FAKE_CHROME_WITH_api.openai.com_STRING"))
+            [System.IO.File]::WriteAllBytes($fakeChromeExe86, [System.Text.Encoding]::ASCII.GetBytes("MZ_FAKE_CHROME_86"))
+
+            # 1. Resolve-CustomAppPreset must NEVER binary-scan known browsers
+            $brPreset = Resolve-CustomAppPreset $fakeChromeExe
+            Assert-True ($null -eq $brPreset) "Resolve-CustomAppPreset must return null for browsers (must not scan chrome.exe)"
+
+            # Non-browser scan caching check
+            $fakeAppExe = Join-Path $fakeAppsRoot "custom-ai-client.exe"
+            [System.IO.File]::WriteAllBytes($fakeAppExe, [System.Text.Encoding]::ASCII.GetBytes("MZ_APP_api.twitch.tv_BIN"))
+            $p1 = Scan-ExeForEcosystemDomains $fakeAppExe
+            Assert-True ($null -ne $p1 -and $p1.domains.Contains("twitch.tv")) "Expected scan match for non-browser exe"
+            $p2 = Scan-ExeForEcosystemDomains $fakeAppExe
+            Assert-True ($null -ne $p2 -and $p2.domains.Contains("twitch.tv")) "Expected cached scan hit"
+
+            # 2. Fast Win32 IPv4 default route metrics (< 200ms vs 2000-3400ms Get-NetRoute)
+            $swRt = [System.Diagnostics.Stopwatch]::StartNew()
+            $rtMap = [UnityMeshFastProber]::GetDefaultIpv4RouteMetrics()
+            $swRt.Stop()
+            Assert-True ($null -ne $rtMap) "GetDefaultIpv4RouteMetrics returned null"
+            Assert-True ($swRt.ElapsedMilliseconds -lt 250) "GetDefaultIpv4RouteMetrics too slow: $($swRt.ElapsedMilliseconds)ms"
+
+            # 3. Add -> Duplicate Add -> Remove -> Re-Add Google Chrome via Invoke-ControlRoute (zero live side effects)
+            $script:state.apps = @(New-DefaultApps $true)
+            $script:state.ignored_exes = @($fakeChromeExe86.ToLowerInvariant())
+            $script:vpnEnabled = $true
+            $script:vpnStarting = $false
+
+            $counters = [ordered]@{ xray = 0; singbox = 0; applyBrowser = 0; removeBrowser = 0; shield = 0; webview = 0; lastStatus = 0; lastBody = "" }
+            function Send-HttpResponse($client, [int]$statusCode, [string]$statusText, [string]$jsonBody) { $counters.lastStatus = $statusCode; $counters.lastBody = $jsonBody }
+            function Start-Xray([bool]$vpnOn) { $counters.xray++; return $true }
+            function Sync-SingBoxAndNrpt { $counters.singbox++ }
+            function Apply-BrowserAutoConfig($app) { $counters.applyBrowser++ }
+            function Remove-BrowserAutoConfig($app) { $counters.removeBrowser++ }
+            function Sync-WebViewProxyPolicies { $counters.webview++ }
+            function Sync-AppProxyShieldPorts { $counters.shield++ }
+            function Flush-SystemDnsCache { }
+
+            $addBody = ('{{"name":"Google Chrome","exe":"{0}","mode":"chromium_policy","domains":""}}' -f (Escape-JsonAscii $fakeChromeExe))
+            Invoke-ControlRoute $null "POST" "/apps/add" $addBody
+            Assert-Equal $counters.lastStatus 200 "POST /apps/add Chrome HTTP status"
+            $chromeApps = @($script:state.apps | Where-Object { $_.exe -eq $fakeChromeExe })
+            Assert-Equal $chromeApps.Count 1 "Expected exactly 1 Chrome app after add"
+            Assert-Equal $chromeApps[0].id "browser-chrome" "Manual Chrome add should use canonical id 'browser-chrome'"
+            Assert-Equal $chromeApps[0].mode "chromium_policy" "Chrome mode must be chromium_policy"
+            Assert-Equal $chromeApps[0].domains "" "Chrome must not have Mini-TUN domains"
+            Assert-Equal $counters.singbox 0 "Adding chromium_policy browser with empty domains must NOT restart sing-box/NRPT"
+            Assert-Equal $counters.applyBrowser 1 "Expected Apply-BrowserAutoConfig once on add"
+            Assert-Equal $script:state.ignored_exes.Count 0 "Adding Chrome must clear matching chrome ignored_exes entry even from alternate path"
+
+            # Duplicate add via alternate Chrome path must NOT create a duplicate entry or restart sing-box
+            $addDupBody = ('{{"name":"Google Chrome","exe":"{0}","mode":"proxy_env","domains":""}}' -f (Escape-JsonAscii $fakeChromeExe86))
+            Invoke-ControlRoute $null "POST" "/apps/add" $addDupBody
+            Assert-Equal $counters.lastStatus 200 "Duplicate POST /apps/add status"
+            $allChromes = @($script:state.apps | Where-Object { ([string]$_.id).StartsWith("browser-chrome") -or ([string]$_.exe) -like "*chrome.exe" })
+            Assert-Equal $allChromes.Count 1 "Duplicate Chrome add must not create second entry"
+            Assert-Equal $allChromes[0].mode "chromium_policy" "Duplicate Chrome reactivate must preserve chromium_policy mode"
+            Assert-Equal $counters.singbox 0 "Duplicate Chrome add must NOT restart sing-box/NRPT"
+
+            # Remove Chrome
+            Invoke-ControlRoute $null "POST" "/apps/remove" '{"id":"browser-chrome"}'
+            Assert-Equal $counters.lastStatus 200 "POST /apps/remove Chrome status"
+            Assert-Equal (@($script:state.apps | Where-Object { $_.id -eq "browser-chrome" }).Count) 0 "Chrome should be removed"
+            Assert-Equal $counters.removeBrowser 1 "Expected Remove-BrowserAutoConfig on remove"
+            Assert-Equal $counters.singbox 0 "Removing chromium_policy browser must NOT restart sing-box/NRPT"
+            Assert-True ($script:state.ignored_exes.Count -ge 1) "Removed Chrome should be added to ignored_exes"
+
+            # Re-add Chrome cleanly
+            Invoke-ControlRoute $null "POST" "/apps/add" $addBody
+            Assert-Equal $counters.lastStatus 200 "Re-add Chrome status"
+            $reAdded = @($script:state.apps | Where-Object { $_.id -eq "browser-chrome" })
+            Assert-Equal $reAdded.Count 1 "Re-added Chrome should reuse canonical id browser-chrome"
+            Assert-Equal $counters.singbox 0 "Re-adding Chrome must NOT restart sing-box/NRPT"
+
+            # 4. Invoke-AppAutoFix must verify missing backend port & restart Xray if needed (without killing real processes)
+            $counters.xray = 0
+            $counters.singbox = 0
+            function Test-PortListening([int]$port) { return $false }
+            $fixRaw = Invoke-AppAutoFix $reAdded[0]
+            $fixObj = $fixRaw | ConvertFrom-Json
+            Assert-True ([bool]$fixObj.ok) "Invoke-AppAutoFix should return ok=true"
+            Assert-True ($counters.xray -ge 1) "Invoke-AppAutoFix must restart Xray when app backend port is not listening"
+            Assert-Equal $counters.singbox 0 "Invoke-AppAutoFix for chromium_policy browser with no CIDRs must not restart sing-box"
+
+            # 5. Health probe stall-artifact guard (Test-IsHealthProbeStallArtifact)
+            Assert-True (Test-IsHealthProbeStallArtifact 158197 6.0 0.1) "158197ms on 6s probe must be detected as loop-stall artifact"
+            Assert-True (Test-IsHealthProbeStallArtifact 6166 4.0 3.5) "High wall jump must be detected as loop-stall artifact"
+            Assert-True (-not (Test-IsHealthProbeStallArtifact 1200 4.0 0.1)) "Real 1200ms latency on 4s probe must NOT be ignored"
+
+            # 6. Start-Hy2Relay reuse guard (must not restart healthy relay when config unchanged)
+            $origHy2Proc = $script:hy2Proc
+            $origHy2CfgJson = $script:hy2ActiveConfigJson
+            try {
+                $hy2Prof = Parse-SubscriptionUri "hysteria2://testpass@93.184.216.34:8443/?sni=example.com#HY_Reuse" "sub_hy" 0
+                $hy2Json = Build-Hy2SingBoxConfigJson $hy2Prof 10895 0
+                $fakeLiveProc = New-Object PSObject -Property @{ HasExited = $false; Id = 999999 }
+                $script:hy2Proc = $fakeLiveProc
+                $script:hy2ActiveConfigJson = $hy2Json
+                $hy2Ref = @{ stops = 0 }
+                function Stop-Hy2Relay { $hy2Ref.stops++ }
+                function Test-PortListening([int]$port) { return ($port -eq 10895) }
+                $reused = Start-Hy2Relay $hy2Prof
+                Assert-True ($reused.Id -eq 999999) "Start-Hy2Relay should reuse live process when config unchanged"
+                Assert-Equal $hy2Ref.stops 0 "Start-Hy2Relay must not call Stop-Hy2Relay when config unchanged"
+            } finally {
+                $script:hy2Proc = $origHy2Proc
+                $script:hy2ActiveConfigJson = $origHy2CfgJson
+            }
+
+            # 7. Full VPN toggle must call Apply-AllEnabledProxyHooks so Chrome policy suspends/restores
+            $origFullTog = [bool]$script:state.full_vpn
+            try {
+                $hookRef = @{ calls = 0 }
+                function Apply-AllEnabledProxyHooks { $hookRef.calls++ }
+                function Hot-UpdateXrayRouting { return $true }
+                Invoke-ControlRoute $null "POST" "/config/full_vpn/on" ""
+                Assert-Equal ([bool]$script:state.full_vpn) $true "full_vpn should be true after /config/full_vpn/on"
+                Assert-Equal $hookRef.calls 1 "full_vpn/on must refresh browser hooks"
+                Invoke-ControlRoute $null "POST" "/config/full_vpn/off" ""
+                Assert-Equal ([bool]$script:state.full_vpn) $false "full_vpn should be false after /config/full_vpn/off"
+                Assert-Equal $hookRef.calls 2 "full_vpn/off must refresh browser hooks"
+            } finally {
+                $script:state.full_vpn = $origFullTog
+            }
+        } finally {
+            $script:state.apps = $origApps
+            $script:state.ignored_exes = $origIgnored
+            $script:vpnEnabled = $origVpnEnabled
+            $script:vpnStarting = $origVpnStarting
+        }
+    }
+
+    Invoke-TestCase "T13_PAC_Shortcuts_FullVpnHooks_And_BrowserSyncHardening" {
+        $origApps = @($script:state.apps)
+        $origIgnored = @($script:state.ignored_exes)
+        $origFull = [bool]$script:state.full_vpn
+        $origVpnEnabled = $script:vpnEnabled
+        $origVpnStarting = $script:vpnStarting
+        try {
+            # 1. Real Windows .lnk test: Update-BrowserShortcuts must NOT truncate at 1023 chars, must stay idempotent, and must clean legacy/truncated flags
+            $lnkRoot = Join-Path $script:testTempRoot "lnk_test"
+            $operaDir = Join-Path $lnkRoot "Programs\Opera"
+            $scDir = Join-Path $lnkRoot "Shortcuts"
+            New-Item -ItemType Directory -Force -Path $operaDir, $scDir | Out-Null
+            $fakeOperaExe = Join-Path $operaDir "opera.exe"
+            [System.IO.File]::WriteAllBytes($fakeOperaExe, [System.Text.Encoding]::ASCII.GetBytes("MZ_OPERA"))
+            $lnkPath = Join-Path $scDir "Opera.lnk"
+            $wsh = New-Object -ComObject WScript.Shell
+            $sc0 = $wsh.CreateShortcut($lnkPath)
+            $sc0.TargetPath = $fakeOperaExe
+            $sc0.Arguments = "--user-flag=1"
+            $sc0.Save()
+
+            function Get-ShortcutDirs { return @($scDir) }
+            Update-BrowserShortcuts $fakeOperaExe 10821 $true
+            $sc1 = $wsh.CreateShortcut($lnkPath)
+            $args1 = [string]$sc1.Arguments
+            Assert-True ($args1.Length -lt 512) "Shortcut arguments too long (risk of 1023-char Windows .lnk truncation): len=$($args1.Length)"
+            Assert-True ($args1.Contains('--proxy-pac-url="http://127.0.0.1:10810/pac/10821.pac"')) "Shortcut missing PAC URL flag: $args1"
+            Assert-True ($args1.Contains("--force-webrtc-ip-handling-policy=disable_non_proxied_udp")) "Shortcut missing WebRTC flag (truncated?): $args1"
+            Assert-True ($args1.Contains("--user-flag=1")) "Shortcut lost existing user argument: $args1"
+
+            # Disable must restore cleanly, including repairing previously truncated --proxy-bypass-list without closing quote
+            $scTrunc = $wsh.CreateShortcut($lnkPath)
+            $scTrunc.Arguments = '--user-flag=1 --proxy-server="socks5://127.0.0.1:10821" --proxy-bypass-list="localhost;gemini.google.com;*.gemini'
+            $scTrunc.Save()
+            Update-BrowserShortcuts $fakeOperaExe 0 $false
+            $sc2 = $wsh.CreateShortcut($lnkPath)
+            Assert-Equal ([string]$sc2.Arguments) "--user-flag=1" "Update-BrowserShortcuts disable failed to clean truncated bypass flag: $($sc2.Arguments)"
+
+            # 2. Loopback HTTP PAC server check (read-only /pac/<port>.pac without token, rejecting invalid ports)
+            $pacHttpPort = ([UnityMeshFastProber]::FindFreeLoopbackPorts(1, 18940, 18990))[0]
+            [UnityMeshControlHttpServer]::UpdatePacBypassDomains([string[]]$script:aiBypassDomains)
+            [UnityMeshControlHttpServer]::Start($pacHttpPort, "pac_secret_token")
+            try {
+                $t1 = New-Object System.Net.Sockets.TcpClient("127.0.0.1", $pacHttpPort)
+                $s1 = $t1.GetStream()
+                $b1 = [System.Text.Encoding]::ASCII.GetBytes("GET /pac/10821.pac HTTP/1.1`r`nHost: 127.0.0.1`r`n`r`n")
+                $s1.Write($b1, 0, $b1.Length); $s1.Flush()
+                $r1 = (New-Object System.IO.StreamReader($s1, $utf8NoBom)).ReadToEnd()
+                $t1.Close()
+                Assert-True ($r1.Contains("200 OK") -and $r1.Contains("application/x-ns-proxy-autoconfig")) "PAC endpoint header mismatch: $r1"
+                Assert-True ($r1.Contains("SOCKS5 127.0.0.1:10821") -and $r1.Contains("gemini.google.com") -and $r1.Contains("chatgpt.com") -and $r1.Contains("claude.ai") -and $r1.Contains("labs.google")) "PAC body missing expected routing: $r1"
+                Assert-True (-not $r1.Contains("dnsResolve")) "PAC script must NOT call dnsResolve (would leak DNS)"
+
+                # Out-of-range PAC port must still be forbidden without token
+                $t2 = New-Object System.Net.Sockets.TcpClient("127.0.0.1", $pacHttpPort)
+                $s2 = $t2.GetStream()
+                $b2 = [System.Text.Encoding]::ASCII.GetBytes("GET /pac/80.pac HTTP/1.1`r`nHost: 127.0.0.1`r`n`r`n")
+                $s2.Write($b2, 0, $b2.Length); $s2.Flush()
+                $r2 = (New-Object System.IO.StreamReader($s2, $utf8NoBom)).ReadToEnd()
+                $t2.Close()
+                Assert-True ($r2.Contains("403 Forbidden")) "Out-of-range PAC port must return 403 without token: $r2"
+            } finally {
+                [UnityMeshControlHttpServer]::Stop()
+            }
+
+            # 3. Full VPN must suspend Gecko & chromium_lnk browser hooks too (not only chromium_policy)
+            $hookTrace = [ordered]@{ geckoEnable = $null; lnkEnable = $null }
+            function Update-GeckoProfiles([string]$geckoRel, [int]$port, [bool]$enable, [bool]$isZenBuiltin, [switch]$ResetToSystem) { $hookTrace.geckoEnable = $enable }
+            function Update-BrowserShortcuts([string]$exePath, [int]$port, [bool]$enable) { $hookTrace.lnkEnable = $enable }
+            $script:state.full_vpn = $true
+            Apply-BrowserAutoConfig ([ordered]@{ id = "browser-zen"; exe = "C:\Program Files\Zen Browser\zen.exe"; mode = "gecko"; port = 10808; enabled = $true })
+            Apply-BrowserAutoConfig ([ordered]@{ id = "browser-opera"; exe = $fakeOperaExe; mode = "chromium_lnk"; port = 10821; enabled = $true })
+            Assert-Equal $hookTrace.geckoEnable $false "Full VPN must suspend Gecko user.js proxy hook"
+            Assert-Equal $hookTrace.lnkEnable $false "Full VPN must suspend chromium_lnk shortcut proxy hook"
+            $script:state.full_vpn = $false
+            Apply-BrowserAutoConfig ([ordered]@{ id = "browser-zen"; exe = "C:\Program Files\Zen Browser\zen.exe"; mode = "gecko"; port = 10808; enabled = $true })
+            Apply-BrowserAutoConfig ([ordered]@{ id = "browser-opera"; exe = $fakeOperaExe; mode = "chromium_lnk"; port = 10821; enabled = $true })
+            Assert-Equal $hookTrace.geckoEnable $true "Split-VPN must enable Gecko user.js proxy hook"
+            Assert-Equal $hookTrace.lnkEnable $true "Split-VPN must enable chromium_lnk shortcut proxy hook"
+
+            # 4. Sync-InstalledBrowsers: must NOT resurrect removed Chrome from alternate path, and MUST migrate legacy app-<ts> Chrome id to browser-chrome
+            $fakeSyncRoot = Join-Path $script:testTempRoot "sync_test"
+            $chA = Join-Path $fakeSyncRoot "PF\Google\Chrome\Application\chrome.exe"
+            $chB = Join-Path $fakeSyncRoot "PF86\Google\Chrome\Application\chrome.exe"
+            New-Item -ItemType Directory -Force -Path (Split-Path -Parent $chA), (Split-Path -Parent $chB) | Out-Null
+            [System.IO.File]::WriteAllBytes($chA, [System.Text.Encoding]::ASCII.GetBytes("MZ"))
+            [System.IO.File]::WriteAllBytes($chB, [System.Text.Encoding]::ASCII.GetBytes("MZ"))
+            function Get-InstalledBuiltinApps([bool]$discFlag, $existingApps) { return @(New-DefaultApps $discFlag) }
+            function Discover-InstalledBrowsers { return @((Resolve-BrowserSpec $chA "")) }
+            function Sync-AppProxyShieldPorts { }
+            function Apply-AllEnabledProxyHooks { }
+
+            $script:state.apps = @(New-DefaultApps $true)
+            $script:state.ignored_exes = @($chB.ToLowerInvariant())
+            $resurrected = Sync-InstalledBrowsers
+            $foundCh = @($script:state.apps | Where-Object { ([string]$_.exe) -like "*chrome.exe" })
+            Assert-Equal $foundCh.Count 0 "Sync-InstalledBrowsers resurrected removed Chrome via alternate path"
+
+            # Legacy app-<ts> Chrome entry migration
+            $script:state.ignored_exes = @()
+            $legacyChrome = [ordered]@{ id = "app-1797535410172"; name = "Google Chrome"; exe = $chA; mode = "chromium_policy"; port = 10820; http_port = 10920; enabled = $true; builtin = $false; domains = ""; extra_cidrs = "" }
+            $script:state.apps = @(New-DefaultApps $true) + @($legacyChrome)
+            $migrated = Sync-InstalledBrowsers
+            Assert-True $migrated "Sync-InstalledBrowsers should report changed=true when migrating legacy app-<ts> browser ID"
+            $migratedCh = @($script:state.apps | Where-Object { $_.exe -eq $chA })
+            Assert-Equal $migratedCh.Count 1 "Expected single migrated Chrome entry"
+            Assert-Equal $migratedCh[0].id "browser-chrome" "Legacy app-<ts> Chrome ID must migrate to canonical browser-chrome"
+
+            # 5. Disabled chromium_policy browser AutoFix must NOT restart sing-box/NRPT, and duplicate POST /apps/add with live backend should use Hot-UpdateXrayRouting
+            $script:vpnEnabled = $true
+            $script:vpnStarting = $false
+            $migCounters = [ordered]@{ xray = 0; hot = 0; singbox = 0; status = 0 }
+            function Send-HttpResponse($client, [int]$statusCode, [string]$statusText, [string]$jsonBody) { $migCounters.status = $statusCode }
+            function Start-Xray([bool]$vpnOn) { $migCounters.xray++; return $true }
+            function Hot-UpdateXrayRouting { $migCounters.hot++; return $true }
+            function Sync-SingBoxAndNrpt { $migCounters.singbox++ }
+            function Apply-BrowserAutoConfig($app) { }
+            function Sync-WebViewProxyPolicies { }
+            function Flush-SystemDnsCache { }
+            function Test-PortListening([int]$port) { return $true }
+
+            $migratedCh[0].enabled = $false
+            $null = Invoke-AppAutoFix $migratedCh[0]
+            Assert-Equal ([bool]$migratedCh[0].enabled) $true "AutoFix should enable disabled browser"
+            Assert-Equal $migCounters.singbox 0 "AutoFix enabling disabled chromium_policy browser must NOT restart sing-box/NRPT"
+
+            $migCounters.xray = 0; $migCounters.hot = 0; $migCounters.singbox = 0
+            $dupAdd = ('{{"name":"Google Chrome","exe":"{0}","mode":"chromium_policy","domains":""}}' -f (Escape-JsonAscii $chA))
+            Invoke-ControlRoute $null "POST" "/apps/add" $dupAdd
+            Assert-Equal $migCounters.status 200 "Duplicate Chrome add HTTP status"
+            Assert-Equal $migCounters.hot 1 "Duplicate Chrome add with listening backend should hot-update Xray routing"
+            Assert-Equal $migCounters.xray 0 "Duplicate Chrome add with listening backend must NOT hard-restart Xray"
+            Assert-Equal $migCounters.singbox 0 "Duplicate Chrome add must NOT restart sing-box"
+
+            # 6. Root Uninstall-UnityMeshVPN.bat must also clean Full-VPN WebRTC/DoH + PAC shortcuts
+            $rootUninst = [System.IO.File]::ReadAllText((Join-Path $repoRoot "Uninstall-UnityMeshVPN.bat"), [System.Text.Encoding]::UTF8)
+            Assert-True ($rootUninst.Contains("WebRtcLocalhostIpHandling") -and $rootUninst.Contains("--proxy-pac-url")) "Root Uninstall-UnityMeshVPN.bat missing Full-VPN WebRTC/DoH or PAC shortcut cleanup"
+
+            # 7. GUI Session-1 AutoFix graceful close must ONLY target true browsers (never mode='chromium' Electron apps, which need live PIDs for CIDR learning), and dead BuildChromiumProxyBypassArg must be removed
+            $guiExe13 = Join-Path $repoRoot "payload\UnityMeshVPN.exe"
+            $asmGui13 = [System.Reflection.Assembly]::LoadFrom($guiExe13)
+            $mwType13 = $asmGui13.GetType("UnityMeshVPNApp.MainWindow")
+            $flags13 = [System.Reflection.BindingFlags]"Public,NonPublic,Static,Instance"
+            $mShouldClose = $mwType13.GetMethod("ShouldGracefulCloseBeforeAutoFix", $flags13)
+            Assert-True ($null -ne $mShouldClose) "Missing MainWindow.ShouldGracefulCloseBeforeAutoFix"
+            foreach ($trueMode in @("chromium_policy", "gecko", "chromium_lnk")) {
+                Assert-Equal ([bool]$mShouldClose.Invoke($null, @($trueMode))) $true "ShouldGracefulCloseBeforeAutoFix('$trueMode') must be true"
+            }
+            foreach ($falseMode in @("chromium", "proxy_env", "discord_tun", "serein_tun", "telegram_tun", "", $null)) {
+                Assert-Equal ([bool]$mShouldClose.Invoke($null, @($falseMode))) $false "ShouldGracefulCloseBeforeAutoFix('$falseMode') must be false"
+            }
+            Assert-True ($null -eq $mwType13.GetMethod("BuildChromiumProxyBypassArg", $flags13)) "Dead method BuildChromiumProxyBypassArg must be removed from MainWindow"
+            $appsCs = [System.IO.File]::ReadAllText((Join-Path $repoRoot "payload\src\gui\MainWindow.Apps.cs"), [System.Text.Encoding]::UTF8)
+            Assert-True ($appsCs.Contains("if (!ShouldGracefulCloseBeforeAutoFix(mode)) return;")) "TryGracefulCloseBrowserSession1 must gate on ShouldGracefulCloseBeforeAutoFix(mode)"
+            Assert-True (-not $appsCs.Contains("BuildChromiumProxyBypassArg")) "Dead method BuildChromiumProxyBypassArg must not remain in MainWindow.Apps.cs"
+        } finally {
+            $script:state.apps = $origApps
+            $script:state.ignored_exes = $origIgnored
+            $script:state.full_vpn = $origFull
+            $script:vpnEnabled = $origVpnEnabled
+            $script:vpnStarting = $origVpnStarting
+        }
+    }
 } finally {
     if (Test-Path -LiteralPath $script:testTempRoot) {
         try { [System.IO.Directory]::Delete($script:testTempRoot, $true) } catch {}

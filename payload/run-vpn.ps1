@@ -148,6 +148,7 @@ try {
     Start-Sleep -Milliseconds 200
     Load-Subscriptions
     Load-State
+    Sync-PacBypassDomains
     $hasAnySubNodes = (@(Get-AllSubscriptionNodes).Count -gt 0)
     $script:vpnStarting = ([bool]$script:state.autostart_vpn -and $hasAnySubNodes)
     Publish-StatusSnapshot
@@ -289,9 +290,13 @@ try {
             $lastBrowserSyncMono = $nowMono
             Rotate-LogFile $daemonLog 1048576
             Sync-StartupApprovedState
+            $tunSigBeforeSync = Get-TunPlanSignature (Get-ActiveTunPlan)
             if (Sync-InstalledBrowsers -and $script:vpnEnabled) {
                 Start-Xray $true | Out-Null
-                Sync-SingBoxAndNrpt
+                $tunSigAfterSync = Get-TunPlanSignature (Get-ActiveTunPlan)
+                if ($tunSigAfterSync -ne $tunSigBeforeSync) {
+                    Sync-SingBoxAndNrpt
+                }
             }
             Start-GeodataAutoUpdateIfDue
             $postBsNow = Get-Date
@@ -303,7 +308,6 @@ try {
         }
 
         if (($nowMono - $lastWatchdogMono) -ge 5.0) {
-            $lastWatchdogMono = $nowMono
             Apply-PendingGeodataUpdate
             Refresh-NetCache
             $script:cachedSocksOk = (($null -ne $script:xrayProc -and -not $script:xrayProc.HasExited) -and (Test-SocksListening))
@@ -414,6 +418,7 @@ try {
                 $lastLoopTick = $postWdNow
                 $lastUnbiasedSec = $postWdUnb
             }
+            $lastWatchdogMono = Get-MonoSec
         }
 
         if (($nowMono - $script:lastStatusPubMono) -ge 1.0) {

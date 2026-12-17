@@ -79,8 +79,16 @@ foreach ($pk in @(
     "HKLM:\SOFTWARE\Policies\Chromium"
 )) {
     $pObj = Get-ItemProperty -Path $pk -Name "ProxySettings" -ErrorAction SilentlyContinue
-    if ($pObj -and ([string]$pObj.ProxySettings -match '127\.0\.0\.1:108\d\d')) {
-        Remove-ItemProperty -Path $pk -Name "ProxySettings" -ErrorAction SilentlyContinue
+    $r1Obj = Get-ItemProperty -Path $pk -Name "WebRtcIPHandling" -ErrorAction SilentlyContinue
+    $r2Obj = Get-ItemProperty -Path $pk -Name "WebRtcLocalhostIpHandling" -ErrorAction SilentlyContinue
+    $dObj = Get-ItemProperty -Path $pk -Name "DnsOverHttpsMode" -ErrorAction SilentlyContinue
+    $isOursP = ($pObj -and ([string]$pObj.ProxySettings -match '127\.0\.0\.1:108\d\d'))
+    $isOursR = (($dObj -and [string]$dObj.DnsOverHttpsMode -eq "off") -and (
+        ($r1Obj -and [string]$r1Obj.WebRtcIPHandling -eq "disable_non_proxied_udp") -or
+        ($r2Obj -and [string]$r2Obj.WebRtcLocalhostIpHandling -eq "disable_non_proxied_udp")
+    ))
+    if ($isOursP -or $isOursR) {
+        if ($isOursP) { Remove-ItemProperty -Path $pk -Name "ProxySettings" -ErrorAction SilentlyContinue }
         Remove-ItemProperty -Path $pk -Name "WebRtcIPHandling" -ErrorAction SilentlyContinue
         Remove-ItemProperty -Path $pk -Name "WebRtcLocalhostIpHandling" -ErrorAction SilentlyContinue
         Remove-ItemProperty -Path $pk -Name "DnsOverHttpsMode" -ErrorAction SilentlyContinue
@@ -181,9 +189,10 @@ try {
                     if (Test-Path -LiteralPath $origExe) { $sc.IconLocation = "$origExe,0" }
                     $sc.Save()
                     Write-Output "Restored proxy-wrapped shortcut: $($_.FullName)"
-                } elseif ([string]$sc.Arguments -match '--proxy-server="socks5://127\.0\.0\.1:108\d\d"') {
-                    $cleaned = [regex]::Replace([string]$sc.Arguments, '--proxy-server="socks5://127\.0\.0\.1:108\d\d"\s*', '')
-                    $cleaned = [regex]::Replace($cleaned, '--proxy-bypass-list="[^"]*"\s*', '')
+                } elseif ([string]$sc.Arguments -match '--proxy-server="socks5://127\.0\.0\.1:108\d\d"|--proxy-pac-url="http://127\.0\.0\.1:10810/pac/[^"]*"') {
+                    $cleaned = [regex]::Replace([string]$sc.Arguments, '--proxy-pac-url="http://127\.0\.0\.1:10810/pac/[^"]*"\s*', '')
+                    $cleaned = [regex]::Replace($cleaned, '--proxy-server="socks5://127\.0\.0\.1:108\d\d"\s*', '')
+                    $cleaned = [regex]::Replace($cleaned, '--proxy-bypass-list="[^"]*(?:"|$)\s*', '')
                     $cleaned = [regex]::Replace($cleaned, '--force-webrtc-ip-handling-policy=\S+\s*', '')
                     $sc.Arguments = $cleaned.Trim()
                     $sc.Save()

@@ -1227,10 +1227,55 @@ using System.IO;
 using System.Net;
 using System.Net.NetworkInformation;
 using System.Net.Sockets;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
 
 public static class UnityMeshFastProber {
+    [DllImport("iphlpapi.dll", SetLastError = true)]
+    private static extern uint GetIpForwardTable(IntPtr pIpForwardTable, ref int pdwSize, bool bOrder);
+
+    public static Dictionary<int, int> GetDefaultIpv4RouteMetrics() {
+        Dictionary<int, int> res = new Dictionary<int, int>();
+        int size = 0;
+        uint rc = GetIpForwardTable(IntPtr.Zero, ref size, false);
+        if (rc != 122 && rc != 0) return res;
+        if (size < 4 || size > 4 * 1024 * 1024) return res;
+        IntPtr buf = IntPtr.Zero;
+        try {
+            buf = Marshal.AllocHGlobal(size);
+            rc = GetIpForwardTable(buf, ref size, false);
+            if (rc == 122 && size >= 4 && size <= 4 * 1024 * 1024) {
+                Marshal.FreeHGlobal(buf);
+                buf = Marshal.AllocHGlobal(size);
+                rc = GetIpForwardTable(buf, ref size, false);
+            }
+            if (rc != 0) return res;
+            int count = Marshal.ReadInt32(buf, 0);
+            if (count < 0) count = 0;
+            int maxRows = (size - 4) / 56;
+            if (count > maxRows) count = maxRows;
+            for (int i = 0; i < count; i++) {
+                int off = 4 + i * 56;
+                int dest = Marshal.ReadInt32(buf, off);
+                int mask = Marshal.ReadInt32(buf, off + 4);
+                if (dest != 0 || mask != 0) continue;
+                int ifIdx = Marshal.ReadInt32(buf, off + 16);
+                int met1 = Marshal.ReadInt32(buf, off + 36);
+                if (met1 < 0) met1 = 100000;
+                int prev;
+                if (!res.TryGetValue(ifIdx, out prev) || met1 < prev) {
+                    res[ifIdx] = met1;
+                }
+            }
+        } catch {
+        } finally {
+            if (buf != IntPtr.Zero) {
+                try { Marshal.FreeHGlobal(buf); } catch {}
+            }
+        }
+        return res;
+    }
     public static int[] FindFreeLoopbackPorts(int count, int minPort, int maxPort) {
         if (count <= 0) return new int[0];
         if (minPort < 1024) minPort = 1024;
@@ -1869,6 +1914,7 @@ public static class UnityMeshControlHttpServer {
     private static volatile bool _running = false;
     private static volatile string _authToken = "";
     private static volatile string _statusJson = "";
+    private static volatile string[] _pacBypassDomains = new string[0];
     private static ConcurrentQueue<PendingControlRequest> _queue = new ConcurrentQueue<PendingControlRequest>();
 
     public static int PendingCount {
@@ -1881,6 +1927,72 @@ public static class UnityMeshControlHttpServer {
 
     public static void UpdateStatusSnapshot(string json) {
         _statusJson = (json != null) ? json : "";
+    }
+
+    public static void UpdatePacBypassDomains(string[] domains) {
+        if (domains == null || domains.Length == 0) {
+            _pacBypassDomains = new string[0];
+            return;
+        }
+        List<string> clean = new List<string>();
+        HashSet<string> seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        for (int i = 0; i < domains.Length; i++) {
+            string d = domains[i];
+            if (string.IsNullOrEmpty(d)) continue;
+            d = d.Trim().Trim('.').ToLowerInvariant();
+            if (d.Length == 0 || d.Length > 253) continue;
+            bool ok = true;
+            for (int j = 0; j < d.Length; j++) {
+                char c = d[j];
+                if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.' || c == '-')) { ok = false; break; }
+            }
+            if (ok && seen.Add(d)) clean.Add(d);
+        }
+        _pacBypassDomains = clean.ToArray();
+    }
+
+    public static string BuildPacScript(int proxyPort) {
+        string[] doms = _pacBypassDomains;
+        StringBuilder sb = new StringBuilder();
+        sb.Append("function FindProxyForURL(url, host) {\n");
+        sb.Append("  var h = (host || \"\").toLowerCase().replace(/\\.$/, \"\");\n");
+        sb.Append("  if (!h || h.indexOf(\".\") === -1 || h === \"localhost\" || h === \"::1\" || h === \"[::1]\" || ");
+        sb.Append("/^127\\./.test(h) || /^10\\./.test(h) || /^192\\.168\\./.test(h) || /^169\\.254\\./.test(h) || ");
+        sb.Append("/^172\\.(1[6-9]|2\\d|3[01])\\./.test(h)) return \"DIRECT\";\n");
+        sb.Append("  var d = [");
+        if (doms != null) {
+            for (int i = 0; i < doms.Length; i++) {
+                if (i > 0) sb.Append(',');
+                sb.Append('"').Append(doms[i]).Append('"');
+            }
+        }
+        sb.Append("];\n");
+        sb.Append("  for (var i = 0; i < d.length; i++) {\n");
+        sb.Append("    var x = d[i];\n");
+        sb.Append("    if (h === x || (h.length > x.length && h.slice(-(x.length + 1)) === \".\" + x)) return \"DIRECT\";\n");
+        sb.Append("  }\n");
+        sb.Append("  return \"SOCKS5 127.0.0.1:").Append(proxyPort).Append("\";\n");
+        sb.Append("}\n");
+        return sb.ToString();
+    }
+
+    private static void SendPacResponse(TcpClient client, string pacBody) {
+        if (client == null) return;
+        try {
+            NetworkStream stream = client.GetStream();
+            byte[] bodyBytes = _utf8NoBom.GetBytes((pacBody != null) ? pacBody : "");
+            string headerStr = "HTTP/1.1 200 OK\r\n" +
+                               "Content-Type: application/x-ns-proxy-autoconfig; charset=utf-8\r\n" +
+                               "Cache-Control: no-store\r\n" +
+                               "Content-Length: " + bodyBytes.Length + "\r\n" +
+                               "Connection: close\r\n\r\n";
+            byte[] headerBytes = Encoding.ASCII.GetBytes(headerStr);
+            stream.Write(headerBytes, 0, headerBytes.Length);
+            if (bodyBytes.Length > 0) {
+                stream.Write(bodyBytes, 0, bodyBytes.Length);
+            }
+            stream.Flush();
+        } catch {}
     }
 
     public static bool TryDequeue(out PendingControlRequest req) {
@@ -2064,6 +2176,15 @@ public static class UnityMeshControlHttpServer {
             if (contentLen > 65536) {
                 SendJsonResponse(client, 413, "Payload Too Large", "{\"error\":\"body_too_large\"}");
                 return;
+            }
+
+            if (method == "GET" && path.StartsWith("/pac/", StringComparison.Ordinal) && path.EndsWith(".pac", StringComparison.Ordinal)) {
+                string portPart = path.Substring(5, path.Length - 9);
+                int pacPort = 0;
+                if (portPart.Length == 5 && int.TryParse(portPart, out pacPort) && pacPort >= 10808 && pacPort <= 10899) {
+                    SendPacResponse(client, BuildPacScript(pacPort));
+                    return;
+                }
             }
 
             string reqToken = "";

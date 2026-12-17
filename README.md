@@ -1,4 +1,4 @@
-# UnityMesh VPN (v3.19.0)
+# UnityMesh VPN (v3.20.0)
 
 Лёгкий сплит-туннельный VPN-клиент для Windows (и опциональный режим «Полный VPN»), работающий на пользовательских подписках (`VLESS`, `Trojan`, `VMess`, `Shadowsocks`, `Hysteria2`) с **автоматическим умным выбором лучшего узла** и точной маршрутизацией браузеров, Discord, Telegram, Antigravity, Android Studio и выбранных программ.
 

@@ -114,7 +114,12 @@ namespace UnityMeshVPNApp
             sb.AppendLine("Get-DnsClientNrptRule -ErrorAction SilentlyContinue | Where-Object { $_.Comment -eq 'UnityMeshDiscord' } | Remove-DnsClientNrptRule -Force -ErrorAction SilentlyContinue");
             sb.AppendLine("foreach ($pk in @('HKLM:\\SOFTWARE\\Policies\\Microsoft\\Edge','HKLM:\\SOFTWARE\\Policies\\Google\\Chrome','HKLM:\\SOFTWARE\\Policies\\BraveSoftware\\Brave','HKLM:\\SOFTWARE\\Policies\\Vivaldi','HKLM:\\SOFTWARE\\Policies\\Chromium')) {");
             sb.AppendLine("  $o = Get-ItemProperty -Path $pk -Name 'ProxySettings' -ErrorAction SilentlyContinue");
-            sb.AppendLine("  if ($o -and ([string]$o.ProxySettings -match '127\\.0\\.0\\.1:108\\d\\d')) { Remove-ItemProperty -Path $pk -Name 'ProxySettings','WebRtcIPHandling','WebRtcLocalhostIpHandling','DnsOverHttpsMode' -ErrorAction SilentlyContinue }");
+            sb.AppendLine("  $r1 = Get-ItemProperty -Path $pk -Name 'WebRtcIPHandling' -ErrorAction SilentlyContinue");
+            sb.AppendLine("  $r2 = Get-ItemProperty -Path $pk -Name 'WebRtcLocalhostIpHandling' -ErrorAction SilentlyContinue");
+            sb.AppendLine("  $d1 = Get-ItemProperty -Path $pk -Name 'DnsOverHttpsMode' -ErrorAction SilentlyContinue");
+            sb.AppendLine("  $isP = ($o -and ([string]$o.ProxySettings -match '127\\.0\\.0\\.1:108\\d\\d'))");
+            sb.AppendLine("  $isR = (($d1 -and [string]$d1.DnsOverHttpsMode -eq 'off') -and (($r1 -and [string]$r1.WebRtcIPHandling -eq 'disable_non_proxied_udp') -or ($r2 -and [string]$r2.WebRtcLocalhostIpHandling -eq 'disable_non_proxied_udp')))");
+            sb.AppendLine("  if ($isP -or $isR) { if ($isP) { Remove-ItemProperty -Path $pk -Name 'ProxySettings' -ErrorAction SilentlyContinue }; Remove-ItemProperty -Path $pk -Name 'WebRtcIPHandling','WebRtcLocalhostIpHandling','DnsOverHttpsMode' -ErrorAction SilentlyContinue }");
             sb.AppendLine("}");
             sb.AppendLine("$wvKey = 'HKLM:\\SOFTWARE\\Policies\\Microsoft\\Edge\\WebView2\\AdditionalBrowserArguments'");
             sb.AppendLine("if (Test-Path -LiteralPath $wvKey) { $wv = Get-Item -LiteralPath $wvKey -ErrorAction SilentlyContinue; if ($wv) { foreach ($pn in @($wv.GetValueNames())) { if (-not [string]::IsNullOrWhiteSpace($pn)) { $wvVal = [string]$wv.GetValue($pn); if ($wvVal -match '127\\.0\\.0\\.1:10[89]\\d\\d') { Remove-ItemProperty -LiteralPath $wvKey -Name $pn -ErrorAction SilentlyContinue } } } } }");
@@ -122,7 +127,7 @@ namespace UnityMeshVPNApp
             sb.AppendLine("  $wsh = New-Object -ComObject WScript.Shell");
             sb.AppendLine("  $scDirs = @('C:\\Users\\Public\\Desktop','C:\\ProgramData\\Microsoft\\Windows\\Start Menu\\Programs')");
             sb.AppendLine("  Get-ChildItem 'C:\\Users' -Directory -ErrorAction SilentlyContinue | ForEach-Object { $u = $_.FullName; $scDirs += \"$u\\Desktop\"; $scDirs += \"$u\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs\"; $scDirs += \"$u\\AppData\\Roaming\\Microsoft\\Internet Explorer\\Quick Launch\\User Pinned\\TaskBar\" }");
-            sb.AppendLine("  foreach ($sd in $scDirs) { if (-not (Test-Path -LiteralPath $sd)) { continue }; Get-ChildItem -Path $sd -Filter '*.lnk' -Recurse -ErrorAction SilentlyContinue | ForEach-Object { try { $sc = $wsh.CreateShortcut($_.FullName); $m = [regex]::Match([string]$sc.Arguments, '^--launch-proxy\\s+\\d+\\s+\\d+\\s+\"([^\"]+)\"(?:\\s+(.*))?$'); if ([string]$sc.TargetPath -match '(?i)\\\\UnityMeshVPN\\.exe$' -and $m.Success) { $origExe = $m.Groups[1].Value.Trim().Trim('\"'); $origArgs = $m.Groups[2].Value.Trim(); $sc.TargetPath = $origExe; $sc.Arguments = $origArgs; $wDir = [System.IO.Path]::GetDirectoryName($origExe); if (-not [string]::IsNullOrWhiteSpace($wDir)) { $sc.WorkingDirectory = $wDir }; if (Test-Path -LiteralPath $origExe) { $sc.IconLocation = \"$origExe,0\" }; $sc.Save() } elseif ([string]$sc.Arguments -match '--proxy-server=\"socks5://127\\.0\\.0\\.1:108\\d\\d\"') { $cl = [regex]::Replace([string]$sc.Arguments, '--proxy-server=\"socks5://127\\.0\\.0\\.1:108\\d\\d\"\\s*', ''); $cl = [regex]::Replace($cl, '--proxy-bypass-list=\"[^\"]*\"\\s*', ''); $cl = [regex]::Replace($cl, '--force-webrtc-ip-handling-policy=\\S+\\s*', ''); $sc.Arguments = $cl.Trim(); $sc.Save() } } catch {} } }");
+            sb.AppendLine("  foreach ($sd in $scDirs) { if (-not (Test-Path -LiteralPath $sd)) { continue }; Get-ChildItem -Path $sd -Filter '*.lnk' -Recurse -ErrorAction SilentlyContinue | ForEach-Object { try { $sc = $wsh.CreateShortcut($_.FullName); $m = [regex]::Match([string]$sc.Arguments, '^--launch-proxy\\s+\\d+\\s+\\d+\\s+\"([^\"]+)\"(?:\\s+(.*))?$'); if ([string]$sc.TargetPath -match '(?i)\\\\UnityMeshVPN\\.exe$' -and $m.Success) { $origExe = $m.Groups[1].Value.Trim().Trim('\"'); $origArgs = $m.Groups[2].Value.Trim(); $sc.TargetPath = $origExe; $sc.Arguments = $origArgs; $wDir = [System.IO.Path]::GetDirectoryName($origExe); if (-not [string]::IsNullOrWhiteSpace($wDir)) { $sc.WorkingDirectory = $wDir }; if (Test-Path -LiteralPath $origExe) { $sc.IconLocation = \"$origExe,0\" }; $sc.Save() } elseif ([string]$sc.Arguments -match '--proxy-server=\"socks5://127\\.0\\.0\\.1:108\\d\\d\"|--proxy-pac-url=\"http://127\\.0\\.0\\.1:10810/pac/[^\"]*\"') { $cl = [regex]::Replace([string]$sc.Arguments, '--proxy-pac-url=\"http://127\\.0\\.0\\.1:10810/pac/[^\"]*\"\\s*', ''); $cl = [regex]::Replace($cl, '--proxy-server=\"socks5://127\\.0\\.0\\.1:108\\d\\d\"\\s*', ''); $cl = [regex]::Replace($cl, '--proxy-bypass-list=\"[^\"]*(?:\"|$)\\s*', ''); $cl = [regex]::Replace($cl, '--force-webrtc-ip-handling-policy=\\S+\\s*', ''); $sc.Arguments = $cl.Trim(); $sc.Save() } } catch {} } }");
             sb.AppendLine("} catch {}");
             sb.AppendLine("Get-ChildItem 'C:\\Users' -Directory -ErrorAction SilentlyContinue | ForEach-Object {");
             sb.AppendLine("  $u = $_.FullName");
@@ -1527,8 +1532,9 @@ namespace UnityMeshVPNApp
                         psi.EnvironmentVariables["HTTPS_PROXY"] = hp;
                         psi.EnvironmentVariables["https_proxy"] = hp;
                     }
-                    psi.EnvironmentVariables["NO_PROXY"] = "localhost,127.0.0.1,::1,[::1],192.168.0.0/16,10.0.0.0/8,172.16.0.0/12";
-                    psi.EnvironmentVariables["no_proxy"] = "localhost,127.0.0.1,::1,[::1],192.168.0.0/16,10.0.0.0/8,172.16.0.0/12";
+                    string noProxyVal = BuildNoProxyEnvValue();
+                    psi.EnvironmentVariables["NO_PROXY"] = noProxyVal;
+                    psi.EnvironmentVariables["no_proxy"] = noProxyVal;
                 }
 
                 try

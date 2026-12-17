@@ -401,6 +401,9 @@ namespace UnityMeshVPNApp
                 return "whatsapp.com, whatsapp.net";
             if (leaf == "cursor.exe")
                 return "cursor.sh, cursor.com, openai.com, anthropic.com, googleapis.com";
+            string detMode = MainWindow.DetectAppMode(exePath);
+            if (detMode == "chromium_policy" || detMode == "chromium_lnk" || detMode == "gecko")
+                return "";
             return allowBinaryScan ? ScanExeForEcosystemDomains(exePath) : "";
         }
 

@@ -297,15 +297,25 @@ function Get-NetFingerprint {
     try {
         $routeMetricByIdx = @{}
         try {
-            $defRoutes = @(Get-NetRoute -DestinationPrefix "0.0.0.0/0" -AddressFamily IPv4 -ErrorAction SilentlyContinue)
-            foreach ($rt in $defRoutes) {
-                $rIdx = [int]$rt.InterfaceIndex
-                $rMet = [int]$rt.RouteMetric + [int]$rt.InterfaceMetric
-                if (-not $routeMetricByIdx.ContainsKey($rIdx) -or $rMet -lt [int]$routeMetricByIdx[$rIdx]) {
-                    $routeMetricByIdx[$rIdx] = $rMet
+            $fastMap = [UnityMeshFastProber]::GetDefaultIpv4RouteMetrics()
+            if ($null -ne $fastMap -and $fastMap.Count -gt 0) {
+                foreach ($kv in $fastMap.GetEnumerator()) {
+                    $routeMetricByIdx[[int]$kv.Key] = [int]$kv.Value
                 }
             }
         } catch {}
+        if ($routeMetricByIdx.Count -eq 0) {
+            try {
+                $defRoutes = @(Get-NetRoute -DestinationPrefix "0.0.0.0/0" -AddressFamily IPv4 -ErrorAction SilentlyContinue)
+                foreach ($rt in $defRoutes) {
+                    $rIdx = [int]$rt.InterfaceIndex
+                    $rMet = [int]$rt.RouteMetric + [int]$rt.InterfaceMetric
+                    if (-not $routeMetricByIdx.ContainsKey($rIdx) -or $rMet -lt [int]$routeMetricByIdx[$rIdx]) {
+                        $routeMetricByIdx[$rIdx] = $rMet
+                    }
+                }
+            } catch {}
+        }
 
         $nics = [System.Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces()
         $candidates = New-Object System.Collections.Generic.List[object]
@@ -2084,6 +2094,13 @@ function Start-HealthProbe {
     }
 }
 
+function Test-IsHealthProbeStallArtifact([int]$probeMs, [double]$maxWaitSec, [double]$lastWallJumpSec) {
+    if ($lastWallJumpSec -ge 2.5) { return $true }
+    $maxPlausibleMs = [int][Math]::Round(($maxWaitSec + 2.5) * 1000.0)
+    if ($probeMs -gt $maxPlausibleMs) { return $true }
+    return $false
+}
+
 function Step-HealthProbe {
     if ($null -eq $script:healthProbeReq) { return }
     if ($null -eq $script:healthProbeIar -and $null -eq $script:healthProbeReadIar) { return }
@@ -2113,27 +2130,33 @@ function Step-HealthProbe {
             $done = $true
             $ok = $false
         }
-    } elseif ($null -ne $script:healthProbeReadIar -and $script:healthProbeReadIar.IsCompleted) {
-        try {
-            $n = $script:healthProbeStream.EndRead($script:healthProbeReadIar)
-            $script:healthProbeReadIar = $null
-            if ($n -gt 0) {
-                $script:healthProbeBytes += $n
-            }
-            if ($script:healthProbeBytes -ge $script:probe36kMinBytes) {
-                $done = $true
-                $ok = $true
-            } elseif ($n -le 0) {
+    }
+    if (-not $done -and $null -ne $script:healthProbeReadIar) {
+        $chunkIter = 0
+        while (-not $done -and $null -ne $script:healthProbeReadIar -and $script:healthProbeReadIar.IsCompleted -and $chunkIter -lt 64) {
+            $chunkIter++
+            try {
+                $n = $script:healthProbeStream.EndRead($script:healthProbeReadIar)
+                $script:healthProbeReadIar = $null
+                if ($n -gt 0) {
+                    $script:healthProbeBytes += $n
+                }
+                if ($script:healthProbeBytes -ge $script:probe36kMinBytes) {
+                    $done = $true
+                    $ok = $true
+                } elseif ($n -le 0) {
+                    $done = $true
+                    $ok = $false
+                } else {
+                    $script:healthProbeReadIar = $script:healthProbeStream.BeginRead($script:healthProbeBuf, 0, $script:healthProbeBuf.Length, $null, $null)
+                }
+            } catch {
                 $done = $true
                 $ok = $false
-            } else {
-                $script:healthProbeReadIar = $script:healthProbeStream.BeginRead($script:healthProbeBuf, 0, $script:healthProbeBuf.Length, $null, $null)
             }
-        } catch {
-            $done = $true
-            $ok = $false
         }
-    } elseif ($script:healthProbeStartedMono -gt 0 -and (((Get-MonoSec) - $script:healthProbeStartedMono) -ge $maxWaitSec)) {
+    }
+    if (-not $done -and $script:healthProbeStartedMono -gt 0 -and (((Get-MonoSec) - $script:healthProbeStartedMono) -ge $maxWaitSec)) {
         $done = $true
         $ok = $false
         try { $script:healthProbeReq.Abort() } catch {}
@@ -2153,6 +2176,13 @@ function Step-HealthProbe {
         $script:healthFailCount = 0
         $script:failoverStreak = 0
         $script:lastHealthProbeFailedPayload = $false
+        if (Test-IsHealthProbeStallArtifact $probeMs $maxWaitSec $script:lastLoopWallJumpSec) {
+            $script:highRttStreak = 0
+            if ($probeMs -ge 10000) {
+                Write-DaemonLog "Health probe timing (${probeMs}ms) ignored as main-loop stall artifact"
+            }
+            return
+        }
         if ((-not $wasPayload) -or $script:lastProbeRttMs -le 0) {
             $script:lastProbeRttMs = $probeMs
         }

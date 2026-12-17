@@ -580,6 +580,10 @@ namespace UnityMeshVPNApp
                 return (st.TunUp && st.NrptActive) ? "Mini-TUN + Mini Apps \u2022 :10816" : "Запуск Mini-TUN...";
             }
             string domNote = string.IsNullOrWhiteSpace(app.Domains) ? "" : " + домены";
+            if (st.FullVpn && st.VpnEnabled && (app.Mode == "chromium_policy" || app.Mode == "gecko" || app.Mode == "chromium_lnk"))
+            {
+                return "Full VPN TUN \u2022 AI напрямую";
+            }
             if (app.Mode == "chromium_policy")
             {
                 return "Авто-прокси браузера • :" + app.Port + domNote;
@@ -684,19 +688,60 @@ namespace UnityMeshVPNApp
                         if (st.Online)
                         {
                             AppEntry added = FindAppByExe(st.Apps, reqExe);
+                            bool isRunningBrowser = false;
+                            if (added != null && (added.Mode == "chromium_policy" || added.Mode == "gecko" || added.Mode == "chromium_lnk"))
+                            {
+                                try
+                                {
+                                    string bProcName = System.IO.Path.GetFileNameWithoutExtension(added.Exe ?? "");
+                                    if (!string.IsNullOrEmpty(bProcName))
+                                    {
+                                        Process[] running = Process.GetProcessesByName(bProcName);
+                                        isRunningBrowser = (running.Length > 0);
+                                        foreach (Process rp in running) { try { rp.Dispose(); } catch { } }
+                                    }
+                                }
+                                catch { }
+                            }
                             if (added != null && (added.Mode == "chromium_policy" || added.Mode == "gecko") && added.Port > 0)
                             {
                                 if (added.Mode == "gecko")
                                 {
-                                    TryConfigureGeckoUserJs(added.Exe, added.Port, true);
+                                    TryConfigureGeckoUserJs(added.Exe, added.Port, !st.FullVpn);
                                 }
-                                _diagText.Text = added.Name + " добавлен и настроен автоматически (:" + added.Port + ")";
+                                if (st.FullVpn)
+                                {
+                                    _diagText.Text = added.Name + " добавлен — Full VPN TUN активен, AI-сервисы идут напрямую";
+                                    _diagText.Foreground = BrushFromHex("#A8C4B2");
+                                }
+                                else if (isRunningBrowser)
+                                {
+                                    _diagText.Text = added.Name + " добавлен (:" + added.Port + ") — перезапустите браузер (или ? \u2192 Починить) для применения политики";
+                                    _diagText.Foreground = BrushFromHex("#C2A679");
+                                }
+                                else
+                                {
+                                    _diagText.Text = added.Name + " добавлен и настроен автоматически (:" + added.Port + ")";
+                                    _diagText.Foreground = BrushFromHex("#A8C4B2");
+                                }
                             }
                             else if (added != null)
                             {
-                                _diagText.Text = added.Name + " добавлен и настроен автоматически (:" + added.Port + ")";
+                                if (isRunningBrowser)
+                                {
+                                    _diagText.Text = added.Name + " добавлен (:" + added.Port + ") — закройте все окна и запустите заново";
+                                    _diagText.Foreground = BrushFromHex("#C2A679");
+                                }
+                                else
+                                {
+                                    _diagText.Text = added.Name + " добавлен и настроен автоматически (:" + added.Port + ")";
+                                    _diagText.Foreground = BrushFromHex("#A8C4B2");
+                                }
                             }
-                            _diagText.Foreground = BrushFromHex("#A8C4B2");
+                            else
+                            {
+                                _diagText.Foreground = BrushFromHex("#A8C4B2");
+                            }
                             ApplyStatus(st);
                         }
                         else
@@ -834,7 +879,7 @@ namespace UnityMeshVPNApp
             }
         }
 
-        private static void LaunchAppProcess(string exePath, string mode, int port, int httpPort)
+        private static void LaunchAppProcess(string exePath, string mode, int port, int httpPort, bool fullVpn)
         {
             ProcessStartInfo psi = new ProcessStartInfo();
             psi.FileName = exePath;
@@ -861,13 +906,14 @@ namespace UnityMeshVPNApp
                     psi.EnvironmentVariables["HTTPS_PROXY"] = hp;
                     psi.EnvironmentVariables["https_proxy"] = hp;
                 }
-                psi.EnvironmentVariables["NO_PROXY"] = "localhost,127.0.0.1,::1,[::1],192.168.0.0/16,10.0.0.0/8,172.16.0.0/12";
-                psi.EnvironmentVariables["no_proxy"] = "localhost,127.0.0.1,::1,[::1],192.168.0.0/16,10.0.0.0/8,172.16.0.0/12";
+                string noProxyVal = BuildNoProxyEnvValue();
+                psi.EnvironmentVariables["NO_PROXY"] = noProxyVal;
+                psi.EnvironmentVariables["no_proxy"] = noProxyVal;
             }
-            else if ((mode == "chromium" || mode == "chromium_lnk") && port > 0)
+            else if (!fullVpn && (mode == "chromium" || mode == "chromium_lnk") && port > 0)
             {
                 psi.UseShellExecute = false;
-                psi.Arguments = "--proxy-server=\"socks5://127.0.0.1:" + port + "\" --proxy-bypass-list=\"localhost;127.0.0.1;[::1];192.168.*;10.*;172.16.0.0/12;<local>\" --force-webrtc-ip-handling-policy=disable_non_proxied_udp";
+                psi.Arguments = "--proxy-pac-url=\"http://127.0.0.1:10810/pac/" + port + ".pac\" --force-webrtc-ip-handling-policy=disable_non_proxied_udp";
             }
             else
             {
@@ -914,7 +960,8 @@ namespace UnityMeshVPNApp
                 }
                 catch { }
 
-                LaunchAppProcess(app.Exe, app.Mode, app.Port, app.HttpPort);
+                bool isFullVpnNow = (_lastStatus != null && _lastStatus.FullVpn);
+                LaunchAppProcess(app.Exe, app.Mode, app.Port, app.HttpPort, isFullVpnNow);
 
                 if ((app.Mode == "chromium" || app.Mode == "chromium_lnk") && alreadyRunning)
                 {
@@ -943,6 +990,9 @@ namespace UnityMeshVPNApp
 
             string appId = app.Id;
             string appName = app.Name;
+            string appExe = app.Exe ?? "";
+            string appMode = app.Mode ?? "";
+            bool diagFullVpn = (_lastStatus != null && _lastStatus.FullVpn);
             Task.Factory.StartNew(delegate()
             {
                 return CallAppDiagnose(appId);
@@ -976,6 +1026,7 @@ namespace UnityMeshVPNApp
                         delegate()
                         {
                             Interlocked.Increment(ref _statusEpoch);
+                            TryGracefulCloseBrowserSession1(appExe, appMode);
                             AppAutoFixResult fix = CallAppAutoFix(appId);
                             if (fix == null || !fix.Ok)
                             {
@@ -986,7 +1037,7 @@ namespace UnityMeshVPNApp
                             {
                                 try
                                 {
-                                    LaunchAppProcess(fix.Exe, fix.Mode, fix.Port, fix.HttpPort);
+                                    LaunchAppProcess(fix.Exe, fix.Mode, fix.Port, fix.HttpPort, diagFullVpn);
                                     Thread.Sleep(2500);
                                 }
                                 catch (Exception lex)
@@ -1041,6 +1092,107 @@ namespace UnityMeshVPNApp
             return null;
         }
 
+        internal static bool ShouldGracefulCloseBeforeAutoFix(string mode)
+        {
+            return mode == "chromium_policy" || mode == "gecko" || mode == "chromium_lnk";
+        }
+
+        private static void TryGracefulCloseBrowserSession1(string exePath, string mode)
+        {
+            if (string.IsNullOrWhiteSpace(exePath)) return;
+            if (!ShouldGracefulCloseBeforeAutoFix(mode)) return;
+            string procName = "";
+            try { procName = System.IO.Path.GetFileNameWithoutExtension(exePath.Trim().Trim('"')); } catch { }
+            if (string.IsNullOrWhiteSpace(procName)) return;
+
+            string normTarget = exePath.Trim().Trim('"');
+            bool sentClose = false;
+            try
+            {
+                Process[] procs = Process.GetProcessesByName(procName);
+                try
+                {
+                    foreach (Process p in procs)
+                    {
+                        try
+                        {
+                            if (p.HasExited || p.MainWindowHandle == IntPtr.Zero) continue;
+                            bool pathOk = true;
+                            try
+                            {
+                                string pPath = p.MainModule != null ? p.MainModule.FileName : "";
+                                if (!string.IsNullOrEmpty(pPath) && normTarget.Contains("\\"))
+                                {
+                                    pathOk = string.Equals(pPath, normTarget, StringComparison.OrdinalIgnoreCase);
+                                }
+                            }
+                            catch { }
+                            if (pathOk && p.CloseMainWindow())
+                            {
+                                sentClose = true;
+                            }
+                        }
+                        catch { }
+                    }
+                }
+                finally
+                {
+                    foreach (Process p in procs) { try { p.Dispose(); } catch { } }
+                }
+
+                if (sentClose)
+                {
+                    DateTime deadline = DateTime.UtcNow.AddMilliseconds(1500);
+                    while (DateTime.UtcNow < deadline)
+                    {
+                        Process[] rem = Process.GetProcessesByName(procName);
+                        int remCount = rem.Length;
+                        foreach (Process rp in rem) { try { rp.Dispose(); } catch { } }
+                        if (remCount == 0) break;
+                        Thread.Sleep(100);
+                    }
+                }
+            }
+            catch { }
+        }
+
+        private static readonly string[] AiBypassDomains = new string[]
+        {
+            "gemini.google.com", "gemini.google", "gemini.gstatic.com", "geminiweb-pa.clients6.google.com",
+            "bard.google.com", "robinfrontend-pa.googleapis.com", "proactivebackend-pa.googleapis.com",
+            "aistudio.google.com", "ai.studio", "makersuite.google.com", "alkalimakersuite-pa.clients6.google.com",
+            "alkalimakersuite-pa.googleapis.com", "alkalicore-pa.clients6.google.com", "generativelanguage.googleapis.com", "ai.google.dev",
+            "chatgpt.com", "openai.com", "oaistatic.com", "oaiusercontent.com",
+            "chatgpt.livekit.cloud", "openaimerge.com", "openai-api.arkoselabs.com", "chat.com", "sora.com", "oaistatsig.com",
+            "claude.ai", "claude.com", "claude.app", "clau.de", "claude.site",
+            "anthropic.com", "claudeusercontent.com", "claudemcpcontent.com",
+            "notebooklm.google.com", "notebooklm.google", "notebook.google.com", "notebook.google",
+            "notebooklm-pa.googleapis.com", "notebooklm-pa.clients6.google.com",
+            "flow.google.com", "flow.google", "labs.google", "labs.google.com",
+            "aisandbox-pa.googleapis.com", "aisandbox-pa.clients6.google.com", "aisandbox-pa-webchannel.clients6.google.com",
+            "flowmusic.app", "flowmusic.google", "producer.ai"
+        };
+
+        private static string BuildGeckoNoProxiesOn()
+        {
+            StringBuilder sb = new StringBuilder("localhost, 127.0.0.1, 127.0.0.0/8, 192.168.0.0/16, 10.0.0.0/8, 172.16.0.0/12");
+            for (int i = 0; i < AiBypassDomains.Length; i++)
+            {
+                sb.Append(", ").Append(AiBypassDomains[i]).Append(", .").Append(AiBypassDomains[i]);
+            }
+            return sb.ToString();
+        }
+
+        internal static string BuildNoProxyEnvValue()
+        {
+            StringBuilder sb = new StringBuilder("localhost,127.0.0.1,127.0.0.0/8,::1,[::1],192.168.0.0/16,10.0.0.0/8,172.16.0.0/12");
+            for (int i = 0; i < AiBypassDomains.Length; i++)
+            {
+                sb.Append(',').Append(AiBypassDomains[i]).Append(",.").Append(AiBypassDomains[i]);
+            }
+            return sb.ToString();
+        }
+
         private static void TryConfigureGeckoUserJs(string exePath, int socksPort, bool enable)
         {
             try
@@ -1077,7 +1229,7 @@ namespace UnityMeshVPNApp
                         block.Append("user_pref(\"network.proxy.socks_port\", " + socksPort + ");\r\n");
                         block.Append("user_pref(\"network.proxy.socks_version\", 5);\r\n");
                         block.Append("user_pref(\"network.proxy.socks_remote_dns\", true);\r\n");
-                        block.Append("user_pref(\"network.proxy.no_proxies_on\", \"localhost, 127.0.0.1, 192.168.0.0/16, 10.0.0.0/8\");\r\n");
+                        block.Append("user_pref(\"network.proxy.no_proxies_on\", \"" + BuildGeckoNoProxiesOn() + "\");\r\n");
                         block.Append("user_pref(\"media.peerconnection.ice.default_address_only\", true);\r\n");
                         block.Append("user_pref(\"media.peerconnection.ice.no_host\", true);\r\n");
                         block.Append("user_pref(\"media.peerconnection.ice.proxy_only_if_behind_proxy\", true);\r\n");

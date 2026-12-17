@@ -79,8 +79,14 @@ foreach ($pk in @(
     'HKLM:\SOFTWARE\Policies\Chromium'
 )) {
     $o = Get-ItemProperty -Path $pk -Name 'ProxySettings' -ErrorAction SilentlyContinue
-    if ($o -and [string]$o.ProxySettings -match '127\.0\.0\.1:108\d\d') {
-        Remove-ItemProperty -Path $pk -Name 'ProxySettings', 'WebRtcIPHandling', 'WebRtcLocalhostIpHandling', 'DnsOverHttpsMode' -ErrorAction SilentlyContinue
+    $r1 = Get-ItemProperty -Path $pk -Name 'WebRtcIPHandling' -ErrorAction SilentlyContinue
+    $r2 = Get-ItemProperty -Path $pk -Name 'WebRtcLocalhostIpHandling' -ErrorAction SilentlyContinue
+    $d1 = Get-ItemProperty -Path $pk -Name 'DnsOverHttpsMode' -ErrorAction SilentlyContinue
+    $isP = ($o -and [string]$o.ProxySettings -match '127\.0\.0\.1:108\d\d')
+    $isR = (($d1 -and [string]$d1.DnsOverHttpsMode -eq 'off') -and (($r1 -and [string]$r1.WebRtcIPHandling -eq 'disable_non_proxied_udp') -or ($r2 -and [string]$r2.WebRtcLocalhostIpHandling -eq 'disable_non_proxied_udp')))
+    if ($isP -or $isR) {
+        if ($isP) { Remove-ItemProperty -Path $pk -Name 'ProxySettings' -ErrorAction SilentlyContinue }
+        Remove-ItemProperty -Path $pk -Name 'WebRtcIPHandling', 'WebRtcLocalhostIpHandling', 'DnsOverHttpsMode' -ErrorAction SilentlyContinue
     }
 }
 $wvKey = 'HKLM:\SOFTWARE\Policies\Microsoft\Edge\WebView2\AdditionalBrowserArguments'
@@ -131,9 +137,10 @@ try {
                     if (-not [string]::IsNullOrWhiteSpace($wDir)) { $sc.WorkingDirectory = $wDir }
                     if (Test-Path -LiteralPath $origExe) { $sc.IconLocation = "$origExe,0" }
                     $sc.Save()
-                } elseif ([string]$sc.Arguments -match '--proxy-server="socks5://127\.0\.0\.1:108\d\d"') {
-                    $cleaned = [regex]::Replace([string]$sc.Arguments, '--proxy-server="socks5://127\.0\.0\.1:108\d\d"\s*', '')
-                    $cleaned = [regex]::Replace($cleaned, '--proxy-bypass-list="[^"]*"\s*', '')
+                } elseif ([string]$sc.Arguments -match '--proxy-server="socks5://127\.0\.0\.1:108\d\d"|--proxy-pac-url="http://127\.0\.0\.1:10810/pac/[^"]*"') {
+                    $cleaned = [regex]::Replace([string]$sc.Arguments, '--proxy-pac-url="http://127\.0\.0\.1:10810/pac/[^"]*"\s*', '')
+                    $cleaned = [regex]::Replace($cleaned, '--proxy-server="socks5://127\.0\.0\.1:108\d\d"\s*', '')
+                    $cleaned = [regex]::Replace($cleaned, '--proxy-bypass-list="[^"]*(?:"|$)\s*', '')
                     $cleaned = [regex]::Replace($cleaned, '--force-webrtc-ip-handling-policy=\S+\s*', '')
                     $sc.Arguments = $cleaned.Trim()
                     $sc.Save()

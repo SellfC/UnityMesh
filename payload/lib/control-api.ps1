@@ -203,6 +203,29 @@ function Parse-JsonBody([string]$rawBody) {
     }
 }
 
+function Test-AppNeedsTunSync($app) {
+    if ($null -eq $app) { return $false }
+    if ($app.id -in @("discord", "serein", "telegram", "spotify")) { return $true }
+    $hasDomains = (-not [string]::IsNullOrWhiteSpace([string]$app.domains))
+    $hasExtraCidrs = (-not [string]::IsNullOrWhiteSpace([string]$app.extra_cidrs))
+    $appLeaf = if ($app.exe) { [System.IO.Path]::GetFileName(([string]$app.exe).Trim().Trim('"')).ToLowerInvariant() } else { "" }
+    $isTunMode = ([string]$app.mode -in @("proxy_env", "chromium", "discord_tun", "serein_tun", "telegram_tun"))
+    return ($hasDomains -or $hasExtraCidrs -or $isTunMode -or ($appLeaf -eq "antigravity.exe"))
+}
+
+function Get-TunPlanSignature($plan) {
+    if ($null -eq $plan) { return "" }
+    return "{0}|{1}|{2}|{3}|{4}|{5}|{6}|{7}" -f `
+        ([bool]$plan.full_vpn),
+        ([bool]$plan.discord_on),
+        ([bool]$plan.serein_on),
+        ([bool]$plan.spotify_on),
+        ([bool]$plan.telegram_on),
+        (@($plan.domains) -join ","),
+        (@($plan.procs) -join ","),
+        (@($plan.extra_cidrs) -join ",")
+}
+
 function Invoke-ControlRoute($client, [string]$method, [string]$path, [string]$bodyText) {
     $req = [ordered]@{
         method = $method
@@ -478,6 +501,7 @@ function Invoke-ControlRoute($client, [string]$method, [string]$path, [string]$b
                 $script:state.full_vpn = $true
                 Save-State
                 Write-DaemonLog "Full VPN mode enabled"
+                Apply-AllEnabledProxyHooks
                 if ($script:vpnEnabled) {
                     if (-not (Hot-UpdateXrayRouting)) {
                         Start-Xray $true | Out-Null
@@ -490,6 +514,7 @@ function Invoke-ControlRoute($client, [string]$method, [string]$path, [string]$b
                 $script:state.full_vpn = $false
                 Save-State
                 Write-DaemonLog "Full VPN mode disabled"
+                Apply-AllEnabledProxyHooks
                 if ($script:vpnEnabled) {
                     if (-not (Hot-UpdateXrayRouting)) {
                         Start-Xray $true | Out-Null
@@ -515,6 +540,7 @@ function Invoke-ControlRoute($client, [string]$method, [string]$path, [string]$b
                 $script:state.custom_direct_domains = $directList
                 $script:state.custom_proxy_domains = $proxyList
                 Save-State
+                Sync-PacBypassDomains
                 Write-DaemonLog "Updated custom domains: direct=$($directList.Count), proxy=$($proxyList.Count)"
                 if ($script:vpnEnabled) {
                     if (-not (Hot-UpdateXrayRouting)) {
@@ -606,10 +632,6 @@ function Invoke-ControlRoute($client, [string]$method, [string]$path, [string]$b
                 if ([int]$app.http_port -gt 0) {
                     try { [UnityMeshAppProxyShield]::ClosePortSessions([int]$app.http_port) } catch {}
                 }
-                $hasDomains = (-not [string]::IsNullOrWhiteSpace($app.domains))
-                $hasExtraCidrs = (-not [string]::IsNullOrWhiteSpace([string]$app.extra_cidrs))
-                $appLeaf = if ($app.exe) { [System.IO.Path]::GetFileName([string]$app.exe).ToLowerInvariant() } else { "" }
-                $isTunMode = ($app.mode -in @("proxy_env", "chromium", "discord_tun", "serein_tun", "telegram_tun"))
                 if ($script:vpnEnabled) {
                     if ([int]$app.port -gt 0) {
                         if (-not (Hot-UpdateXrayRouting)) {
@@ -617,7 +639,7 @@ function Invoke-ControlRoute($client, [string]$method, [string]$path, [string]$b
                         }
                     }
                     Sync-WebViewProxyPolicies
-                    if ($app.id -eq "discord" -or $app.id -eq "serein" -or $app.id -eq "telegram" -or $app.id -eq "spotify" -or $appLeaf -eq "antigravity.exe" -or $hasDomains -or $hasExtraCidrs -or $isTunMode) {
+                    if (Test-AppNeedsTunSync $app) {
                         Sync-SingBoxAndNrpt
                     }
                     Flush-SystemDnsCache
@@ -657,11 +679,15 @@ function Invoke-ControlRoute($client, [string]$method, [string]$path, [string]$b
                 Send-HttpResponse $client 200 "OK" (Get-StatusJson)
             }
             "POST /browsers/rescan" {
+                $tunSigBefore = Get-TunPlanSignature (Get-ActiveTunPlan)
                 $added = Sync-InstalledBrowsers -ClearIgnored
                 Sync-AppProxyShieldPorts
                 if ($added -and $script:vpnEnabled) {
                     Start-Xray $true | Out-Null
-                    Sync-SingBoxAndNrpt
+                    $tunSigAfter = Get-TunPlanSignature (Get-ActiveTunPlan)
+                    if ($tunSigAfter -ne $tunSigBefore) {
+                        Sync-SingBoxAndNrpt
+                    }
                 }
                 Send-HttpResponse $client 200 "OK" (Get-StatusJson)
             }
@@ -687,8 +713,16 @@ function Invoke-ControlRoute($client, [string]$method, [string]$path, [string]$b
 
                 $normExe = $exe.ToLowerInvariant()
                 $exeLeaf = [System.IO.Path]::GetFileName($exe).ToLowerInvariant()
-                $script:state.ignored_exes = @($script:state.ignored_exes | Where-Object { $_ -ne $normExe })
                 $bSpec = Resolve-BrowserSpec $exe ""
+                $script:state.ignored_exes = @($script:state.ignored_exes | Where-Object {
+                    $ixLow = ([string]$_).Trim().ToLowerInvariant()
+                    if ($ixLow -eq $normExe) { return $false }
+                    if ($bSpec) {
+                        $ixSpec = Resolve-BrowserSpec $ixLow ""
+                        if ($ixSpec -and $ixSpec.key -eq $bSpec.key) { return $false }
+                    }
+                    return $true
+                })
                 if ($exeLeaf -eq "serein.exe" -or $exeLeaf.Contains("serein")) {
                     $mode = "serein_tun"
                 } elseif ($exeLeaf -in @("discord.exe", "discordptb.exe", "discordcanary.exe")) {
@@ -699,15 +733,20 @@ function Invoke-ControlRoute($client, [string]$method, [string]$path, [string]$b
                     $mode = "chromium"
                 }
 
-                # Reactivate/update duplicate by normalized full path (leaf fallback only when either entry lacks a directory)
+                # Reactivate/update duplicate by normalized full path, canonical browser key, or leaf fallback
                 $hasDirNew = ($exe.Contains("\") -or $exe.Contains("/"))
                 foreach ($existing in $script:state.apps) {
                     $exPathNorm = ([string]$existing.exe).Trim().Trim('"').ToLowerInvariant()
                     $exLeaf = [System.IO.Path]::GetFileName($exPathNorm).ToLowerInvariant()
                     $hasDirEx = ($exPathNorm.Contains("\") -or $exPathNorm.Contains("/"))
-                    $isMatch = ($exPathNorm -eq $normExe) -or (((-not $hasDirNew) -or (-not $hasDirEx)) -and ($exLeaf -eq $exeLeaf))
+                    $exSpec = if ($bSpec) { Resolve-BrowserSpec ([string]$existing.exe) "" } else { $null }
+                    $isBrowserKeyMatch = ($null -ne $bSpec -and $null -ne $exSpec -and $exSpec.key -eq $bSpec.key)
+                    $isMatch = ($exPathNorm -eq $normExe) -or $isBrowserKeyMatch -or (((-not $hasDirNew) -or (-not $hasDirEx)) -and ($exLeaf -eq $exeLeaf))
                     if ($isMatch) {
                         $existing.enabled = $true
+                        if ($bSpec) {
+                            $existing.mode = $bSpec.mode
+                        }
                         if ($exe.Contains("\") -or $exe.Contains("/")) {
                             $existing.exe = $exe
                         }
@@ -717,14 +756,21 @@ function Invoke-ControlRoute($client, [string]$method, [string]$path, [string]$b
                                 $existing.domains = ($parsedExistingDoms -join ", ")
                             }
                         }
+                        Save-State
                         Apply-BrowserAutoConfig $existing
                         Sync-WebViewProxyPolicies
                         Sync-AppProxyShieldPorts
-                        Save-State
                         if ($existing.id -eq "spotify") { Sync-SpotifyPrefs }
                         if ($script:vpnEnabled) {
-                            Start-Xray $true | Out-Null
-                            Sync-SingBoxAndNrpt
+                            $canHotReuse = ([int]$existing.port -gt 0 -and (Test-PortListening ([int]$existing.port + 10000)))
+                            if ((-not $canHotReuse) -or (-not (Hot-UpdateXrayRouting))) {
+                                Start-Xray $true | Out-Null
+                            }
+                            if (Test-AppNeedsTunSync $existing) {
+                                Sync-SingBoxAndNrpt
+                            } else {
+                                Flush-SystemDnsCache
+                            }
                         }
                         Send-HttpResponse $client 200 "OK" (Get-StatusJson)
                         return
@@ -753,28 +799,49 @@ function Invoke-ControlRoute($client, [string]$method, [string]$path, [string]$b
                     }
                 }
 
-                $preset = Resolve-CustomAppPreset $exe
+                $preset = if ($bSpec) { $null } else { Resolve-CustomAppPreset $exe }
                 $parsedDoms = @(Parse-CleanDomains $doms)
                 if ($parsedDoms.Count -eq 0 -and $preset -and $preset.domains) {
                     $parsedDoms = @(Parse-CleanDomains ([string]$preset.domains))
                 }
                 $cleanDoms = $parsedDoms -join ", "
 
-                $port = Allocate-CustomPort
-                if ($port -le 0) {
-                    Send-HttpResponse $client 409 "Conflict" '{"error":"port_pool_exhausted"}'
-                    return
+                $port = 0
+                $httpPort = 0
+                if ($bSpec -and $bSpec.key -eq "zen") {
+                    $used10808 = $false
+                    foreach ($exA in $script:state.apps) { if ([int]$exA.port -eq 10808) { $used10808 = $true } }
+                    if (-not $used10808) {
+                        $port = 10808
+                        $httpPort = 10809
+                    }
                 }
-                $httpPort = $port + 100
-                $newId = "app-" + [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+                if ($port -le 0) {
+                    $port = Allocate-CustomPort
+                    if ($port -le 0) {
+                        Send-HttpResponse $client 409 "Conflict" '{"error":"port_pool_exhausted"}'
+                        return
+                    }
+                    $httpPort = $port + 100
+                }
+                if ($bSpec) {
+                    $safeKey = ($bSpec.key -replace '[^a-z0-9_-]', '')
+                    if ([string]::IsNullOrWhiteSpace($safeKey)) { $safeKey = "custom" }
+                    $newId = "browser-" + $safeKey
+                    if ($null -ne (Get-AppById $newId)) {
+                        $newId = "browser-" + $safeKey + "-" + [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+                    }
+                } else {
+                    $newId = "app-" + [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+                }
 
                 $newApp = [ordered]@{
-                    id        = $newId
-                    name      = $name
-                    exe       = $exe
-                    mode      = $mode
-                    port      = $port
-                    http_port = $httpPort
+                    id          = $newId
+                    name        = $name
+                    exe         = $exe
+                    mode        = $mode
+                    port        = $port
+                    http_port   = $httpPort
                     enabled     = $true
                     builtin     = $false
                     domains     = $cleanDoms
@@ -789,7 +856,11 @@ function Invoke-ControlRoute($client, [string]$method, [string]$path, [string]$b
 
                 if ($script:vpnEnabled) {
                     Start-Xray $true | Out-Null
-                    Sync-SingBoxAndNrpt
+                    if (Test-AppNeedsTunSync $newApp) {
+                        Sync-SingBoxAndNrpt
+                    } else {
+                        Flush-SystemDnsCache
+                    }
                 }
                 Send-HttpResponse $client 200 "OK" (Get-StatusJson)
             }
@@ -805,10 +876,7 @@ function Invoke-ControlRoute($client, [string]$method, [string]$path, [string]$b
                     Send-HttpResponse $client 400 "Bad Request" '{"error":"cannot_remove"}'
                     return
                 }
-                $hadDomains = (-not [string]::IsNullOrWhiteSpace($app.domains))
-                $hadExtraCidrs = (-not [string]::IsNullOrWhiteSpace([string]$app.extra_cidrs))
-                $remLeaf = [System.IO.Path]::GetFileName(([string]$app.exe).Trim()).ToLowerInvariant()
-                $wasTunApp = ($app.mode -in @("proxy_env", "chromium", "discord_tun", "serein_tun", "telegram_tun"))
+                $needsTunOnRem = Test-AppNeedsTunSync $app
                 $remExe = ([string]$app.exe).Trim().ToLowerInvariant()
                 if (-not [string]::IsNullOrWhiteSpace($remExe) -and ($script:state.ignored_exes -notcontains $remExe)) {
                     $script:state.ignored_exes = @($script:state.ignored_exes) + @($remExe)
@@ -822,8 +890,10 @@ function Invoke-ControlRoute($client, [string]$method, [string]$path, [string]$b
                 Sync-AppProxyShieldPorts
                 if ($script:vpnEnabled) {
                     Start-Xray $true | Out-Null
-                    if ($hadDomains -or $hadExtraCidrs -or $wasTunApp -or $remLeaf -eq "antigravity.exe") {
+                    if ($needsTunOnRem) {
                         Sync-SingBoxAndNrpt
+                    } else {
+                        Flush-SystemDnsCache
                     }
                 }
                 Send-HttpResponse $client 200 "OK" (Get-StatusJson)

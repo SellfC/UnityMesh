@@ -267,7 +267,7 @@ function Resolve-BrowserSpec([string]$exePath, [string]$fallbackName = "") {
     if ($leaf -eq "msedge.exe") {
         return @{ key="msedge"; name="Microsoft Edge"; exe=$clean; mode="chromium_policy"; policy_key="HKLM:\SOFTWARE\Policies\Microsoft\Edge"; gecko_rel="" }
     }
-    if ($leaf -eq "chrome.exe" -and $low -like "*\google\chrome*") {
+    if ($leaf -eq "chrome.exe" -and ($low -like "*\google\chrome*" -or $low -eq "chrome.exe")) {
         return @{ key="chrome"; name="Google Chrome"; exe=$clean; mode="chromium_policy"; policy_key="HKLM:\SOFTWARE\Policies\Google\Chrome"; gecko_rel="" }
     }
     if ($leaf -eq "brave.exe") {
@@ -442,6 +442,8 @@ function Test-IsChromiumApp([string]$exePath) {
     return $false
 }
 
+$script:exePresetScanCache = @{}
+
 function Scan-ExeForEcosystemDomains([string]$exePath) {
     $fs = $null
     try {
@@ -450,6 +452,12 @@ function Scan-ExeForEcosystemDomains([string]$exePath) {
         if (-not (Test-Path -LiteralPath $clean -PathType Leaf)) { return $null }
         $fi = Get-Item -LiteralPath $clean -ErrorAction Stop
         if ($fi.Length -le 0 -or $fi.Length -gt 157286400) { return $null }
+        $cacheKey = "{0}|{1}|{2}" -f $clean.ToLowerInvariant(), $fi.Length, $fi.LastWriteTimeUtc.Ticks
+        if ($script:exePresetScanCache.ContainsKey($cacheKey)) {
+            $cached = $script:exePresetScanCache[$cacheKey]
+            if ($null -ne $cached -and $cached._none) { return $null }
+            return $cached
+        }
 
         $fs = [System.IO.File]::Open($clean, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
         $chunkSize = 65536
@@ -458,6 +466,7 @@ function Scan-ExeForEcosystemDomains([string]$exePath) {
         $tailLen = 0
         $totalRead = 0L
         $maxScan = 33554432L
+        $hit = $null
 
         while ($totalRead -lt $maxScan) {
             $n = $fs.Read($buf, $tailLen, $chunkSize)
@@ -469,32 +478,32 @@ function Scan-ExeForEcosystemDomains([string]$exePath) {
             if ($txt.IndexOf("api.spotify.com", [System.StringComparison]::OrdinalIgnoreCase) -ge 0 -or
                 $txt.IndexOf("apresolve.spotify.com", [System.StringComparison]::OrdinalIgnoreCase) -ge 0 -or
                 $txt.IndexOf("i.scdn.co", [System.StringComparison]::OrdinalIgnoreCase) -ge 0) {
-                return @{ domains = "spotify.com, scdn.co, spotifycdn.com, audio-ak-spotify-com.akamaized.net, lrclib.net"; is_discord_fork = $false; is_telegram_fork = $false }
+                $hit = @{ domains = "spotify.com, scdn.co, spotifycdn.com, audio-ak-spotify-com.akamaized.net, lrclib.net"; is_discord_fork = $false; is_telegram_fork = $false }; break
             }
             if ($txt.IndexOf("gateway.discord.gg", [System.StringComparison]::OrdinalIgnoreCase) -ge 0 -or
                 $txt.IndexOf("discordapp.com", [System.StringComparison]::OrdinalIgnoreCase) -ge 0) {
-                return @{ domains = ($script:discordDomains -join ", "); is_discord_fork = $true; is_telegram_fork = $false }
+                $hit = @{ domains = ($script:discordDomains -join ", "); is_discord_fork = $true; is_telegram_fork = $false }; break
             }
             if ($txt.IndexOf("api.openai.com", [System.StringComparison]::OrdinalIgnoreCase) -ge 0 -or
                 $txt.IndexOf("chatgpt.com", [System.StringComparison]::OrdinalIgnoreCase) -ge 0) {
-                return @{ domains = "chatgpt.com, openai.com, oaistatic.com, oaiusercontent.com, auth0.com"; is_discord_fork = $false; is_telegram_fork = $false }
+                $hit = @{ domains = "chatgpt.com, openai.com, oaistatic.com, oaiusercontent.com, auth0.com"; is_discord_fork = $false; is_telegram_fork = $false }; break
             }
             if ($txt.IndexOf("api.anthropic.com", [System.StringComparison]::OrdinalIgnoreCase) -ge 0 -or
                 $txt.IndexOf("claude.ai", [System.StringComparison]::OrdinalIgnoreCase) -ge 0) {
-                return @{ domains = "claude.ai, anthropic.com"; is_discord_fork = $false; is_telegram_fork = $false }
+                $hit = @{ domains = "claude.ai, anthropic.com"; is_discord_fork = $false; is_telegram_fork = $false }; break
             }
             if ($txt.IndexOf("api.twitch.tv", [System.StringComparison]::OrdinalIgnoreCase) -ge 0 -or
                 $txt.IndexOf("jtvnw.net", [System.StringComparison]::OrdinalIgnoreCase) -ge 0) {
-                return @{ domains = "twitch.tv, ttvnw.net, jtvnw.net, twitchcdn.net"; is_discord_fork = $false; is_telegram_fork = $false }
+                $hit = @{ domains = "twitch.tv, ttvnw.net, jtvnw.net, twitchcdn.net"; is_discord_fork = $false; is_telegram_fork = $false }; break
             }
             if ($txt.IndexOf("api.tidal.com", [System.StringComparison]::OrdinalIgnoreCase) -ge 0) {
-                return @{ domains = "tidal.com, tidalhifi.com"; is_discord_fork = $false; is_telegram_fork = $false }
+                $hit = @{ domains = "tidal.com, tidalhifi.com"; is_discord_fork = $false; is_telegram_fork = $false }; break
             }
             if ($txt.IndexOf("api.soundcloud.com", [System.StringComparison]::OrdinalIgnoreCase) -ge 0) {
-                return @{ domains = "soundcloud.com, sndcdn.com"; is_discord_fork = $false; is_telegram_fork = $false }
+                $hit = @{ domains = "soundcloud.com, sndcdn.com"; is_discord_fork = $false; is_telegram_fork = $false }; break
             }
             if ($txt.IndexOf("api.deezer.com", [System.StringComparison]::OrdinalIgnoreCase) -ge 0) {
-                return @{ domains = "deezer.com, dzcdn.net"; is_discord_fork = $false; is_telegram_fork = $false }
+                $hit = @{ domains = "deezer.com, dzcdn.net"; is_discord_fork = $false; is_telegram_fork = $false }; break
             }
 
             if ($totalLen -ge $overlap) {
@@ -504,6 +513,12 @@ function Scan-ExeForEcosystemDomains([string]$exePath) {
                 $tailLen = $totalLen
             }
         }
+        if ($script:exePresetScanCache.Count -gt 64) { $script:exePresetScanCache.Clear() }
+        if ($null -ne $hit) {
+            $script:exePresetScanCache[$cacheKey] = $hit
+            return $hit
+        }
+        $script:exePresetScanCache[$cacheKey] = @{ _none = $true }
     } catch {
     } finally {
         if ($null -ne $fs) { try { $fs.Dispose() } catch {} }
@@ -532,6 +547,7 @@ $script:antigravityCoreDomains = @(
 
 function Resolve-CustomAppPreset([string]$exePath) {
     if ([string]::IsNullOrWhiteSpace($exePath)) { return $null }
+    if ($null -ne (Resolve-BrowserSpec $exePath "")) { return $null }
     $leaf = [System.IO.Path]::GetFileName($exePath.Trim().Trim('"')).ToLowerInvariant()
     switch -Regex ($leaf) {
         '^(studio64|studio)\.exe$' {
@@ -667,7 +683,9 @@ function Update-BrowserShortcuts([string]$exePath, [int]$port, [bool]$enable) {
         $specTarget = Resolve-BrowserSpec $exePath ""
         $targetLeaf = [System.IO.Path]::GetFileName($exePath)
         $wsh = New-Object -ComObject WScript.Shell
-        $flagArgs = "--proxy-server=`"socks5://127.0.0.1:$port`" --proxy-bypass-list=`"localhost;127.0.0.1;[::1];192.168.*;10.*;172.16.0.0/12;<local>`" --force-webrtc-ip-handling-policy=disable_non_proxied_udp"
+        # Use local loopback PAC URL (~115 chars) instead of inline --proxy-bypass-list (~1650 chars)
+        # because Windows WScript.Shell / IShellLinkW silently truncates .lnk Arguments at 1023 chars.
+        $flagArgs = "--proxy-pac-url=`"http://127.0.0.1:10810/pac/$port.pac`" --force-webrtc-ip-handling-policy=disable_non_proxied_udp"
 
         foreach ($dir in (Get-ShortcutDirs)) {
             if (-not (Test-Path $dir)) { continue }
@@ -685,8 +703,9 @@ function Update-BrowserShortcuts([string]$exePath, [int]$port, [bool]$enable) {
                         if (-not [string]::Equals($scLeaf, $targetLeaf, [System.StringComparison]::OrdinalIgnoreCase)) { continue }
                     }
                     $oldArgs = [string]$sc.Arguments
-                    $cleaned = [regex]::Replace($oldArgs, '--proxy-server="socks5://127\.0\.0\.1:108\d\d"\s*', '')
-                    $cleaned = [regex]::Replace($cleaned, '--proxy-bypass-list="[^"]*"\s*', '')
+                    $cleaned = [regex]::Replace($oldArgs, '--proxy-pac-url="http://127\.0\.0\.1:10810/pac/[^"]*"\s*', '')
+                    $cleaned = [regex]::Replace($cleaned, '--proxy-server="socks5://127\.0\.0\.1:108\d\d"\s*', '')
+                    $cleaned = [regex]::Replace($cleaned, '--proxy-bypass-list="[^"]*(?:"|$)\s*', '')
                     $cleaned = [regex]::Replace($cleaned, '--force-webrtc-ip-handling-policy=\S+\s*', '')
                     $cleaned = $cleaned.Trim()
                     $newArgs = if ($enable) {
@@ -741,13 +760,11 @@ function Update-GeckoProfiles([string]$geckoRel, [int]$port, [bool]$enable, [boo
                 $userJs = Join-Path $profDir "user.js"
                 $existing = if (Test-Path $userJs) { Get-Content -Path $userJs -Raw -Encoding UTF8 -ErrorAction SilentlyContinue } else { "" }
                 if ($null -eq $existing) { $existing = "" }
-                if ($isZenBuiltin -and $enable -and ($existing -match 'network\.proxy\.socks_port",\s*10808') -and ($existing -match 'media\.peerconnection\.ice\.proxy_only_if_behind_proxy')) {
-                    return
-                }
                 $cleaned = [regex]::Replace($existing, '(?s)\r?\n?// --- UnityMeshVPN Start ---.*?// --- UnityMeshVPN End ---\r?\n?', "`r`n")
                 $cleaned = $cleaned.Trim("`r", "`n")
                 if ($enable -and $port -gt 0) {
                     $prefix = if (-not [string]::IsNullOrEmpty($cleaned)) { $cleaned + "`r`n" } else { "" }
+                    $noProxiesOn = Get-GeckoNoProxiesOn
                     $block =
                         "// --- UnityMeshVPN Start ---`r`n" +
                         "user_pref(`"network.proxy.type`", 1);`r`n" +
@@ -755,7 +772,7 @@ function Update-GeckoProfiles([string]$geckoRel, [int]$port, [bool]$enable, [boo
                         "user_pref(`"network.proxy.socks_port`", $port);`r`n" +
                         "user_pref(`"network.proxy.socks_version`", 5);`r`n" +
                         "user_pref(`"network.proxy.socks_remote_dns`", true);`r`n" +
-                        "user_pref(`"network.proxy.no_proxies_on`", `"localhost, 127.0.0.1, 192.168.0.0/16, 10.0.0.0/8`");`r`n" +
+                        "user_pref(`"network.proxy.no_proxies_on`", `"$noProxiesOn`");`r`n" +
                         "user_pref(`"media.peerconnection.ice.default_address_only`", true);`r`n" +
                         "user_pref(`"media.peerconnection.ice.no_host`", true);`r`n" +
                         "user_pref(`"media.peerconnection.ice.proxy_only_if_behind_proxy`", true);`r`n" +
@@ -787,11 +804,12 @@ function Update-GeckoProfiles([string]$geckoRel, [int]$port, [bool]$enable, [boo
 
 function Apply-BrowserAutoConfig($app) {
     if ($null -eq $app -or [int]$app.port -le 0) { return }
+    $isFullVpn = [bool]$script:state.full_vpn
     $spec = Resolve-BrowserSpec ([string]$app.exe) ""
     if ($null -eq $spec) {
         if (-not [bool]$app.builtin) {
             if ($app.mode -eq "chromium" -or (Test-IsChromiumApp ([string]$app.exe))) {
-                Update-BrowserShortcuts ([string]$app.exe) ([int]$app.port) $true
+                Update-BrowserShortcuts ([string]$app.exe) ([int]$app.port) (-not $isFullVpn)
             } elseif ($app.mode -eq "proxy_env" -and [int]$app.port -gt 0 -and [int]$app.http_port -gt 0) {
                 if (Test-IsJetBrainsIde ([string]$app.exe)) {
                     Update-ProxyEnvShortcuts ([string]$app.exe) 0 0 $false
@@ -808,10 +826,15 @@ function Apply-BrowserAutoConfig($app) {
             if (-not (Test-Path $spec.policy_key)) {
                 New-Item -Path $spec.policy_key -Force | Out-Null
             }
-            $desired = '{"ProxyMode":"fixed_servers","ProxyServer":"socks5://127.0.0.1:' + ([int]$app.port) + '","ProxyBypassList":"localhost,127.0.0.1,192.168.0.0/16,10.0.0.0/8,172.16.0.0/12,<local>"}'
+            $desired = Get-DesiredChromiumProxyPolicy ([int]$app.port) ([bool]$script:state.full_vpn)
             $curObj = Get-ItemProperty -Path $spec.policy_key -Name "ProxySettings" -ErrorAction SilentlyContinue
             $curVal = if ($curObj) { [string]$curObj.ProxySettings } else { "" }
-            if ($curVal -ne $desired) {
+            if ([string]::IsNullOrEmpty($desired)) {
+                if ($curVal -match '127\.0\.0\.1:108\d\d') {
+                    Remove-ItemProperty -Path $spec.policy_key -Name "ProxySettings" -ErrorAction SilentlyContinue
+                    Write-DaemonLog "Suspended Chromium ProxySettings for $($spec.name) in Full VPN mode (allows AI Unlocker extension while Full VPN TUN routes traffic)"
+                }
+            } elseif ($curVal -ne $desired) {
                 Set-ItemProperty -Path $spec.policy_key -Name "ProxySettings" -Value $desired -Type String -ErrorAction Stop
                 Write-DaemonLog "Set Chromium policy ProxySettings ($($spec.name) -> socks5://127.0.0.1:$($app.port))"
             }
@@ -834,9 +857,17 @@ function Apply-BrowserAutoConfig($app) {
             Write-DaemonLog "ERROR setting Chromium policy for $($spec.name): $_"
         }
     } elseif ($spec.mode -eq "gecko") {
-        Update-GeckoProfiles $spec.gecko_rel ([int]$app.port) $true ($app.id -eq "zen")
+        if ($isFullVpn) {
+            Update-GeckoProfiles $spec.gecko_rel 0 $false $false
+        } else {
+            Update-GeckoProfiles $spec.gecko_rel ([int]$app.port) $true ($app.id -eq "zen")
+        }
     } elseif ($spec.mode -eq "chromium_lnk") {
-        Update-BrowserShortcuts $spec.exe ([int]$app.port) $true
+        if ($isFullVpn) {
+            Update-BrowserShortcuts $spec.exe 0 $false
+        } else {
+            Update-BrowserShortcuts $spec.exe ([int]$app.port) $true
+        }
     }
 }
 
@@ -857,8 +888,16 @@ function Remove-BrowserAutoConfig($app) {
     if ($spec.mode -eq "chromium_policy" -and -not [string]::IsNullOrWhiteSpace($spec.policy_key)) {
         try {
             $curObj = Get-ItemProperty -Path $spec.policy_key -Name "ProxySettings" -ErrorAction SilentlyContinue
-            if ($curObj -and ([string]$curObj.ProxySettings -match '127\.0\.0\.1:108\d\d')) {
-                Remove-ItemProperty -Path $spec.policy_key -Name "ProxySettings" -ErrorAction SilentlyContinue
+            $curRtc = Get-ItemProperty -Path $spec.policy_key -Name "WebRtcIPHandling" -ErrorAction SilentlyContinue
+            $curEdgeRtc = Get-ItemProperty -Path $spec.policy_key -Name "WebRtcLocalhostIpHandling" -ErrorAction SilentlyContinue
+            $curDoh = Get-ItemProperty -Path $spec.policy_key -Name "DnsOverHttpsMode" -ErrorAction SilentlyContinue
+            $isOursProxy = ($curObj -and ([string]$curObj.ProxySettings -match '127\.0\.0\.1:108\d\d'))
+            $isOursRtcDoh = (($curDoh -and [string]$curDoh.DnsOverHttpsMode -eq "off") -and (
+                ($curRtc -and [string]$curRtc.WebRtcIPHandling -eq "disable_non_proxied_udp") -or
+                ($curEdgeRtc -and [string]$curEdgeRtc.WebRtcLocalhostIpHandling -eq "disable_non_proxied_udp")
+            ))
+            if ($isOursProxy -or $isOursRtcDoh) {
+                if ($isOursProxy) { Remove-ItemProperty -Path $spec.policy_key -Name "ProxySettings" -ErrorAction SilentlyContinue }
                 Remove-ItemProperty -Path $spec.policy_key -Name "WebRtcIPHandling" -ErrorAction SilentlyContinue
                 Remove-ItemProperty -Path $spec.policy_key -Name "WebRtcLocalhostIpHandling" -ErrorAction SilentlyContinue
                 Remove-ItemProperty -Path $spec.policy_key -Name "DnsOverHttpsMode" -ErrorAction SilentlyContinue
@@ -876,8 +915,16 @@ function Remove-AllManagedChromiumPolicies {
     foreach ($pk in $script:managedPolicyKeys) {
         try {
             $curObj = Get-ItemProperty -Path $pk -Name "ProxySettings" -ErrorAction SilentlyContinue
-            if ($curObj -and ([string]$curObj.ProxySettings -match '127\.0\.0\.1:108\d\d')) {
-                Remove-ItemProperty -Path $pk -Name "ProxySettings" -ErrorAction SilentlyContinue
+            $curRtc = Get-ItemProperty -Path $pk -Name "WebRtcIPHandling" -ErrorAction SilentlyContinue
+            $curEdgeRtc = Get-ItemProperty -Path $pk -Name "WebRtcLocalhostIpHandling" -ErrorAction SilentlyContinue
+            $curDoh = Get-ItemProperty -Path $pk -Name "DnsOverHttpsMode" -ErrorAction SilentlyContinue
+            $isOursProxy = ($curObj -and ([string]$curObj.ProxySettings -match '127\.0\.0\.1:108\d\d'))
+            $isOursRtcDoh = (($curDoh -and [string]$curDoh.DnsOverHttpsMode -eq "off") -and (
+                ($curRtc -and [string]$curRtc.WebRtcIPHandling -eq "disable_non_proxied_udp") -or
+                ($curEdgeRtc -and [string]$curEdgeRtc.WebRtcLocalhostIpHandling -eq "disable_non_proxied_udp")
+            ))
+            if ($isOursProxy -or $isOursRtcDoh) {
+                if ($isOursProxy) { Remove-ItemProperty -Path $pk -Name "ProxySettings" -ErrorAction SilentlyContinue }
                 Remove-ItemProperty -Path $pk -Name "WebRtcIPHandling" -ErrorAction SilentlyContinue
                 Remove-ItemProperty -Path $pk -Name "WebRtcLocalhostIpHandling" -ErrorAction SilentlyContinue
                 Remove-ItemProperty -Path $pk -Name "DnsOverHttpsMode" -ErrorAction SilentlyContinue
@@ -964,13 +1011,27 @@ function Sync-InstalledBrowsers([switch]$ClearIgnored) {
         Write-DaemonLog "Synced installed built-in apps: [$($oldIds -join ',')] -> [$($newIds -join ',')]"
     }
 
-    # Upgrade existing apps if they match a known browser spec, Chromium layout, or empty preset domains
+    # Upgrade existing apps if they match a known browser spec, legacy app-<ts> browser ID, Chromium layout, or empty preset domains
     foreach ($a in $script:state.apps) {
         $sp = Resolve-BrowserSpec ([string]$a.exe) ""
-        if ($sp -and $a.mode -ne $sp.mode) {
-            $a.mode = $sp.mode
-            $changed = $true
-        } elseif (-not $sp -and -not [bool]$a.builtin -and $a.mode -eq "proxy_env" -and (Test-IsChromiumApp ([string]$a.exe))) {
+        if ($sp) {
+            if ($a.mode -ne $sp.mode) {
+                $a.mode = $sp.mode
+                $changed = $true
+            }
+            if (([string]$a.id) -match '^app-\d+$') {
+                $safeMigrKey = ($sp.key -replace '[^a-z0-9_-]', '')
+                if (-not [string]::IsNullOrWhiteSpace($safeMigrKey)) {
+                    $canonId = "browser-" + $safeMigrKey
+                    if ($null -eq (Get-AppById $canonId)) {
+                        $oldBrowserId = [string]$a.id
+                        $a.id = $canonId
+                        $changed = $true
+                        Write-DaemonLog "Migrated legacy browser entry id=$oldBrowserId -> $canonId ('$($a.name)')"
+                    }
+                }
+            }
+        } elseif (-not [bool]$a.builtin -and $a.mode -eq "proxy_env" -and (Test-IsChromiumApp ([string]$a.exe))) {
             $a.mode = "chromium"
             $changed = $true
         }
@@ -987,8 +1048,15 @@ function Sync-InstalledBrowsers([switch]$ClearIgnored) {
     $discovered = Discover-InstalledBrowsers
     foreach ($spec in $discovered) {
         $normExe = $spec.exe.ToLowerInvariant()
-        if (-not $ClearIgnored -and ($script:state.ignored_exes -contains $normExe)) {
-            continue
+        if (-not $ClearIgnored) {
+            $isIgnoredBrowser = $false
+            foreach ($ixRaw in @($script:state.ignored_exes)) {
+                $ixLow = ([string]$ixRaw).Trim().ToLowerInvariant()
+                if ($ixLow -eq $normExe) { $isIgnoredBrowser = $true; break }
+                $ixSp = Resolve-BrowserSpec $ixLow ""
+                if ($ixSp -and $ixSp.key -eq $spec.key) { $isIgnoredBrowser = $true; break }
+            }
+            if ($isIgnoredBrowser) { continue }
         }
 
         $exists = $false
@@ -1319,14 +1387,14 @@ function Get-ActiveTunPlan {
                 }
                 foreach ($agDom in @($script:antigravityCoreDomains)) {
                     $agLow = $agDom.ToLowerInvariant()
-                    if (-not $directSet.ContainsKey($agLow) -and (-not $extNrptSet.ContainsKey($agLow))) {
+                    if (-not $directSet.ContainsKey($agLow) -and (-not $extNrptSet.ContainsKey($agLow)) -and (-not (Test-IsAiBypassDomain $agLow))) {
                         if ($customDomains -notcontains $agDom) { $customDomains += $agDom }
                         if ($domains -notcontains $agDom) { $domains += $agDom }
                     }
                 }
                 foreach ($mcpDom in @(Get-AntigravityMcpDomains)) {
                     $mcpLow = $mcpDom.ToLowerInvariant()
-                    if (-not $directSet.ContainsKey($mcpLow) -and (-not $extNrptSet.ContainsKey($mcpLow))) {
+                    if (-not $directSet.ContainsKey($mcpLow) -and (-not $extNrptSet.ContainsKey($mcpLow)) -and (-not (Test-IsAiBypassDomain $mcpLow))) {
                         if ($customDomains -notcontains $mcpDom) { $customDomains += $mcpDom }
                         if ($domains -notcontains $mcpDom) { $domains += $mcpDom }
                     }
@@ -1335,7 +1403,7 @@ function Get-ActiveTunPlan {
             if ($appDoms.Count -gt 0) {
                 foreach ($d in $appDoms) {
                     $dLow = $d.ToLowerInvariant()
-                    if ($directSet.ContainsKey($dLow) -or $extNrptSet.ContainsKey($dLow)) { continue }
+                    if ($directSet.ContainsKey($dLow) -or $extNrptSet.ContainsKey($dLow) -or (Test-IsAiBypassDomain $dLow)) { continue }
                     if ($customDomains -notcontains $d) { $customDomains += $d }
                     if ($domains -notcontains $d) { $domains += $d }
                     if ($d -eq "discord.com") { $appDiscordVoice = $true; $anyDiscordVoice = $true }
@@ -1367,7 +1435,7 @@ function Get-ActiveTunPlan {
     }
     foreach ($cpd in @(Parse-DomainInput $script:state.custom_proxy_domains)) {
         $cpdLow = $cpd.ToLowerInvariant()
-        if (-not $directSet.ContainsKey($cpdLow) -and (-not $extNrptSet.ContainsKey($cpdLow))) {
+        if (-not $directSet.ContainsKey($cpdLow) -and (-not $extNrptSet.ContainsKey($cpdLow)) -and (-not (Test-IsAiBypassDomain $cpdLow))) {
             if ($customDomains -notcontains $cpd) { $customDomains += $cpd }
             if ($domains -notcontains $cpd) { $domains += $cpd }
         }
@@ -1529,7 +1597,11 @@ function Diagnose-AppTraffic($app) {
         if ($direct -gt 0 -and -not $isTunApp) {
             $status = "warn"
             $summary = "Часть идёт через VPN (прокси: $viaProxy, Mini-TUN: $viaTun), но ещё $direct напрямую."
-            $hint = "Старые сокеты остались в обход VPN до обновления маршрутов. Нажмите «Починить» ниже."
+            if ($mode -in @("chromium_policy", "gecko", "chromium_lnk")) {
+                $hint = "Прямые соединения могут относиться к обходу AI-сервисов/LAN или к старым вкладкам. Если сайты идут мимо VPN — нажмите «Починить»."
+            } else {
+                $hint = "Старые сокеты остались в обход VPN до обновления маршрутов. Нажмите «Починить» ниже."
+            }
         } else {
             $status = "ok"
             $summary = "Трафик программы идёт через VPN (прокси: $viaProxy, Mini-TUN: $viaTun)."
@@ -1743,31 +1815,137 @@ function Invoke-AppAutoFix($app) {
     Apply-BrowserAutoConfig $app
     if ($app.id -eq "spotify") { Sync-SpotifyPrefs }
     Sync-WebViewProxyPolicies
+    Sync-AppProxyShieldPorts
+    if ($script:vpnEnabled -and $appPort -gt 0) {
+        try { [UnityMeshAppProxyShield]::ClosePortSessions($appPort) } catch {}
+        if ($appHttpPort -gt 0) {
+            try { [UnityMeshAppProxyShield]::ClosePortSessions($appHttpPort) } catch {}
+        }
+        $backendPort = $appPort + 10000
+        if ((-not (Test-PortListening $backendPort)) -or (-not (Test-PortListening $appPort))) {
+            Write-DaemonLog "AutoFix detected missing proxy listener for '$appName' (shield=:$appPort, backend=:$backendPort); restarting xray..."
+            Start-Xray $true | Out-Null
+            Sync-AppProxyShieldPorts
+        }
+    }
     $isTunModeApp = ($mode -in @("discord_tun", "serein_tun", "telegram_tun"))
-    if ($addedCidrs.Count -gt 0 -or $isTunModeApp -or ($stateDirty -and (-not $didEnableVpn))) {
+    if ($addedCidrs.Count -gt 0 -or $isTunModeApp -or ($stateDirty -and (-not $didEnableVpn) -and (Test-AppNeedsTunSync $app))) {
         Sync-SingBoxAndNrpt
     }
     Flush-SystemDnsCache
 
     $killedCount = 0
     if ($pids.Count -gt 0) {
-        foreach ($procId in $pids) {
-            try {
-                Stop-Process -Id $procId -Force -ErrorAction SilentlyContinue
-                $killedCount++
-            } catch {}
-        }
-        $waitDeadline = (Get-Date).AddMilliseconds(1500)
-        while ((Get-Date) -lt $waitDeadline) {
-            $stillAlive = $false
+        $isBrowserApp = ($mode -in @("chromium_policy", "chromium_lnk", "gecko", "chromium"))
+        if ($isBrowserApp) {
+            $sentClose = $false
             foreach ($procId in $pids) {
-                if (Get-Process -Id $procId -ErrorAction SilentlyContinue) {
-                    $stillAlive = $true
-                    break
+                try {
+                    $gpWin = Get-Process -Id $procId -ErrorAction SilentlyContinue
+                    if ($null -ne $gpWin -and $gpWin.MainWindowHandle -ne [IntPtr]::Zero) {
+                        if ($gpWin.CloseMainWindow()) { $sentClose = $true }
+                    }
+                } catch {}
+            }
+            if ($sentClose) {
+                $graceDeadline = (Get-Date).AddMilliseconds(2500)
+                while ((Get-Date) -lt $graceDeadline) {
+                    $anyStill = $false
+                    foreach ($procId in $pids) {
+                        if (Get-Process -Id $procId -ErrorAction SilentlyContinue) {
+                            $anyStill = $true
+                            break
+                        }
+                    }
+                    if (-not $anyStill) { break }
+                    Start-Sleep -Milliseconds 100
                 }
             }
-            if (-not $stillAlive) { break }
-            Start-Sleep -Milliseconds 100
+        }
+
+        $survivingPids = New-Object System.Collections.Generic.List[int]
+        $parentPids = New-Object System.Collections.Generic.List[int]
+        $childPids = New-Object System.Collections.Generic.List[int]
+        $cmdByPid = @{}
+        foreach ($prObj in $procs) {
+            $cmdByPid[[int]$prObj.ProcessId] = [string]$prObj.CommandLine
+        }
+        foreach ($procId in $pids) {
+            if (Get-Process -Id $procId -ErrorAction SilentlyContinue) {
+                $survivingPids.Add($procId)
+                $pCmd = if ($cmdByPid.ContainsKey($procId)) { [string]$cmdByPid[$procId] } else { "" }
+                if ($isBrowserApp -and ($pCmd -match '(?i)(^|\s)--type=')) {
+                    $childPids.Add($procId)
+                } else {
+                    $parentPids.Add($procId)
+                }
+            }
+        }
+        if ($survivingPids.Count -eq 0) {
+            $killedCount = $pids.Count
+        } else {
+            # Kill root browser/app processes first so multi-process browsers do not respawn renderers mid-loop
+            foreach ($procId in $parentPids) {
+                try {
+                    Stop-Process -Id $procId -Force -ErrorAction Stop
+                    $killedCount++
+                } catch {}
+            }
+            if ($isBrowserApp -and $parentPids.Count -gt 0 -and $childPids.Count -gt 0) {
+                Start-Sleep -Milliseconds 250
+            }
+            foreach ($procId in $childPids) {
+                if (-not (Get-Process -Id $procId -ErrorAction SilentlyContinue)) { continue }
+                try {
+                    Stop-Process -Id $procId -Force -ErrorAction Stop
+                    $killedCount++
+                } catch {}
+            }
+            $waitDeadline = (Get-Date).AddMilliseconds(3500)
+            while ((Get-Date) -lt $waitDeadline) {
+                $stillAlive = $false
+                foreach ($procId in $survivingPids) {
+                    if (Get-Process -Id $procId -ErrorAction SilentlyContinue) {
+                        $stillAlive = $true
+                        break
+                    }
+                }
+                if (-not $stillAlive) { break }
+                Start-Sleep -Milliseconds 100
+            }
+            # Mop up any child processes spawned while terminating and wait for full exit so profile locks release
+            if ($isBrowserApp -and (-not [string]::IsNullOrWhiteSpace($exeLeaf))) {
+                $stragglerKilledIds = New-Object System.Collections.Generic.List[int]
+                try {
+                    $stragglers = @(Get-CimInstance Win32_Process -Filter ("Name='" + $exeLeaf.Replace("'", "''") + "'") -ErrorAction SilentlyContinue)
+                    foreach ($stPr in $stragglers) {
+                        $stId = [int]$stPr.ProcessId
+                        if ($stId -le 4 -or $stId -eq $PID) { continue }
+                        $stExe = [string]$stPr.ExecutablePath
+                        if (-not [bool]$app.builtin -and (-not [string]::IsNullOrWhiteSpace($exePath))) {
+                            if ([string]::IsNullOrWhiteSpace($stExe) -or ($stExe.ToLowerInvariant() -ne $exePath.Trim().Trim('"').ToLowerInvariant())) { continue }
+                        }
+                        try {
+                            $gpSt = Get-Process -Id $stId -ErrorAction SilentlyContinue
+                            if ($null -eq $gpSt -or $gpSt.SessionId -eq 0) { continue }
+                            Stop-Process -Id $stId -Force -ErrorAction Stop
+                            $killedCount++
+                            $stragglerKilledIds.Add($stId)
+                        } catch {}
+                    }
+                } catch {}
+                if ($stragglerKilledIds.Count -gt 0) {
+                    $stDeadline = (Get-Date).AddMilliseconds(1500)
+                    while ((Get-Date) -lt $stDeadline) {
+                        $stAlive = $false
+                        foreach ($stPid in $stragglerKilledIds) {
+                            if (Get-Process -Id $stPid -ErrorAction SilentlyContinue) { $stAlive = $true; break }
+                        }
+                        if (-not $stAlive) { break }
+                        Start-Sleep -Milliseconds 100
+                    }
+                }
+            }
         }
     }
 
