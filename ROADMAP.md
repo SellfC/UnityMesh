@@ -1,6 +1,6 @@
 # UnityMesh VPN — project state
 
-Windows split-tunnel / Full-VPN client (v3.20.2) — full native Rust migration & zero-script Direct2D setup wizard complete (`rust/`, x86_64 MSVC `+crt-static`, zero `.bat`/`.cmd` / PowerShell 5.1 / .NET / WebView2 / VC++ redistributable). All 3 deployed binaries (`UnityMeshService.exe`, `UnityMeshVPN.exe`, `UnityMeshSetup.exe`) pass 109/109 workspace tests, strict clippy/fmt, PE64 system-only DLL + `WINDOWS_GUI` subsystem checks, and live sandbox Direct2D benchmarks.
+Windows split-tunnel / Full-VPN client (v3.20.3) — full native Rust migration & zero-script Direct2D setup wizard complete (`rust/`, x86_64 MSVC `+crt-static`, zero `.bat`/`.cmd` / PowerShell 5.1 / .NET / WebView2 / VC++ redistributable). All 3 deployed binaries (`UnityMeshService.exe`, `UnityMeshVPN.exe`, `UnityMeshSetup.exe`) pass 109/109 workspace tests, strict clippy/fmt, PE64 system-only DLL + `WINDOWS_GUI` subsystem checks, and live sandbox Direct2D benchmarks.
 
 ## Status
 | ID | Component | State | Evidence |

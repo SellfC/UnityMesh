@@ -1,0 +1,79 @@
+name: Publish Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag matching payload/version.txt (e.g. v3.20.3)"
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Validate version.txt and pack release assets
+        shell: pwsh
+        run: |
+          $raw = [System.IO.File]::ReadAllBytes((Resolve-Path ".\payload\version.txt").Path)
+          if ($raw.Length -ge 3 -and $raw[0] -eq 0xEF -and $raw[1] -eq 0xBB -and $raw[2] -eq 0xBF) {
+            throw "payload/version.txt must not contain a UTF-8 BOM"
+          }
+          if ($raw -contains 0x0D -or $raw -contains 0x0A) {
+            throw "payload/version.txt must not contain CR or LF"
+          }
+          $ver = [System.Text.Encoding]::ASCII.GetString($raw)
+          if ($ver -notmatch '^\d+\.\d+\.\d+$') {
+            throw "Invalid version.txt format: '$ver'"
+          }
+
+          $tag = if ("${{ github.ref_type }}" -eq "tag") {
+            "${{ github.ref_name }}"
+          } elseif ("${{ inputs.tag }}".Trim()) {
+            "${{ inputs.tag }}".Trim()
+          } else {
+            "v$ver"
+          }
+          if ($tag -ne "v$ver") {
+            throw "Tag '$tag' does not match payload/version.txt ('v$ver')"
+          }
+
+          $p = Start-Process -FilePath (Resolve-Path ".\payload\UnityMeshSetup.exe").Path `
+            -ArgumentList @("pack-release", "--stage-dir", ".", "--out-dir", ".\release-assets") `
+            -Wait -PassThru -RedirectStandardOutput ".\pack-out.log" -RedirectStandardError ".\pack-err.log"
+          if (Test-Path ".\pack-out.log") { Get-Content ".\pack-out.log" }
+          if (Test-Path ".\pack-err.log") { Get-Content ".\pack-err.log" }
+          if ($p.ExitCode -ne 0) { exit $p.ExitCode }
+          if (-not (Test-Path ".\release-assets\manifest.json")) { throw "manifest.json missing" }
+
+          "RELEASE_TAG=$tag" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "RELEASE_VER=$ver" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Upload GitHub Release assets
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $files = @(Get-ChildItem -File ".\release-assets" | Sort-Object Name | ForEach-Object { $_.FullName })
+          if ($files.Count -eq 0) { throw "No release assets found" }
+          Write-Host "Publishing $($files.Count) assets for $env:RELEASE_TAG"
+
+          & gh release view $env:RELEASE_TAG *> $null
+          if ($LASTEXITCODE -eq 0) {
+            & gh release upload $env:RELEASE_TAG @files --clobber
+          } else {
+            & gh release create $env:RELEASE_TAG @files `
+              --title "UnityMesh VPN $env:RELEASE_TAG" `
+              --notes "Public per-file SHA-256 release ($env:RELEASE_TAG) with manifest.json for UnityMeshSetup.exe." `
+              --latest
+          }
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

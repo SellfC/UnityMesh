@@ -1,6 +1,6 @@
 [package]
 name = "unitymesh-gui"
-version = "3.20.2"
+version = "3.20.3"
 edition.workspace = true
 license.workspace = true
 description = "Native lightweight Direct2D/Win32 desktop client for UnityMesh VPN"
