@@ -1,0 +1,51 @@
+[package]
+name = "unitymesh-daemon"
+version = "3.20.2"
+edition.workspace = true
+license.workspace = true
+description = "Native Windows VPN daemon and service host for UnityMesh VPN"
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "UnityMeshService"
+path = "src/main.rs"
+
+[dependencies]
+unitymesh-core = { path = "../unitymesh-core" }
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+getrandom = "0.2"
+reqwest = { version = "0.12", default-features = false, features = ["native-tls", "http2"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+thiserror = "2.0"
+tokio = { version = "1.42", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "sync", "process", "signal"] }
+uuid = { version = "1.11", features = ["v4"] }
+windows-service = "0.7"
+
+[dependencies.windows]
+version = "0.58"
+features = [
+    "Win32_Foundation",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
+    "Win32_Networking_WinSock",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_JobObjects",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Power",
+    "Win32_System_Registry",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+]
+
+[dev-dependencies]
+tempfile = "3.14"
