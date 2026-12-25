@@ -25,14 +25,14 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     ReleaseCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetMessageW,
-    GetSystemMetrics, GetWindowLongPtrW, IsIconic, KillTimer, LoadCursorW, LoadImageW,
-    PostMessageW, PostQuitMessage, RegisterClassW, SendMessageW, SetCursor, SetForegroundWindow,
-    SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, SystemParametersInfoW, TranslateMessage,
-    CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HTCAPTION, IDC_ARROW, IDC_HAND, IMAGE_ICON,
-    LR_DEFAULTSIZE, LR_SHARED, MSG, SIZE_MINIMIZED, SM_CXSCREEN, SM_CYSCREEN, SPI_GETWORKAREA,
-    SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_MINIMIZE, SW_RESTORE, SW_SHOW,
-    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_DPICHANGED,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect,
+    GetLastActivePopup, GetMessageW, GetSystemMetrics, GetWindowLongPtrW, IsIconic, KillTimer,
+    LoadCursorW, LoadImageW, PostMessageW, PostQuitMessage, RegisterClassW, SendMessageW,
+    SetCursor, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    SystemParametersInfoW, TranslateMessage, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HTCAPTION,
+    IDC_ARROW, IDC_HAND, IMAGE_ICON, LR_DEFAULTSIZE, LR_SHARED, MSG, SIZE_MINIMIZED, SM_CXSCREEN,
+    SM_CYSCREEN, SPI_GETWORKAREA, SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_MINIMIZE, SW_RESTORE,
+    SW_SHOW, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_DPICHANGED,
     WM_ENDSESSION, WM_ERASEBKGND, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
     WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCLBUTTONDOWN, WM_PAINT, WM_RBUTTONUP,
     WM_SETICON, WM_SIZE, WM_TIMER, WM_USER, WNDCLASSW, WS_CLIPCHILDREN, WS_MINIMIZEBOX, WS_POPUP,
@@ -189,6 +189,7 @@ struct AppState {
     minimized: bool,
     allow_close: bool,
     exiting: bool,
+    modal_open: bool,
 
     active_tab: u8,
     app_version: String,
@@ -262,6 +263,7 @@ enum DeferredUi {
     ShowWindow {
         restore: bool,
     },
+    ActivatePopup,
     MoveResize(RECT),
     TrayMenu {
         status: Box<GuiStatus>,
@@ -281,6 +283,7 @@ enum DeferredUi {
         client: Arc<DaemonClient>,
         active_profile: String,
         preferred_profile: String,
+        activate_owner: bool,
     },
     LeakCheck {
         client: Arc<DaemonClient>,
@@ -293,6 +296,35 @@ enum DeferredUi {
         res: Box<AppDiagResult>,
     },
     DestroySelf,
+}
+
+struct MainWndCtx {
+    state: RefCell<AppState>,
+    stop_flag: Arc<AtomicBool>,
+}
+
+struct ModalOpenGuard<'a>(&'a RefCell<AppState>);
+
+impl<'a> ModalOpenGuard<'a> {
+    fn try_enter(cell: &'a RefCell<AppState>) -> Option<Self> {
+        if let Ok(mut st) = cell.try_borrow_mut() {
+            if st.modal_open {
+                return None;
+            }
+            st.modal_open = true;
+            Some(Self(cell))
+        } else {
+            None
+        }
+    }
+}
+
+impl Drop for ModalOpenGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut st) = self.0.try_borrow_mut() {
+            st.modal_open = false;
+        }
+    }
 }
 
 impl AppState {
@@ -891,6 +923,12 @@ impl AppState {
         if self.exiting || self.allow_close {
             return;
         }
+        if self.modal_open {
+            if self.pending_ui.is_none() {
+                self.pending_ui = Some(DeferredUi::ActivatePopup);
+            }
+            return;
+        }
         let restore = unsafe { IsIconic(self.hwnd).as_bool() };
         self.visible = true;
         self.minimized = false;
@@ -942,19 +980,8 @@ impl AppState {
             self.diag_color = COL_AMBER;
             self.visible = true;
             self.minimized = false;
-            unsafe {
-                let _ = ShowWindow(
-                    self.hwnd,
-                    if IsIconic(self.hwnd).as_bool() {
-                        SW_RESTORE
-                    } else {
-                        SW_SHOW
-                    },
-                );
-                let _ = SetForegroundWindow(self.hwnd);
-            }
             self.update_poll_cadence(false);
-            self.open_subscriptions_modal();
+            self.open_subscriptions_modal(true);
         } else {
             self.run_action_post(
                 "/vpn/on",
@@ -967,7 +994,11 @@ impl AppState {
         }
     }
 
-    fn open_subscriptions_modal(&mut self) {
+    fn open_subscriptions_modal(&mut self, activate_owner: bool) {
+        if self.modal_open {
+            self.pending_ui = Some(DeferredUi::ActivatePopup);
+            return;
+        }
         if self.action_in_flight || !self.status.online {
             return;
         }
@@ -975,6 +1006,7 @@ impl AppState {
             client: self.client.clone(),
             active_profile: self.status.status.active_profile.clone(),
             preferred_profile: self.status.status.preferred_profile.clone(),
+            activate_owner,
         });
     }
 
@@ -1215,9 +1247,11 @@ impl AppState {
                 );
             }
             UiAction::AppsAdd => {
-                self.pending_ui = Some(DeferredUi::AddApp {
-                    apps: self.status.status.apps.clone(),
-                });
+                if !self.modal_open {
+                    self.pending_ui = Some(DeferredUi::AddApp {
+                        apps: self.status.status.apps.clone(),
+                    });
+                }
             }
             UiAction::AppLaunch(idx) => {
                 if let Some(app) = self.status.status.apps.get(idx).cloned() {
@@ -1315,13 +1349,15 @@ impl AppState {
                 }
             }
             UiAction::SettingsDomains => {
-                self.pending_ui = Some(DeferredUi::DomainRules {
-                    client: self.client.clone(),
-                    direct: self.status.status.custom_direct_domains.clone(),
-                    proxy: self.status.status.custom_proxy_domains.clone(),
-                });
+                if !self.modal_open {
+                    self.pending_ui = Some(DeferredUi::DomainRules {
+                        client: self.client.clone(),
+                        direct: self.status.status.custom_direct_domains.clone(),
+                        proxy: self.status.status.custom_proxy_domains.clone(),
+                    });
+                }
             }
-            UiAction::SettingsSubs => self.open_subscriptions_modal(),
+            UiAction::SettingsSubs => self.open_subscriptions_modal(false),
             UiAction::ToggleAutostart => {
                 let next = !self.autostart_checked;
                 self.autostart_checked = next;
@@ -1374,9 +1410,11 @@ impl AppState {
                 self.invalidate();
             }
             UiAction::ToolLeakCheck => {
-                self.pending_ui = Some(DeferredUi::LeakCheck {
-                    client: self.client.clone(),
-                });
+                if !self.modal_open {
+                    self.pending_ui = Some(DeferredUi::LeakCheck {
+                        client: self.client.clone(),
+                    });
+                }
             }
             UiAction::ToolGeodata => {
                 self.diag_text = "Загружаем свежие базы РФ (geosite / geoip)...".to_string();
@@ -1466,7 +1504,7 @@ impl AppState {
                                 None,
                             );
                         }
-                        PopoverAction::OpenSubsDialog => self.open_subscriptions_modal(),
+                        PopoverAction::OpenSubsDialog => self.open_subscriptions_modal(false),
                         PopoverAction::CopyString(val) => {
                             match copy_text_to_clipboard(&val) {
                                 Ok(()) => {
@@ -1626,13 +1664,15 @@ impl AppState {
                             _ => COL_TEXT_PRIMARY,
                         };
                         self.invalidate();
-                        self.pending_ui = Some(DeferredUi::AppDiag {
-                            client: self.client.clone(),
-                            app_id,
-                            app_exe,
-                            app_mode,
-                            res: Box::new(res),
-                        });
+                        if !self.modal_open {
+                            self.pending_ui = Some(DeferredUi::AppDiag {
+                                client: self.client.clone(),
+                                app_id,
+                                app_exe,
+                                app_mode,
+                                res: Box::new(res),
+                            });
+                        }
                     }
                 }
                 BgEvent::UpdateCheckDone { manual, raw } => {
@@ -1819,6 +1859,14 @@ unsafe fn run_deferred_ui(hwnd: HWND, cell: &RefCell<AppState>, mut next: Option
                 let _ = ShowWindow(hwnd, if restore { SW_RESTORE } else { SW_SHOW });
                 let _ = SetForegroundWindow(hwnd);
             }
+            DeferredUi::ActivatePopup => {
+                let popup = GetLastActivePopup(hwnd);
+                if !popup.is_invalid() && !popup.0.is_null() {
+                    let _ = SetForegroundWindow(popup);
+                } else {
+                    let _ = SetForegroundWindow(hwnd);
+                }
+            }
             DeferredUi::MoveResize(suggested) => {
                 let _ = SetWindowPos(
                     hwnd,
@@ -1839,7 +1887,11 @@ unsafe fn run_deferred_ui(hwnd: HWND, cell: &RefCell<AppState>, mut next: Option
                 show_tray_context_menu(hwnd, &status, &subs, hotkey_enabled, action_in_flight);
             }
             DeferredUi::AddApp { apps } => {
+                let Some(_modal_guard) = ModalOpenGuard::try_enter(cell) else {
+                    continue;
+                };
                 if let Some(res) = show_add_app_dialog(hwnd, &apps) {
+                    drop(_modal_guard);
                     if let Ok(mut st) = cell.try_borrow_mut() {
                         let body = serde_json::json!({
                             "name": res.name,
@@ -1876,7 +1928,11 @@ unsafe fn run_deferred_ui(hwnd: HWND, cell: &RefCell<AppState>, mut next: Option
                 direct,
                 proxy,
             } => {
+                let Some(_modal_guard) = ModalOpenGuard::try_enter(cell) else {
+                    continue;
+                };
                 if let Some(res) = show_domain_rules_dialog(hwnd, client, &direct, &proxy) {
+                    drop(_modal_guard);
                     if let Ok(mut st) = cell.try_borrow_mut() {
                         let body = serde_json::json!({
                             "direct": res.direct_text,
@@ -1899,9 +1955,25 @@ unsafe fn run_deferred_ui(hwnd: HWND, cell: &RefCell<AppState>, mut next: Option
                 client,
                 active_profile,
                 preferred_profile,
+                activate_owner,
             } => {
+                let Some(_modal_guard) = ModalOpenGuard::try_enter(cell) else {
+                    continue;
+                };
+                if activate_owner {
+                    let _ = ShowWindow(
+                        hwnd,
+                        if IsIconic(hwnd).as_bool() {
+                            SW_RESTORE
+                        } else {
+                            SW_SHOW
+                        },
+                    );
+                    let _ = SetForegroundWindow(hwnd);
+                }
                 let res =
                     show_subscriptions_dialog(hwnd, client, &active_profile, &preferred_profile);
+                drop(_modal_guard);
                 if let Ok(mut st) = cell.try_borrow_mut() {
                     if let Some(subs) = res.subscriptions {
                         st.subs = subs;
@@ -1915,6 +1987,9 @@ unsafe fn run_deferred_ui(hwnd: HWND, cell: &RefCell<AppState>, mut next: Option
                 }
             }
             DeferredUi::LeakCheck { client } => {
+                let Some(_modal_guard) = ModalOpenGuard::try_enter(cell) else {
+                    continue;
+                };
                 show_leak_check_dialog(hwnd, client);
             }
             DeferredUi::AppDiag {
@@ -1924,7 +1999,12 @@ unsafe fn run_deferred_ui(hwnd: HWND, cell: &RefCell<AppState>, mut next: Option
                 app_mode,
                 res,
             } => {
-                if show_app_diag_dialog(hwnd, client, &app_id, &app_exe, &app_mode, &res) {
+                let Some(_modal_guard) = ModalOpenGuard::try_enter(cell) else {
+                    continue;
+                };
+                let fixed = show_app_diag_dialog(hwnd, client, &app_id, &app_exe, &app_mode, &res);
+                drop(_modal_guard);
+                if fixed {
                     if let Ok(mut st) = cell.try_borrow_mut() {
                         st.trigger_poll();
                         next = st.pending_ui.take();
@@ -1945,24 +2025,32 @@ unsafe extern "system" fn main_wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<AppState>;
+    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const MainWndCtx;
     if ptr.is_null() {
         return DefWindowProcW(hwnd, msg, wparam, lparam);
     }
-    let cell = &*ptr;
+    let ctx = &*ptr;
+    let cell = &ctx.state;
+    let mut deferred: Option<DeferredUi> = None;
 
-    let (result, deferred) = {
-        let Ok(mut st_guard) = cell.try_borrow_mut() else {
-            return DefWindowProcW(hwnd, msg, wparam, lparam);
-        };
-        let st: &mut AppState = &mut st_guard;
-        let res = match msg {
-            WM_ERASEBKGND => LRESULT(1),
-            WM_PAINT => {
+    // CRITICAL: Never hold RefCell<AppState> across DefWindowProcW!
+    // WM_SYSCOMMAND(SC_CLOSE) synchronously dispatches WM_CLOSE -> DestroyWindow -> WM_DESTROY;
+    // holding RefMut across DefWindowProcW causes nested WM_CLOSE/WM_DESTROY to fail try_borrow_mut().
+    let result = match msg {
+        WM_ERASEBKGND => LRESULT(1),
+        WM_PAINT => {
+            if let Ok(mut st) = cell.try_borrow_mut() {
                 st.paint_now();
-                LRESULT(0)
+            } else {
+                let mut ps = PAINTSTRUCT::default();
+                let _ = BeginPaint(hwnd, &mut ps);
+                let _ = EndPaint(hwnd, &ps);
             }
-            WM_SIZE => {
+            LRESULT(0)
+        }
+        WM_SIZE => {
+            if let Ok(mut st_guard) = cell.try_borrow_mut() {
+                let st: &mut AppState = &mut st_guard;
                 st.minimized = wparam.0 == SIZE_MINIMIZED as usize;
                 let pw = (lparam.0 & 0xFFFF) as u32;
                 let ph = ((lparam.0 >> 16) & 0xFFFF) as u32;
@@ -1981,15 +2069,20 @@ unsafe extern "system" fn main_wnd_proc(
                     st.map.stop_animations(true, st.width_dip as f64, 170.0);
                 }
                 st.sync_anim_timer();
-                st.update_poll_cadence(!st.minimized);
-                LRESULT(0)
+                let active_vis = !st.minimized;
+                st.update_poll_cadence(active_vis);
+                deferred = st.pending_ui.take();
             }
-            WM_DPICHANGED => {
-                let new_dpi = (wparam.0 & 0xFFFF) as f32;
-                if new_dpi >= 96.0 {
+            LRESULT(0)
+        }
+        WM_DPICHANGED => {
+            let new_dpi = (wparam.0 & 0xFFFF) as f32;
+            let suggested = *(lparam.0 as *const RECT);
+            if new_dpi >= 96.0 {
+                if let Ok(mut st_guard) = cell.try_borrow_mut() {
+                    let st: &mut AppState = &mut st_guard;
                     st.dpi = new_dpi;
                     st.renderer.set_dpi(new_dpi);
-                    let suggested = *(lparam.0 as *const RECT);
                     let pw = (suggested.right - suggested.left).max(1) as u32;
                     let ph = (suggested.bottom - suggested.top).max(1) as u32;
                     st.px_w = pw;
@@ -2003,10 +2096,13 @@ unsafe extern "system" fn main_wnd_proc(
                         .set_tab_target(st.active_tab as f64 * col_w, false);
                     st.pending_ui = Some(DeferredUi::MoveResize(suggested));
                     st.invalidate();
+                    deferred = st.pending_ui.take();
                 }
-                LRESULT(0)
             }
-            WM_MOUSEMOVE => {
+            LRESULT(0)
+        }
+        WM_MOUSEMOVE => {
+            if let Ok(mut st) = cell.try_borrow_mut() {
                 if !st.mouse_tracking {
                     let mut tme = TRACKMOUSEEVENT {
                         cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
@@ -2028,18 +2124,22 @@ unsafe extern "system" fn main_wnd_proc(
                     st.hovered = next_hov;
                     st.invalidate();
                 }
-                LRESULT(0)
             }
-            WM_MOUSELEAVE => {
+            LRESULT(0)
+        }
+        WM_MOUSELEAVE => {
+            if let Ok(mut st) = cell.try_borrow_mut() {
                 st.mouse_tracking = false;
                 if st.hovered.is_some() || st.pressed.is_some() {
                     st.hovered = None;
                     st.pressed = None;
                     st.invalidate();
                 }
-                LRESULT(0)
             }
-            WM_LBUTTONDOWN => {
+            LRESULT(0)
+        }
+        WM_LBUTTONDOWN => {
+            if let Ok(mut st) = cell.try_borrow_mut() {
                 let (x, y) = dip_from_lparam(lparam, st.dpi);
                 if let Some((act, en)) = st.hit_test(x, y) {
                     if act == UiAction::TitleDrag {
@@ -2049,9 +2149,12 @@ unsafe extern "system" fn main_wnd_proc(
                         st.invalidate();
                     }
                 }
-                LRESULT(0)
+                deferred = st.pending_ui.take();
             }
-            WM_LBUTTONUP => {
+            LRESULT(0)
+        }
+        WM_LBUTTONUP => {
+            if let Ok(mut st) = cell.try_borrow_mut() {
                 let (x, y) = dip_from_lparam(lparam, st.dpi);
                 let prev_pressed = st.pressed.take();
                 if let Some(p_act) = prev_pressed {
@@ -2062,9 +2165,12 @@ unsafe extern "system" fn main_wnd_proc(
                         }
                     }
                 }
-                LRESULT(0)
+                deferred = st.pending_ui.take();
             }
-            WM_MOUSEWHEEL => {
+            LRESULT(0)
+        }
+        WM_MOUSEWHEEL => {
+            if let Ok(mut st) = cell.try_borrow_mut() {
                 let delta = ((wparam.0 >> 16) as i16) as f32 / 120.0;
                 let step = -delta * 36.0;
                 if st.popover.visible {
@@ -2079,29 +2185,42 @@ unsafe extern "system" fn main_wnd_proc(
                         (st.settings_scroll_y + step).clamp(0.0, st.settings_max_scroll);
                     st.invalidate();
                 }
-                LRESULT(0)
             }
-            WM_KEYDOWN => {
+            LRESULT(0)
+        }
+        WM_KEYDOWN => {
+            if let Ok(mut st) = cell.try_borrow_mut() {
                 if wparam.0 == 0x1B && st.popover.visible {
                     st.close_popover(true);
                 }
-                LRESULT(0)
             }
-            WM_HOTKEY => {
-                if wparam.0 == crate::win_helpers::HOTKEY_TOGGLE_ID as usize {
+            LRESULT(0)
+        }
+        WM_HOTKEY => {
+            if wparam.0 == crate::win_helpers::HOTKEY_TOGGLE_ID as usize {
+                if let Ok(mut st) = cell.try_borrow_mut() {
                     st.toggle_vpn(true);
+                    deferred = st.pending_ui.take();
                 }
-                LRESULT(0)
             }
-            WM_APP_SHOW => {
+            LRESULT(0)
+        }
+        WM_APP_SHOW => {
+            if let Ok(mut st) = cell.try_borrow_mut() {
                 st.show_and_activate();
-                LRESULT(0)
+                deferred = st.pending_ui.take();
             }
-            WM_APP_BG => {
+            LRESULT(0)
+        }
+        WM_APP_BG => {
+            if let Ok(mut st) = cell.try_borrow_mut() {
                 st.process_bg_events();
-                LRESULT(0)
+                deferred = st.pending_ui.take();
             }
-            WM_APP_TRAY => {
+            LRESULT(0)
+        }
+        WM_APP_TRAY => {
+            if let Ok(mut st) = cell.try_borrow_mut() {
                 let ev = (lparam.0 & 0xFFFF) as u32;
                 match ev {
                     WM_LBUTTONUP => st.show_and_activate(),
@@ -2116,9 +2235,12 @@ unsafe extern "system" fn main_wnd_proc(
                     }
                     _ => {}
                 }
-                LRESULT(0)
+                deferred = st.pending_ui.take();
             }
-            WM_COMMAND => {
+            LRESULT(0)
+        }
+        WM_COMMAND => {
+            if let Ok(mut st) = cell.try_borrow_mut() {
                 let id = wparam.0 & 0xFFFF;
                 match id {
                     IDM_TRAY_OPEN => st.show_and_activate(),
@@ -2141,19 +2263,14 @@ unsafe extern "system" fn main_wnd_proc(
                         None,
                     ),
                     IDM_TRAY_MANAGE_SUBS => {
-                        st.visible = true;
-                        st.minimized = false;
-                        let _ = ShowWindow(
-                            hwnd,
-                            if IsIconic(hwnd).as_bool() {
-                                SW_RESTORE
-                            } else {
-                                SW_SHOW
-                            },
-                        );
-                        let _ = SetForegroundWindow(hwnd);
-                        st.update_poll_cadence(false);
-                        st.open_subscriptions_modal();
+                        if st.modal_open {
+                            st.pending_ui = Some(DeferredUi::ActivatePopup);
+                        } else {
+                            st.visible = true;
+                            st.minimized = false;
+                            st.update_poll_cadence(false);
+                            st.open_subscriptions_modal(true);
+                        }
                     }
                     IDM_TRAY_FULL_VPN => st.handle_action(UiAction::ToggleFullVpn),
                     IDM_TRAY_BYPASS_RU => st.handle_action(UiAction::ToggleBypassRu),
@@ -2177,9 +2294,13 @@ unsafe extern "system" fn main_wnd_proc(
                     }
                     _ => {}
                 }
-                LRESULT(0)
+                deferred = st.pending_ui.take();
             }
-            WM_TIMER => {
+            LRESULT(0)
+        }
+        WM_TIMER => {
+            if let Ok(mut st_guard) = cell.try_borrow_mut() {
+                let st: &mut AppState = &mut st_guard;
                 match wparam.0 {
                     TIMER_POLL => st.trigger_poll(),
                     TIMER_ANIM => {
@@ -2229,33 +2350,42 @@ unsafe extern "system" fn main_wnd_proc(
                     }
                     _ => {}
                 }
-                LRESULT(0)
+                deferred = st.pending_ui.take();
             }
-            WM_CLOSE => {
-                if !st.allow_close && st.ui_settings.minimize_to_tray {
+            LRESULT(0)
+        }
+        WM_CLOSE => {
+            if let Ok(mut st) = cell.try_borrow_mut() {
+                if st.modal_open && !st.allow_close && st.ui_settings.minimize_to_tray {
+                    // Never hide the owner window out from under an open modal dialog.
+                    st.pending_ui = Some(DeferredUi::ActivatePopup);
+                } else if !st.allow_close && st.ui_settings.minimize_to_tray {
                     st.hide_to_tray();
                 } else if !st.allow_close {
                     st.shutdown_with_vpn_off();
                 } else {
                     st.cleanup_and_quit();
                 }
-                LRESULT(0)
+                deferred = st.pending_ui.take();
+            } else {
+                deferred = Some(DeferredUi::DestroySelf);
             }
-            WM_ENDSESSION => {
+            LRESULT(0)
+        }
+        WM_ENDSESSION => {
+            if let Ok(mut st) = cell.try_borrow_mut() {
                 if let Some(tray) = &mut st.tray {
                     tray.remove();
                 }
-                LRESULT(0)
             }
-            WM_DESTROY => {
-                st.stop_flag.store(true, Ordering::Release);
-                PostQuitMessage(0);
-                LRESULT(0)
-            }
-            _ => DefWindowProcW(hwnd, msg, wparam, lparam),
-        };
-        let def = st.pending_ui.take();
-        (res, def)
+            LRESULT(0)
+        }
+        WM_DESTROY => {
+            ctx.stop_flag.store(true, Ordering::Release);
+            PostQuitMessage(0);
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
     };
 
     if deferred.is_some() {
@@ -2422,86 +2552,90 @@ pub fn run_gui(opts: AppLaunchOptions) -> Result<(), String> {
         POLL_VISIBLE_MS
     };
 
-    let state = Box::new(RefCell::new(AppState {
-        hwnd,
-        opts: opts.clone(),
-        client,
-        renderer,
-        tray,
-        _single_guard: single_guard,
-        stop_flag,
-        tx,
-        rx,
-        status_epoch: Arc::new(AtomicU64::new(0)),
-        diag_seq: Arc::new(AtomicU64::new(0)),
-        dpi,
-        width_dip: px_w as f32 / scale,
-        height_dip: px_h as f32 / scale,
-        px_w,
-        px_h,
-        visible: !opts.start_minimized,
-        minimized: false,
-        allow_close: false,
-        exiting: false,
-        active_tab: 0,
-        app_version,
-        available_update_ver: String::new(),
-        ui_settings,
-        autostart_checked,
-        hotkey_registered,
-        status: GuiStatus::default(),
-        consecutive_offline: 0,
-        subs: Vec::new(),
-        map: MapState::default(),
-        ui_anim: UiAnimState::default(),
-        popover: PopoverState::default(),
-        popover_actions: Vec::new(),
-        poll_in_flight: false,
-        action_in_flight: false,
-        action_title: String::new(),
-        action_sub: String::new(),
-        subs_in_flight: false,
-        origin_geo_in_flight: false,
-        dest_geo_in_flight: false,
-        update_check_in_flight: false,
-        diag_text: "Готов к работе \u{2022} Нажмите «Проверить IP» для замера".to_string(),
-        diag_color: COL_TEXT_SECONDARY,
-        last_shown_daemon_err: String::new(),
-        has_prev_traffic: false,
-        prev_down_bytes: 0,
-        prev_up_bytes: 0,
-        prev_traffic_at: Instant::now(),
-        speed_down_bps: 0.0,
-        speed_up_bps: 0.0,
-        total_traffic_bytes: 0,
-        silent_update_visible: false,
-        silent_update_text: String::new(),
-        copy_proxy_flash: false,
-        copy_report_flash: false,
-        update_uptodate_flash: false,
-        apps_scroll_y: 0.0,
-        apps_max_scroll: 0.0,
-        settings_scroll_y: 0.0,
-        settings_max_scroll: 0.0,
-        popover_max_scroll: 0.0,
-        hits: Vec::new(),
-        channel_btn_rect: RectF::default(),
-        copy_proxy_btn_rect: RectF::default(),
-        hovered: None,
-        pressed: None,
-        mouse_tracking: false,
-        anim_timer_running: false,
-        poll_interval_ms: poll_ms,
-        started_at,
-        first_frame_logged: false,
-        pending_ui: None,
-    }));
+    let ctx = Box::new(MainWndCtx {
+        stop_flag: Arc::clone(&stop_flag),
+        state: RefCell::new(AppState {
+            hwnd,
+            opts: opts.clone(),
+            client,
+            renderer,
+            tray,
+            _single_guard: single_guard,
+            stop_flag,
+            tx,
+            rx,
+            status_epoch: Arc::new(AtomicU64::new(0)),
+            diag_seq: Arc::new(AtomicU64::new(0)),
+            dpi,
+            width_dip: px_w as f32 / scale,
+            height_dip: px_h as f32 / scale,
+            px_w,
+            px_h,
+            visible: !opts.start_minimized,
+            minimized: false,
+            allow_close: false,
+            exiting: false,
+            modal_open: false,
+            active_tab: 0,
+            app_version,
+            available_update_ver: String::new(),
+            ui_settings,
+            autostart_checked,
+            hotkey_registered,
+            status: GuiStatus::default(),
+            consecutive_offline: 0,
+            subs: Vec::new(),
+            map: MapState::default(),
+            ui_anim: UiAnimState::default(),
+            popover: PopoverState::default(),
+            popover_actions: Vec::new(),
+            poll_in_flight: false,
+            action_in_flight: false,
+            action_title: String::new(),
+            action_sub: String::new(),
+            subs_in_flight: false,
+            origin_geo_in_flight: false,
+            dest_geo_in_flight: false,
+            update_check_in_flight: false,
+            diag_text: "Готов к работе \u{2022} Нажмите «Проверить IP» для замера".to_string(),
+            diag_color: COL_TEXT_SECONDARY,
+            last_shown_daemon_err: String::new(),
+            has_prev_traffic: false,
+            prev_down_bytes: 0,
+            prev_up_bytes: 0,
+            prev_traffic_at: Instant::now(),
+            speed_down_bps: 0.0,
+            speed_up_bps: 0.0,
+            total_traffic_bytes: 0,
+            silent_update_visible: false,
+            silent_update_text: String::new(),
+            copy_proxy_flash: false,
+            copy_report_flash: false,
+            update_uptodate_flash: false,
+            apps_scroll_y: 0.0,
+            apps_max_scroll: 0.0,
+            settings_scroll_y: 0.0,
+            settings_max_scroll: 0.0,
+            popover_max_scroll: 0.0,
+            hits: Vec::new(),
+            channel_btn_rect: RectF::default(),
+            copy_proxy_btn_rect: RectF::default(),
+            hovered: None,
+            pressed: None,
+            mouse_tracking: false,
+            anim_timer_running: false,
+            poll_interval_ms: poll_ms,
+            started_at,
+            first_frame_logged: false,
+            pending_ui: None,
+        }),
+    });
 
     unsafe {
         SetWindowLongPtrW(
             hwnd,
             GWLP_USERDATA,
-            state.as_ref() as *const RefCell<AppState> as isize,
+            ctx.as_ref() as *const MainWndCtx as isize,
         );
         let _ = SetTimer(hwnd, TIMER_POLL, poll_ms, None);
         if !opts.disable_bg_update {
@@ -2525,7 +2659,7 @@ pub fn run_gui(opts: AppLaunchOptions) -> Result<(), String> {
     }
 
     {
-        let mut st = state.borrow_mut();
+        let mut st = ctx.state.borrow_mut();
         st.trigger_poll();
         st.trigger_origin_geo(false);
     }

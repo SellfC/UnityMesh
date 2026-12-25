@@ -6,6 +6,7 @@ use std::process::ExitCode;
 
 use serde_json::json;
 use unitymesh_gui::app::{run_gui, AppLaunchOptions};
+use unitymesh_gui::dialogs::run_preview_dialog;
 use unitymesh_gui::theme::SETTINGS_EASTER_EGG_NOTE;
 use unitymesh_gui::win_helpers::{launch_full_uninstall, run_launch_proxy, show_error_messagebox};
 use unitymesh_gui::{DEFAULT_API_BASE, DEFAULT_BASE_DIR, GUI_VERSION};
@@ -77,6 +78,7 @@ fn main() -> ExitCode {
     }
 
     let mut opts = AppLaunchOptions::default();
+    let mut preview_dialog: Option<String> = None;
     let mut i = 0usize;
     while i < args.len() {
         match args[i].to_ascii_lowercase().as_str() {
@@ -85,6 +87,12 @@ fn main() -> ExitCode {
             "--no-geo" => opts.disable_external_net = true,
             "--no-update-check" => opts.disable_bg_update = true,
             "--trigger-map-anim" => opts.trigger_map_anim = true,
+            "--preview-dialog" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    preview_dialog = Some(v.clone());
+                }
+            }
             "--base-dir" => {
                 i += 1;
                 if let Some(v) = args.get(i) {
@@ -124,6 +132,17 @@ fn main() -> ExitCode {
             _ => {}
         }
         i += 1;
+    }
+
+    if let Some(kind) = preview_dialog {
+        return match run_preview_dialog(&kind, opts.auto_exit_ms, opts.perf_log) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                attach_parent_console_if_available();
+                eprintln!("{e}");
+                ExitCode::from(1)
+            }
+        };
     }
 
     match run_gui(opts) {

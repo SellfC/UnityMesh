@@ -1,4 +1,4 @@
-# UnityMesh VPN (v3.20.3)
+# UnityMesh VPN (v3.20.4)
 
 Лёгкий сплит-туннельный VPN-клиент для Windows (и опциональный режим «Полный VPN»), работающий на пользовательских подписках (`VLESS`, `Trojan`, `VMess`, `Shadowsocks`, `Hysteria2`) с **автоматическим умным выбором лучшего узла** и точной маршрутизацией браузеров, Discord, Telegram, Antigravity, Android Studio и выбранных программ.
 
@@ -154,7 +154,7 @@ unitymesh/
 ## Сборка и тестирование
 
 ```powershell
-# Полный регрессионный и sandbox E2E тест-сьют (109 тестов, без side effects на хосте)
+# Полный регрессионный и sandbox E2E тест-сьют (122 теста, без side effects на хосте)
 cargo test --manifest-path rust\Cargo.toml --workspace
 
 # Проверка форматирования и статического анализа (0 предупреждений)
