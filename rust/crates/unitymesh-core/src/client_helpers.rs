@@ -650,8 +650,60 @@ fn redact_header_value_ci(input: &str, header_prefix: &str, value_pred: fn(u8) -
     out
 }
 
+fn redact_url_userinfo(input: &str) -> String {
+    const SCHEMES: &[&str] = &["http://", "https://", "socks5://", "socks5h://"];
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let mut matched = false;
+        let boundary = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
+        if boundary {
+            for &sch in SCHEMES {
+                if i + sch.len() <= bytes.len()
+                    && bytes[i..i + sch.len()].eq_ignore_ascii_case(sch.as_bytes())
+                {
+                    let auth_start = i + sch.len();
+                    let mut j = auth_start;
+                    let mut at_pos: Option<usize> = None;
+                    while j < bytes.len()
+                        && !bytes[j].is_ascii_whitespace()
+                        && !matches!(bytes[j], b'/' | b'?' | b'#' | b'"' | b'\'' | b'<' | b'>')
+                    {
+                        if bytes[j] == b'@' {
+                            at_pos = Some(j);
+                        }
+                        j += 1;
+                    }
+                    if let Some(at) = at_pos {
+                        out.push_str(&input[i..auth_start]);
+                        out.push_str("<REDACTED>@");
+                        i = at + 1;
+                        matched = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if !matched {
+            let ch = input[i..].chars().next().unwrap_or(' ');
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out
+}
+
 fn redact_query_params_ci(input: &str) -> String {
-    const KEYS: &[&str] = &["obfs-password=", "password=", "pbk=", "sid="];
+    const KEYS: &[&str] = &[
+        "obfs-password=",
+        "password=",
+        "pbk=",
+        "sid=",
+        "token=",
+        "key=",
+        "auth=",
+    ];
     let bytes = input.as_bytes();
     let mut out = String::with_capacity(input.len());
     let mut i = 0usize;
@@ -719,7 +771,14 @@ fn redact_json_secret_fields_ci(input: &str) -> String {
                     if j < bytes.len() && bytes[j] == b'"' {
                         let open_quote = j;
                         j += 1;
-                        while j < bytes.len() && bytes[j] != b'"' {
+                        while j < bytes.len() {
+                            if bytes[j] == b'\\' && j + 1 < bytes.len() {
+                                j += 2;
+                                continue;
+                            }
+                            if bytes[j] == b'"' {
+                                break;
+                            }
                             j += 1;
                         }
                         if j < bytes.len() && bytes[j] == b'"' {
@@ -775,27 +834,51 @@ fn redact_uuids(input: &str) -> String {
 }
 
 fn redact_windows_user_paths(input: &str) -> String {
-    const PREFIX: &[u8] = b"C:\\Users\\";
+    const PREFIXES: &[(&[u8], &str)] = &[
+        (b"C:\\\\Users\\\\", r"C:\\Users\\<USER>\\"),
+        (b"C:\\Users\\", r"C:\Users\<USER>\"),
+        (b"C:/Users/", "C:/Users/<USER>/"),
+    ];
     let bytes = input.as_bytes();
     let mut out = String::with_capacity(input.len());
     let mut i = 0usize;
     while i < bytes.len() {
-        if i + PREFIX.len() <= bytes.len()
-            && bytes[i..i + PREFIX.len()].eq_ignore_ascii_case(PREFIX)
-        {
-            let mut j = i + PREFIX.len();
-            while j < bytes.len() && !matches!(bytes[j], b'\\' | b'/' | b'\r' | b'\n') {
-                j += 1;
-            }
-            if j > i + PREFIX.len() && j < bytes.len() && bytes[j] == b'\\' {
-                out.push_str(r"C:\Users\<USER>\");
-                i = j + 1;
-                continue;
+        let mut matched = false;
+        for &(prefix, replacement) in PREFIXES {
+            if i + prefix.len() <= bytes.len()
+                && bytes[i..i + prefix.len()].eq_ignore_ascii_case(prefix)
+            {
+                let mut j = i + prefix.len();
+                while j < bytes.len() && !matches!(bytes[j], b'\\' | b'/' | b'\r' | b'\n' | b'"') {
+                    j += 1;
+                }
+                if j > i + prefix.len() {
+                    if prefix == b"C:\\\\Users\\\\"
+                        && j + 1 < bytes.len()
+                        && bytes[j] == b'\\'
+                        && bytes[j + 1] == b'\\'
+                    {
+                        out.push_str(replacement);
+                        i = j + 2;
+                        matched = true;
+                        break;
+                    } else if prefix != b"C:\\\\Users\\\\"
+                        && j < bytes.len()
+                        && matches!(bytes[j], b'\\' | b'/')
+                    {
+                        out.push_str(replacement);
+                        i = j + 1;
+                        matched = true;
+                        break;
+                    }
+                }
             }
         }
-        let ch = input[i..].chars().next().unwrap_or(' ');
-        out.push(ch);
-        i += ch.len_utf8();
+        if !matched {
+            let ch = input[i..].chars().next().unwrap_or(' ');
+            out.push(ch);
+            i += ch.len_utf8();
+        }
     }
     out
 }
@@ -807,7 +890,7 @@ pub fn redact_sensitive_text(input: &str, current_token: Option<&str>) -> String
     }
     let mut s = input.to_string();
     if let Some(tok) = current_token {
-        let t = tok.trim();
+        let t = tok.trim_start_matches('\u{feff}').trim();
         if !t.is_empty() {
             s = s.replace(t, "<REDACTED_TOKEN>");
         }
@@ -817,8 +900,12 @@ pub fn redact_sensitive_text(input: &str, current_token: Option<&str>) -> String
     }
     s = redact_prefix_run(&s, "github_pat_", 10, is_token_char, "<REDACTED_GH_PAT>");
     s = redact_header_value_ci(&s, "Bearer ", is_bearer_char);
-    s = redact_header_value_ci(&s, "X-UnityMesh-Token:", |b| !b.is_ascii_whitespace());
+    s = redact_header_value_ci(&s, "Basic ", is_bearer_char);
+    s = redact_header_value_ci(&s, "X-UnityMesh-Token:", |b| {
+        !b.is_ascii_whitespace() && !matches!(b, b'"' | b'\'' | b',' | b'}' | b']')
+    });
     s = redact_proxy_uris(&s);
+    s = redact_url_userinfo(&s);
     s = redact_query_params_ci(&s);
     s = redact_json_secret_fields_ci(&s);
     s = redact_uuids(&s);
@@ -894,8 +981,8 @@ pub fn sha256_file(path: &Path) -> std::io::Result<String> {
 
 pub fn normalize_version(raw: &str) -> String {
     let trimmed = raw
-        .trim()
         .trim_start_matches('\u{feff}')
+        .trim()
         .trim_start_matches(['v', 'V']);
     if trimmed.is_empty() {
         return String::new();
@@ -933,17 +1020,19 @@ pub fn is_remote_version_newer(local_ver: &str, remote_ver: &str) -> bool {
     let rn = normalize_version(remote_ver);
     match (parse_version_tuple(&ln), parse_version_tuple(&rn)) {
         (Some(lv), Some(rv)) => rv > lv,
-        _ => !rn.is_empty() && rn != ln,
+        _ => false,
     }
 }
 
 fn read_u16_le(bytes: &[u8], off: usize) -> Option<u16> {
-    let sl = bytes.get(off..off + 2)?;
+    let end = off.checked_add(2)?;
+    let sl = bytes.get(off..end)?;
     Some(u16::from_le_bytes([sl[0], sl[1]]))
 }
 
 fn read_u32_le(bytes: &[u8], off: usize) -> Option<u32> {
-    let sl = bytes.get(off..off + 4)?;
+    let end = off.checked_add(4)?;
+    let sl = bytes.get(off..end)?;
     Some(u32::from_le_bytes([sl[0], sl[1], sl[2], sl[3]]))
 }
 
@@ -953,10 +1042,11 @@ pub fn validate_pe64_and_imports(bytes: &[u8]) -> Result<Vec<String>, String> {
         return Err("Missing PE MZ header".to_string());
     }
     let pe_off = read_u32_le(bytes, 60).ok_or("Missing e_lfanew")? as usize;
-    if bytes.get(pe_off..pe_off + 4) != Some(b"PE\0\0") {
+    let pe_sig_end = pe_off.checked_add(4).ok_or("Invalid PE offset overflow")?;
+    if bytes.get(pe_off..pe_sig_end) != Some(b"PE\0\0") {
         return Err("Invalid PE signature".to_string());
     }
-    let coff_off = pe_off + 4;
+    let coff_off = pe_sig_end;
     let machine = read_u16_le(bytes, coff_off).ok_or("Truncated COFF header")?;
     if machine != 0x8664 {
         return Err(format!(
@@ -966,16 +1056,27 @@ pub fn validate_pe64_and_imports(bytes: &[u8]) -> Result<Vec<String>, String> {
     let num_sections = read_u16_le(bytes, coff_off + 2).ok_or("Missing section count")? as usize;
     let opt_size =
         read_u16_le(bytes, coff_off + 16).ok_or("Missing optional header size")? as usize;
-    let opt_off = coff_off + 20;
+    if opt_size < 112 {
+        return Err(format!("PE32+ optional header too small: {opt_size}"));
+    }
+    let opt_off = coff_off
+        .checked_add(20)
+        .ok_or("Optional header offset overflow")?;
     let magic = read_u16_le(bytes, opt_off).ok_or("Missing optional magic")?;
     if magic != 0x20b {
         return Err(format!("Expected PE32+ magic 0x20b, got 0x{magic:04x}"));
     }
-    let num_rva_sizes = read_u32_le(bytes, opt_off + 108).ok_or("Missing NumberOfRvaAndSizes")?;
-    let mut sections = Vec::with_capacity(num_sections);
-    let sec_base = opt_off + opt_size;
+    let num_rva_sizes = read_u32_le(bytes, opt_off.checked_add(108).ok_or("Offset overflow")?)
+        .ok_or("Missing NumberOfRvaAndSizes")?;
+    let mut sections = Vec::with_capacity(num_sections.min(128));
+    let sec_base = opt_off
+        .checked_add(opt_size)
+        .ok_or("Section table offset overflow")?;
     for idx in 0..num_sections {
-        let s_off = sec_base + idx * 40;
+        let s_delta = idx.checked_mul(40).ok_or("Section offset overflow")?;
+        let s_off = sec_base
+            .checked_add(s_delta)
+            .ok_or("Section offset overflow")?;
         let v_size = read_u32_le(bytes, s_off + 8).ok_or("Truncated section header")?;
         let v_addr = read_u32_le(bytes, s_off + 12).ok_or("Truncated section header")?;
         let raw_size = read_u32_le(bytes, s_off + 16).ok_or("Truncated section header")?;
@@ -987,7 +1088,7 @@ pub fn validate_pe64_and_imports(bytes: &[u8]) -> Result<Vec<String>, String> {
             if rva >= va && rva < va.saturating_add(span) {
                 let delta = rva - va;
                 if delta < raw_size {
-                    return Some((raw_ptr + delta) as usize);
+                    return raw_ptr.checked_add(delta).map(|v| v as usize);
                 }
             }
         }
@@ -995,17 +1096,23 @@ pub fn validate_pe64_and_imports(bytes: &[u8]) -> Result<Vec<String>, String> {
     };
 
     let mut dlls = Vec::new();
-    if num_rva_sizes >= 2 {
+    if num_rva_sizes >= 2 && opt_size >= 128 {
         // DataDirectory[1] = Import Table (offset 112 + 8 = 120 in PE32+ optional header)
         let imp_rva = read_u32_le(bytes, opt_off + 120).unwrap_or(0);
         if imp_rva != 0 {
             if let Some(mut desc_off) = rva_to_off(imp_rva) {
                 for _ in 0..512 {
-                    let Some(name_rva) = read_u32_le(bytes, desc_off + 12) else {
+                    let Some(name_off) = desc_off.checked_add(12) else {
+                        break;
+                    };
+                    let Some(name_rva) = read_u32_le(bytes, name_off) else {
                         break;
                     };
                     let orig_first = read_u32_le(bytes, desc_off).unwrap_or(0);
-                    let first_thunk = read_u32_le(bytes, desc_off + 16).unwrap_or(0);
+                    let first_thunk = desc_off
+                        .checked_add(16)
+                        .and_then(|o| read_u32_le(bytes, o))
+                        .unwrap_or(0);
                     if orig_first == 0 && name_rva == 0 && first_thunk == 0 {
                         break;
                     }
@@ -1021,7 +1128,10 @@ pub fn validate_pe64_and_imports(bytes: &[u8]) -> Result<Vec<String>, String> {
                             }
                         }
                     }
-                    desc_off += 20;
+                    let Some(next_off) = desc_off.checked_add(20) else {
+                        break;
+                    };
+                    desc_off = next_off;
                 }
             }
         }
@@ -1176,5 +1286,56 @@ mod tests {
         assert_eq!(format_speed(250_000.0), "2.0 Мбит/с");
         assert_eq!(quote_win32_arg("plain"), "plain");
         assert_eq!(quote_win32_arg(r#"a b "c""#), r#""a b \"c\"""#);
+    }
+
+    #[test]
+    fn audit_c1_redactor_pe_and_version_hardening() {
+        // Escaped quote inside JSON secret field must not expose trailing secret or break JSON
+        let j = r#"{"password":"ab\"cd_secret","other":"ok"}"#;
+        let rj = redact_sensitive_text(j, None);
+        assert!(rj.contains(r#""password":"<REDACTED>""#), "got {rj}");
+        assert!(!rj.contains("cd_secret"), "got {rj}");
+        assert!(rj.contains(r#""other":"ok""#), "got {rj}");
+
+        // HTTP/SOCKS proxy userinfo, Basic header, query tokens, BOM token, JSON-escaped user path
+        let raw = r#"http://user:pw123@proxy.example:8080/sub?token=sek1&key=sek2 Basic dXNlcjpwYXNz X-UnityMesh-Token:mytok,"C:\\Users\\Alice\\state.json""#;
+        let rr = redact_sensitive_text(raw, Some("\u{feff}mytok"));
+        for leaked in [
+            "user:pw123",
+            "sek1",
+            "sek2",
+            "dXNlcjpwYXNz",
+            "mytok",
+            "Alice",
+        ] {
+            assert!(!rr.contains(leaked), "leaked {leaked} in {rr}");
+        }
+        assert!(rr.contains(r"C:\\Users\\<USER>\\state.json"), "got {rr}");
+        assert!(
+            rr.contains("\",") || rr.contains(",\""),
+            "delims lost in {rr}"
+        );
+
+        // BOM before whitespace in normalize_version; non-semver remote returns false
+        assert_eq!(normalize_version("\u{feff}  v3.20.4  "), "3.20.4");
+        assert!(!is_remote_version_newer("3.20.4", "not-a-version"));
+        assert!(!is_remote_version_newer("3.20.4", "latest"));
+
+        // Crafted PE with huge e_lfanew overflow must return Err instead of panicking
+        let mut fake = vec![0u8; 64];
+        fake[0] = b'M';
+        fake[1] = b'Z';
+        fake[60..64].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+        assert!(validate_pe64_and_imports(&fake).is_err());
+
+        // Short optional header (<112 bytes) must return Err
+        let mut small_opt = vec![0u8; 256];
+        small_opt[0] = b'M';
+        small_opt[1] = b'Z';
+        small_opt[60..64].copy_from_slice(&64u32.to_le_bytes());
+        small_opt[64..68].copy_from_slice(b"PE\0\0");
+        small_opt[68..70].copy_from_slice(&0x8664u16.to_le_bytes());
+        small_opt[84..86].copy_from_slice(&40u16.to_le_bytes());
+        assert!(validate_pe64_and_imports(&small_opt).is_err());
     }
 }

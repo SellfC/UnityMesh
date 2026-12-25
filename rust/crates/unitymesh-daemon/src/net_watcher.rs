@@ -253,7 +253,7 @@ pub fn get_default_ipv4_route_metrics() -> HashMap<u32, u32> {
     if !(4..=4 * 1024 * 1024).contains(&size) {
         return res;
     }
-    let mut buf = vec![0u8; size as usize];
+    let mut buf = vec![0u64; (size as usize).div_ceil(8)];
     let mut rc2 = unsafe {
         GetIpForwardTable(
             Some(buf.as_mut_ptr().cast::<MIB_IPFORWARDTABLE>()),
@@ -262,7 +262,7 @@ pub fn get_default_ipv4_route_metrics() -> HashMap<u32, u32> {
         )
     };
     if rc2 == ERROR_INSUFFICIENT_BUFFER.0 && (4..=4 * 1024 * 1024).contains(&size) {
-        buf.resize(size as usize, 0);
+        buf.resize((size as usize).div_ceil(8), 0);
         rc2 = unsafe {
             GetIpForwardTable(
                 Some(buf.as_mut_ptr().cast::<MIB_IPFORWARDTABLE>()),
@@ -275,13 +275,25 @@ pub fn get_default_ipv4_route_metrics() -> HashMap<u32, u32> {
         return res;
     }
 
-    // SAFETY: Buffer was filled by `GetIpForwardTable` and validated for length.
+    let valid_bytes = (size as usize).min(buf.len() * 8);
+    if valid_bytes < 4 {
+        return res;
+    }
+    // SAFETY: `buf` is 8-byte aligned and populated with `valid_bytes` by `GetIpForwardTable`.
+    // Avoid creating `&MIB_IPFORWARDTABLE` (may exceed `valid_bytes` when `dwNumEntries == 0`
+    // and would violate flexible-array provenance).
     unsafe {
-        let table = &*(buf.as_ptr().cast::<MIB_IPFORWARDTABLE>());
-        let max_rows = (buf.len().saturating_sub(4)) / size_of::<MIB_IPFORWARDROW>();
-        let count = (table.dwNumEntries as usize).min(max_rows);
-        let rows = std::slice::from_raw_parts(table.table.as_ptr(), count);
-        for row in rows {
+        let base = buf.as_ptr().cast::<u8>();
+        let num_entries =
+            u32::from_ne_bytes(std::ptr::read_unaligned(base.cast::<[u8; 4]>())) as usize;
+        let table_off = std::mem::offset_of!(MIB_IPFORWARDTABLE, table);
+        let row_sz = size_of::<MIB_IPFORWARDROW>();
+        let max_rows = valid_bytes.saturating_sub(table_off) / row_sz;
+        let count = num_entries.min(max_rows);
+        for i in 0..count {
+            let row = std::ptr::read_unaligned(
+                base.add(table_off + i * row_sz).cast::<MIB_IPFORWARDROW>(),
+            );
             if row.dwForwardDest != 0 || row.dwForwardMask != 0 {
                 continue;
             }
@@ -338,10 +350,10 @@ unsafe fn extract_ipv4(
     if sockaddr.is_null() {
         return None;
     }
-    if (*sockaddr).sa_family != AF_INET {
+    if std::ptr::read_unaligned(std::ptr::addr_of!((*sockaddr).sa_family)) != AF_INET {
         return None;
     }
-    let sin = &*(sockaddr.cast::<SOCKADDR_IN>());
+    let sin = std::ptr::read_unaligned(sockaddr.cast::<SOCKADDR_IN>());
     let bytes = sin.sin_addr.S_un.S_addr.to_ne_bytes();
     Some(Ipv4Addr::from(bytes))
 }
@@ -352,18 +364,18 @@ unsafe fn extract_ipv6(
     if sockaddr.is_null() {
         return None;
     }
-    if (*sockaddr).sa_family != AF_INET6 {
+    if std::ptr::read_unaligned(std::ptr::addr_of!((*sockaddr).sa_family)) != AF_INET6 {
         return None;
     }
-    let sin6 = &*(sockaddr.cast::<SOCKADDR_IN6>());
+    let sin6 = std::ptr::read_unaligned(sockaddr.cast::<SOCKADDR_IN6>());
     Some(Ipv6Addr::from(sin6.sin6_addr.u.Byte))
 }
 
-fn fetch_adapters_buffer() -> Option<Vec<u8>> {
+fn fetch_adapters_buffer() -> Option<Vec<u64>> {
     let mut size: u32 = 32 * 1024;
     for _ in 0..4 {
-        let mut buf = vec![0u8; size as usize];
-        // SAFETY: `buf` has length `size`.
+        let mut buf = vec![0u64; (size as usize).div_ceil(8)];
+        // SAFETY: `buf` is 8-byte aligned with byte capacity >= `size`.
         let rc = unsafe {
             GetAdaptersAddresses(
                 AF_UNSPEC.0 as u32,
@@ -627,6 +639,7 @@ async fn query_wlan_ssid() -> String {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
+            .kill_on_drop(true)
             .creation_flags(CREATE_NO_WINDOW.0)
             .output(),
     )

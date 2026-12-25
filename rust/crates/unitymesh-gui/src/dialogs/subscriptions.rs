@@ -74,7 +74,12 @@ enum StatusTone {
 }
 
 enum SubAsyncMsg {
-    SubsLoaded(Option<Vec<SubscriptionView>>, String),
+    SubsLoaded {
+        subs: Option<Vec<SubscriptionView>>,
+        ok_msg: String,
+        clear_url: bool,
+        mutated: bool,
+    },
     ProfileActivated(
         Option<Box<unitymesh_core::models::StatusResponse>>,
         String,
@@ -136,15 +141,21 @@ impl SubsDlgState {
     }
 
     fn rebuild_selection_after_subs_update(&mut self) {
+        let prev_id = self.selected_sub_id.clone();
         if self.subs.is_empty() {
             self.selected_sub_id.clear();
         } else if !self.subs.iter().any(|s| s.id == self.selected_sub_id) {
             self.selected_sub_id = self.subs[0].id.clone();
         }
-        self.rebuild_visible_nodes();
+        let preserve_scroll = prev_id == self.selected_sub_id && !prev_id.is_empty();
+        self.rebuild_visible_nodes_inner(preserve_scroll);
     }
 
     fn rebuild_visible_nodes(&mut self) {
+        self.rebuild_visible_nodes_inner(false);
+    }
+
+    fn rebuild_visible_nodes_inner(&mut self, preserve_scroll: bool) {
         self.visible_nodes.clear();
         self.selected_indices.clear();
         self.anchor_idx = None;
@@ -163,7 +174,9 @@ impl SubsDlgState {
             }
             self.visible_nodes.push(n);
         }
-        self.list_scroll_y = 0.0;
+        if !preserve_scroll {
+            self.list_scroll_y = 0.0;
+        }
     }
 
     fn set_dropdown_open(&mut self, open: bool, ops: &mut Vec<DeferredShellOp>) {
@@ -192,6 +205,20 @@ impl SubsDlgState {
         wait_msg: &str,
         ok_msg: String,
     ) {
+        self.spawn_subs_call_opts(method, path, body, wait_msg, ok_msg, false, false);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_subs_call_opts(
+        &mut self,
+        method: &'static str,
+        path: &'static str,
+        body: Option<String>,
+        wait_msg: &str,
+        ok_msg: String,
+        clear_url: bool,
+        mutated: bool,
+    ) {
         if self.busy {
             return;
         }
@@ -211,7 +238,12 @@ impl SubsDlgState {
                     serde_json::from_str::<unitymesh_core::models::SubscriptionsResponse>(&raw).ok()
                 })
                 .map(|r| r.subscriptions);
-            let _ = tx.send(SubAsyncMsg::SubsLoaded(parsed, ok_msg));
+            let _ = tx.send(SubAsyncMsg::SubsLoaded {
+                subs: parsed,
+                ok_msg,
+                clear_url,
+                mutated,
+            });
             if !done_bg.load(Ordering::Acquire) {
                 unsafe {
                     let _ = PostMessageW(
@@ -260,7 +292,7 @@ impl SubsDlgState {
         });
     }
 
-    fn trigger_add_sub(&mut self, ops: &mut Vec<DeferredShellOp>) {
+    fn trigger_add_sub(&mut self, _ops: &mut Vec<DeferredShellOp>) {
         if self.busy {
             return;
         }
@@ -270,17 +302,16 @@ impl SubsDlgState {
             self.status_tone = StatusTone::Error;
             return;
         }
-        ops.push(DeferredShellOp::SetEditText(
-            self.url_spec.hwnd,
-            String::new(),
-        ));
         let body = serde_json::json!({ "url": url }).to_string();
-        self.spawn_subs_call(
+        // Keep the URL input intact until the daemon confirms the subscription was added.
+        self.spawn_subs_call_opts(
             "POST",
             "/subscriptions/add",
             Some(body),
             "Загружаем и разбираем серверы подписки...",
             "Подписка добавлена".to_string(),
+            true,
+            true,
         );
     }
 
@@ -1049,6 +1080,7 @@ unsafe extern "system" fn subs_dlg_wnd_proc(
                     } else if en {
                         if let SubAct::NodeRow(idx) = act {
                             st.handle_node_click(idx);
+                            ops.push(DeferredShellOp::FocusDialog);
                             invalidate_hwnd(hwnd);
                         } else {
                             st.pressed = Some(act);
@@ -1112,12 +1144,14 @@ unsafe extern "system" fn subs_dlg_wnd_proc(
                                             let body =
                                                 serde_json::json!({ "id": st.selected_sub_id })
                                                     .to_string();
-                                            st.spawn_subs_call(
+                                            st.spawn_subs_call_opts(
                                                 "POST",
                                                 "/subscriptions/refresh",
                                                 Some(body),
                                                 "Обновляем список серверов...",
                                                 "Список серверов обновлён".to_string(),
+                                                false,
+                                                true,
                                             );
                                         }
                                     }
@@ -1228,12 +1262,14 @@ unsafe extern "system" fn subs_dlg_wnd_proc(
                                         let body =
                                             serde_json::json!({ "sub_id": st.selected_sub_id })
                                                 .to_string();
-                                        st.spawn_subs_call(
+                                        st.spawn_subs_call_opts(
                                             "POST",
                                             "/subscriptions/nodes/restore",
                                             Some(body),
                                             "Возвращаем скрытые серверы...",
                                             "Скрытые серверы восстановлены".to_string(),
+                                            false,
+                                            true,
                                         );
                                     }
                                     _ => {}
@@ -1323,9 +1359,24 @@ unsafe extern "system" fn subs_dlg_wnd_proc(
                 while let Ok(ev) = st.rx.try_recv() {
                     st.busy = false;
                     match ev {
-                        SubAsyncMsg::SubsLoaded(Some(list), ok_msg) => {
+                        SubAsyncMsg::SubsLoaded {
+                            subs: Some(list),
+                            ok_msg,
+                            clear_url,
+                            mutated,
+                        } => {
                             st.subs = list;
                             st.subs_loaded = true;
+                            if mutated {
+                                st.profile_changed = true;
+                            }
+                            if clear_url {
+                                st.cached_url.clear();
+                                ops.push(DeferredShellOp::SetEditText(
+                                    st.url_spec.hwnd,
+                                    String::new(),
+                                ));
+                            }
                             st.rebuild_selection_after_subs_update();
                             st.status_text = if ok_msg.is_empty() {
                                 if let Some(cur) = st.current_sub() {
@@ -1341,7 +1392,7 @@ unsafe extern "system" fn subs_dlg_wnd_proc(
                             };
                             st.status_tone = StatusTone::Ok;
                         }
-                        SubAsyncMsg::SubsLoaded(None, _) => {
+                        SubAsyncMsg::SubsLoaded { subs: None, .. } => {
                             st.status_text =
                                 "Не удалось выполнить запрос (проверьте ссылку или сеть)".into();
                             st.status_tone = StatusTone::Error;

@@ -615,7 +615,14 @@ fn real_singbox_exe_validates_hy2_split_tun_and_full_vpn_configs() {
     assert!(plan.domains.contains(&"gemini.google.com".to_string()));
     assert!(!plan.domains.contains(&"direct-only.example".to_string()));
     assert!(!plan.domains.contains(&"ext-nrpt.example".to_string()));
-    assert!(!tun_plan_signature(&plan).is_empty());
+    let sig_a = tun_plan_signature(&plan);
+    assert!(!sig_a.is_empty());
+    let mut plan_voice = plan.clone();
+    plan_voice.custom_discord_voice = !plan_voice.custom_discord_voice;
+    assert_ne!(sig_a, tun_plan_signature(&plan_voice));
+    let mut plan_cd = plan.clone();
+    plan_cd.custom_domains.push("extra-only.example".into());
+    assert_ne!(sig_a, tun_plan_signature(&plan_cd));
 
     let tmp = tempdir().unwrap();
     let cyr_dir = tmp.path().join("Тест Папка");
@@ -919,4 +926,70 @@ fn stream_transports_flow_gating_inbounds_edge_cases_and_tun_plan_presets() {
     })
     .unwrap();
     assert_eq!(sb_cfg["dns"]["servers"][2]["server"], "1.1.1.1");
+}
+
+#[test]
+fn audit_c1_xray_reality_padding_ctl_and_leading_zero_cidr_rejected() {
+    use unitymesh_core::domains::is_safe_extra_cidr;
+    use unitymesh_core::xray::build_sub_xray_outbound;
+
+    assert!(!is_safe_extra_cidr("93.184.216.0/024", None, None));
+    assert!(!is_safe_extra_cidr("93.184.216.0/0024", None, None));
+    assert!(is_safe_extra_cidr("93.184.216.0/24", None, None));
+
+    // Reality over ws must be rejected
+    let pbk = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"; // 43 rawurl chars -> 32 bytes
+    let n_ws = parse_subscription_uri(
+        &format!("vless://11111111-2222-3333-4444-555555555555@93.184.216.34:443?type=ws&security=reality&pbk={pbk}&sni=example.com#RWS"),
+        "s1",
+    )
+    .unwrap();
+    assert!(build_sub_xray_outbound(&n_ws, "proxy").is_err());
+
+    // Unrecognized stream security must fail closed (never downgrade to plaintext)
+    let n_sec = parse_subscription_uri(
+        "vless://11111111-2222-3333-4444-555555555555@93.184.216.34:443?type=tcp&security=bogus#BS",
+        "s1",
+    )
+    .unwrap();
+    assert!(build_sub_xray_outbound(&n_sec, "proxy").is_err());
+
+    // First mlkem768x25519plus padding token with middle < 35 or zero must fail
+    let n_pad = parse_subscription_uri(
+        &format!("vless://11111111-2222-3333-4444-555555555555@93.184.216.34:443?type=tcp&security=tls&encryption=mlkem768x25519plus.native.0rtt.100-0-35.{pbk}#BP"),
+        "s1",
+    )
+    .unwrap();
+    assert!(build_sub_xray_outbound(&n_pad, "proxy").is_err());
+    let n_pad_ok = parse_subscription_uri(
+        &format!("vless://11111111-2222-3333-4444-555555555555@93.184.216.34:443?type=tcp&security=tls&encryption=mlkem768x25519plus.native.0rtt.100-35-35.{pbk}#GP"),
+        "s1",
+    )
+    .unwrap();
+    assert!(build_sub_xray_outbound(&n_pad_ok, "proxy").is_ok());
+
+    // Control char in spx sanitizes to "/"
+    let n_spx = parse_subscription_uri(
+        &format!("vless://11111111-2222-3333-4444-555555555555@93.184.216.34:443?type=tcp&security=reality&pbk={pbk}&sni=example.com&spx=%0D%0Aevil#SPX"),
+        "s1",
+    )
+    .unwrap();
+    let ob = build_sub_xray_outbound(&n_spx, "proxy").unwrap();
+    assert_eq!(ob["streamSettings"]["realitySettings"]["spiderX"], "/");
+
+    // FakeIP DNS IP must be rejected by sing-box sanitizer
+    let st = DaemonState::default();
+    let plan = build_active_tun_plan(&st, &HashSet::new(), &[], None, None);
+    let sb_fake = build_singbox_runtime_config(&SingBoxRuntimeParams {
+        plan: &plan,
+        state: &st,
+        local_dns_ip: "198.18.0.1",
+        cache_db_path: "cache.db",
+        vpn_server_host: None,
+        active_profile_host: None,
+        resolved_server_ipv4s: &[],
+        resolved_spotify_cidrs: &[],
+    })
+    .unwrap();
+    assert_eq!(sb_fake["dns"]["servers"][2]["server"], "1.1.1.1");
 }

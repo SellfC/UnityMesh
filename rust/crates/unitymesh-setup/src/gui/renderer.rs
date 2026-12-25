@@ -53,6 +53,8 @@ pub struct HitRegion {
 pub struct PaintOutput {
     pub hits: Vec<HitRegion>,
     pub log_area_rect: Option<RectF>,
+    pub log_max_visible: usize,
+    pub needs_recreate: bool,
 }
 
 struct TextFormats {
@@ -401,7 +403,7 @@ impl SetupRenderer {
         };
 
         let mut hits = Vec::with_capacity(32);
-        let mut log_area_rect = None;
+        let mut log_info: Option<(RectF, usize)> = None;
 
         unsafe {
             rt.BeginDraw();
@@ -437,23 +439,25 @@ impl SetupRenderer {
                 );
             }
             WizardScreen::Progress => {
-                log_area_rect = self
+                log_info = self
                     .paint_progress_screen(&rt, &brush, w, h, model, hovered, pressed, &mut hits);
             }
             WizardScreen::Done => {
-                log_area_rect =
+                log_info =
                     self.paint_done_screen(&rt, &brush, w, h, model, hovered, pressed, &mut hits);
             }
             WizardScreen::Error => {
-                log_area_rect =
+                log_info =
                     self.paint_error_screen(&rt, &brush, w, h, model, hovered, pressed, &mut hits);
             }
         }
 
         let end_res = unsafe { rt.EndDraw(None, None) };
+        let mut needs_recreate = false;
         if let Err(e) = end_res {
             if e.code().0 as u32 == 0x8899_000C {
                 self.discard_device_resources();
+                needs_recreate = true;
             } else {
                 return Err(format!("EndDraw: {e}"));
             }
@@ -461,7 +465,9 @@ impl SetupRenderer {
 
         Ok(PaintOutput {
             hits,
-            log_area_rect,
+            log_area_rect: log_info.map(|(r, _)| r),
+            log_max_visible: log_info.map(|(_, v)| v).unwrap_or(6),
+            needs_recreate,
         })
     }
 
@@ -1148,7 +1154,7 @@ impl SetupRenderer {
         hovered: Option<WizardAction>,
         pressed: Option<WizardAction>,
         hits: &mut Vec<HitRegion>,
-    ) -> Option<RectF> {
+    ) -> Option<(RectF, usize)> {
         let pad = 20.0_f32;
         let cw = w - pad * 2.0;
 
@@ -1451,7 +1457,7 @@ impl SetupRenderer {
         hovered: Option<WizardAction>,
         pressed: Option<WizardAction>,
         hits: &mut Vec<HitRegion>,
-    ) -> Option<RectF> {
+    ) -> Option<(RectF, usize)> {
         let pad = 20.0_f32;
         let cw = w - pad * 2.0;
 
@@ -1613,7 +1619,7 @@ impl SetupRenderer {
         hovered: Option<WizardAction>,
         pressed: Option<WizardAction>,
         hits: &mut Vec<HitRegion>,
-    ) -> Option<RectF> {
+    ) -> Option<(RectF, usize)> {
         let pad = 20.0_f32;
         let cw = w - pad * 2.0;
 
@@ -1661,7 +1667,7 @@ impl SetupRenderer {
             COL_TEXT_MUTED,
         );
         let box_r = RectF::new(pad, log_top + 28.0, cw, h - 76.0 - (log_top + 28.0));
-        self.draw_log_box(rt, brush, box_r, model);
+        let max_vis = self.draw_log_box(rt, brush, box_r, model);
 
         // Footer: Copy Log | Retry | Close
         self.paint_footer_frame(rt, brush, w, h);
@@ -1726,7 +1732,7 @@ impl SetupRenderer {
             enabled: true,
         });
 
-        Some(box_r)
+        Some((box_r, max_vis))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1814,7 +1820,7 @@ impl SetupRenderer {
         model: &WizardModel,
         hovered: Option<WizardAction>,
         hits: &mut Vec<HitRegion>,
-    ) -> Option<RectF> {
+    ) -> Option<(RectF, usize)> {
         let hdr_r = RectF::new(r.x, r.y, 136.0, 24.0);
         let is_hov = hovered == Some(WizardAction::ToggleDetails);
         if is_hov {
@@ -1845,8 +1851,8 @@ impl SetupRenderer {
 
         if model.details_expanded && r.h > 44.0 {
             let box_r = RectF::new(r.x, r.y + 28.0, r.w, r.h - 28.0);
-            self.draw_log_box(rt, brush, box_r, model);
-            Some(box_r)
+            let max_vis = self.draw_log_box(rt, brush, box_r, model);
+            Some((box_r, max_vis))
         } else {
             None
         }
@@ -1858,9 +1864,12 @@ impl SetupRenderer {
         brush: &ID2D1SolidColorBrush,
         r: RectF,
         model: &WizardModel,
-    ) {
+    ) -> usize {
         fill_round_rect(rt, brush, r, 8.0, COL_BG_INPUT);
         stroke_round_rect(rt, brush, r, 8.0, COL_BORDER_SUBTLE, 1.0);
+
+        let line_h = 16.0_f32;
+        let max_visible = ((r.h - 14.0) / line_h).floor().max(1.0) as usize;
 
         if model.log_lines.is_empty() {
             draw_text(
@@ -1871,11 +1880,9 @@ impl SetupRenderer {
                 r.inset(12.0, 8.0),
                 COL_TEXT_DIM,
             );
-            return;
+            return max_visible;
         }
 
-        let line_h = 16.0_f32;
-        let max_visible = ((r.h - 14.0) / line_h).floor().max(1.0) as usize;
         let max_scroll = model.log_lines.len().saturating_sub(max_visible);
         let start = model.log_scroll.min(max_scroll);
         let end = (start + max_visible).min(model.log_lines.len());
@@ -1892,6 +1899,7 @@ impl SetupRenderer {
             );
             ly += line_h;
         }
+        max_visible
     }
 
     fn paint_footer_frame(

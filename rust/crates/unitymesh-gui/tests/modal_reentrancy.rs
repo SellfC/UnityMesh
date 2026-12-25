@@ -21,15 +21,17 @@ use windows::Win32::Graphics::Gdi::{ClientToScreen, UpdateWindow};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
-use windows::Win32::UI::Input::KeyboardAndMouse::{IsWindowEnabled, VK_ESCAPE, VK_RETURN, VK_TAB};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    IsWindowEnabled, SetFocus, VK_ESCAPE, VK_RETURN, VK_TAB,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, EnumThreadWindows,
-    GetClientRect, GetDlgItem, GetWindow, GetWindowLongPtrW, GetWindowRect, IsWindow,
-    IsWindowVisible, PeekMessageW, PostMessageW, PostThreadMessageW, RegisterClassW, SendMessageW,
-    SetWindowLongPtrW, ShowWindow, TranslateMessage, GWLP_USERDATA, GW_OWNER, MSG, PM_REMOVE,
-    SC_CLOSE, SW_SHOW, WM_CLOSE, WM_COMMAND, WM_DPICHANGED, WM_KEYDOWN, WM_LBUTTONDBLCLK,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEWHEEL, WM_NULL, WM_QUIT, WM_SYSCOMMAND, WNDCLASSW,
-    WS_POPUP,
+    GetClientRect, GetDlgItem, GetWindow, GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW,
+    GetWindowTextW, IsWindow, IsWindowVisible, PeekMessageW, PostMessageW, PostThreadMessageW,
+    RegisterClassW, SendMessageW, SetWindowLongPtrW, SetWindowTextW, ShowWindow, TranslateMessage,
+    GWLP_USERDATA, GW_OWNER, MSG, PM_REMOVE, SC_CLOSE, SW_SHOW, WM_CLOSE, WM_COMMAND,
+    WM_DPICHANGED, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEWHEEL,
+    WM_NULL, WM_QUIT, WM_SYSCOMMAND, WNDCLASSW, WS_POPUP,
 };
 
 static WIN32_MODAL_TEST_LOCK: Mutex<()> = Mutex::new(());
@@ -50,6 +52,10 @@ impl FastMockDaemon {
     }
 
     fn start_with_subs_json(subs_body: &'static str) -> Self {
+        Self::start_with_subs_and_add_status(subs_body, 200)
+    }
+
+    fn start_with_subs_and_add_status(subs_body: &'static str, add_status: u16) -> Self {
         let listener =
             TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind mock daemon listener");
         let port = listener.local_addr().expect("mock local_addr").port();
@@ -99,19 +105,23 @@ impl FastMockDaemon {
                     let mut buf = [0u8; 2048];
                     let n = s.read(&mut buf).unwrap_or(0);
                     let req = String::from_utf8_lossy(&buf[..n]);
-                    let body: &str = if req.starts_with("POST /config/profile") {
+                    let (code_line, body): (&str, &str) = if req.starts_with("POST /config/profile")
+                    {
                         profile_posts_bg.fetch_add(1, Ordering::AcqRel);
-                        &status_body
+                        ("200 OK", &status_body)
+                    } else if req.starts_with("POST /subscriptions/add") && add_status != 200 {
+                        subs_gets_bg.fetch_add(1, Ordering::AcqRel);
+                        ("500 Internal Server Error", r#"{"error":"add_failed"}"#)
                     } else if req.starts_with("GET /subscriptions")
                         || req.starts_with("POST /subscriptions")
                     {
                         subs_gets_bg.fetch_add(1, Ordering::AcqRel);
-                        subs_body
+                        ("200 OK", subs_body)
                     } else {
-                        &status_body
+                        ("200 OK", &status_body)
                     };
                     let resp = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        "HTTP/1.1 {code_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                         body.len(),
                         body
                     );
@@ -1240,4 +1250,468 @@ fn main_window_modal_open_guard_blocks_nested_modal_from_tray() {
         .expect("main window must exit cleanly");
     let _ = gui_thread.join();
     assert!(res.is_ok(), "run_gui error: {res:?}");
+}
+
+fn read_hwnd_text(hw: HWND) -> String {
+    let len = unsafe { GetWindowTextLengthW(hw) };
+    if len <= 0 {
+        return String::new();
+    }
+    let mut buf = vec![0u16; len as usize + 1];
+    let copied = unsafe { GetWindowTextW(hw, &mut buf) };
+    if copied <= 0 {
+        return String::new();
+    }
+    String::from_utf16_lossy(&buf[..copied as usize])
+}
+
+#[test]
+fn subscriptions_dropdown_hide_focused_edit_keeps_escape_working() {
+    let _guard = WIN32_MODAL_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let tmp = tempdir().expect("tempdir");
+    let mock = FastMockDaemon::start_with_subs_json(MOCK_TWO_SUBS_JSON);
+    let client = mock.client(tmp.path());
+
+    let clicks = Arc::new(AtomicUsize::new(0));
+    let clicks_bg = Arc::clone(&clicks);
+    let (ready_tx, ready_rx) = mpsc::channel::<(usize, u32)>();
+    let (done_tx, done_rx) = mpsc::channel::<bool>();
+
+    let gui_thread = thread::spawn(move || {
+        let owner = create_test_owner(&clicks_bg);
+        let tid = unsafe { GetCurrentThreadId() };
+        let _ = ready_tx.send((owner.0 as usize, tid));
+        let _ = show_subscriptions_dialog(owner, client, "sub_eu_fi", "auto");
+        let _ = done_tx.send(unsafe { IsWindowEnabled(owner).as_bool() });
+        unsafe {
+            SetWindowLongPtrW(owner, GWLP_USERDATA, 0);
+            let _ = DestroyWindow(owner);
+        }
+    });
+
+    let (owner_raw, gui_tid) = ready_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("ready");
+    let owner = HWND(owner_raw as *mut core::ffi::c_void);
+    let dlg = wait_for_owned_dialog(gui_tid, owner, Duration::from_secs(8));
+
+    let load_deadline = Instant::now() + Duration::from_secs(3);
+    while mock.subs_gets.load(Ordering::Acquire) == 0 && Instant::now() < load_deadline {
+        thread::sleep(Duration::from_millis(15));
+    }
+    thread::sleep(Duration::from_millis(80));
+    unsafe {
+        let _ = SendMessageW(dlg, WM_NULL, WPARAM(0), LPARAM(0));
+        let _ = UpdateWindow(dlg);
+    }
+
+    let url_edit = unsafe { GetDlgItem(dlg, 301) }.expect("url edit");
+    unsafe {
+        let _ = SetFocus(url_edit);
+    }
+    // Click inside URL_RECT to guarantee dialog tracks focus on url_edit too
+    post_dip_click(dlg, 200.0, 102.0);
+    thread::sleep(Duration::from_millis(30));
+
+    // Open dropdown while url_edit is focused (SetEditsVisible must move focus to dlg before hiding)
+    post_dip_click(dlg, 120.0, 143.0);
+    thread::sleep(Duration::from_millis(60));
+    unsafe {
+        let _ = SendMessageW(dlg, WM_NULL, WPARAM(0), LPARAM(0));
+    }
+    assert!(
+        !unsafe { IsWindowVisible(url_edit).as_bool() },
+        "url_edit must be hidden when dropdown opens"
+    );
+
+    // First Esc closes ONLY the dropdown and restores url_edit
+    unsafe {
+        let _ = PostMessageW(dlg, WM_KEYDOWN, WPARAM(VK_ESCAPE.0 as usize), LPARAM(0));
+    }
+    thread::sleep(Duration::from_millis(60));
+    assert!(
+        unsafe { IsWindow(dlg).as_bool() },
+        "first Esc should close dropdown, NOT the dialog"
+    );
+    unsafe {
+        let _ = SendMessageW(dlg, WM_NULL, WPARAM(0), LPARAM(0));
+    }
+    assert!(
+        unsafe { IsWindowVisible(url_edit).as_bool() },
+        "url_edit must reappear after Esc closes dropdown"
+    );
+
+    // Second Esc closes the dialog cleanly
+    unsafe {
+        let _ = PostMessageW(dlg, WM_KEYDOWN, WPARAM(VK_ESCAPE.0 as usize), LPARAM(0));
+    }
+    let owner_enabled = done_rx
+        .recv_timeout(Duration::from_millis(500))
+        .expect("second Esc must close dialog within 500ms");
+    let _ = gui_thread.join();
+    assert!(owner_enabled, "owner must be re-enabled after Esc close");
+}
+
+#[test]
+fn subscriptions_dropdown_padding_click_does_not_dismiss() {
+    let _guard = WIN32_MODAL_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let tmp = tempdir().expect("tempdir");
+    let mock = FastMockDaemon::start_with_subs_json(MOCK_TWO_SUBS_JSON);
+    let client = mock.client(tmp.path());
+
+    let clicks = Arc::new(AtomicUsize::new(0));
+    let clicks_bg = Arc::clone(&clicks);
+    let (ready_tx, ready_rx) = mpsc::channel::<(usize, u32)>();
+    let (done_tx, done_rx) = mpsc::channel::<bool>();
+
+    let gui_thread = thread::spawn(move || {
+        let owner = create_test_owner(&clicks_bg);
+        let tid = unsafe { GetCurrentThreadId() };
+        let _ = ready_tx.send((owner.0 as usize, tid));
+        let _ = show_subscriptions_dialog(owner, client, "sub_eu_fi", "auto");
+        let _ = done_tx.send(unsafe { IsWindowEnabled(owner).as_bool() });
+        unsafe {
+            SetWindowLongPtrW(owner, GWLP_USERDATA, 0);
+            let _ = DestroyWindow(owner);
+        }
+    });
+
+    let (owner_raw, gui_tid) = ready_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("ready");
+    let owner = HWND(owner_raw as *mut core::ffi::c_void);
+    let dlg = wait_for_owned_dialog(gui_tid, owner, Duration::from_secs(8));
+
+    unsafe {
+        let _ = SendMessageW(dlg, WM_NULL, WPARAM(0), LPARAM(0));
+    }
+    let load_deadline = Instant::now() + Duration::from_secs(3);
+    while mock.subs_gets.load(Ordering::Acquire) == 0 && Instant::now() < load_deadline {
+        thread::sleep(Duration::from_millis(15));
+    }
+    thread::sleep(Duration::from_millis(150));
+    unsafe {
+        let _ = SendMessageW(dlg, WM_NULL, WPARAM(0), LPARAM(0));
+        let _ = UpdateWindow(dlg);
+    }
+
+    let url_edit = unsafe { GetDlgItem(dlg, 301) }.expect("url edit");
+    let open_deadline = Instant::now() + Duration::from_secs(2);
+    while unsafe { IsWindowVisible(url_edit).as_bool() } && Instant::now() < open_deadline {
+        post_dip_click(dlg, 120.0, 143.0);
+        thread::sleep(Duration::from_millis(50));
+        unsafe {
+            let _ = SendMessageW(dlg, WM_NULL, WPARAM(0), LPARAM(0));
+        }
+    }
+    assert!(
+        !unsafe { IsWindowVisible(url_edit).as_bool() },
+        "dropdown must open before testing padding click"
+    );
+
+    // Click inside dropdown card padding (card starts at x=28, y=162; inner inset 5px => 30, 164 is padding)
+    post_dip_click(dlg, 30.0, 164.0);
+    thread::sleep(Duration::from_millis(60));
+    unsafe {
+        let _ = SendMessageW(dlg, WM_NULL, WPARAM(0), LPARAM(0));
+    }
+    assert!(
+        !unsafe { IsWindowVisible(url_edit).as_bool() },
+        "clicking dropdown padding must NOT fall through to backdrop dismiss"
+    );
+
+    unsafe {
+        let _ = PostMessageW(dlg, WM_SYSCOMMAND, WPARAM(SC_CLOSE as usize), LPARAM(0));
+    }
+    let owner_enabled = done_rx
+        .recv_timeout(Duration::from_millis(500))
+        .expect("close within 500ms");
+    let _ = gui_thread.join();
+    assert!(owner_enabled);
+}
+
+#[test]
+fn add_app_rejects_nonexistent_exe_without_closing() {
+    let _guard = WIN32_MODAL_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let tmp = tempdir().expect("tempdir");
+    let missing_exe = tmp.path().join("does_not_exist_12345.exe");
+
+    let clicks = Arc::new(AtomicUsize::new(0));
+    let clicks_bg = Arc::clone(&clicks);
+    let (ready_tx, ready_rx) = mpsc::channel::<(usize, u32)>();
+    let (res_tx, res_rx) = mpsc::channel::<(bool, bool)>();
+
+    let gui_thread = thread::spawn(move || {
+        let owner = create_test_owner(&clicks_bg);
+        let tid = unsafe { GetCurrentThreadId() };
+        let _ = ready_tx.send((owner.0 as usize, tid));
+        let res = show_add_app_dialog(owner, &[]);
+        let _ = res_tx.send((res.is_none(), unsafe { IsWindowEnabled(owner).as_bool() }));
+        unsafe {
+            SetWindowLongPtrW(owner, GWLP_USERDATA, 0);
+            let _ = DestroyWindow(owner);
+        }
+    });
+
+    let (owner_raw, gui_tid) = ready_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("ready");
+    let owner = HWND(owner_raw as *mut core::ffi::c_void);
+    let dlg = wait_for_owned_dialog(gui_tid, owner, Duration::from_secs(8));
+    unsafe {
+        let _ = SendMessageW(dlg, WM_NULL, WPARAM(0), LPARAM(0));
+    }
+
+    let path_edit = unsafe { GetDlgItem(dlg, 102) }.expect("path edit");
+    let path_w = to_wide_nul(&missing_exe.to_string_lossy());
+    unsafe {
+        let _ = SetWindowTextW(path_edit, PCWSTR(path_w.as_ptr()));
+        let _ = UpdateWindow(dlg);
+    }
+
+    // Click Submit button: RectF(256.0, 414.0, 228.0, 34.0) -> (370.0, 431.0)
+    post_dip_click(dlg, 370.0, 431.0);
+    thread::sleep(Duration::from_millis(80));
+    assert!(
+        unsafe { IsWindow(dlg).as_bool() },
+        "AddAppDialog must stay open when submitted exe path does not exist"
+    );
+
+    unsafe {
+        let _ = PostMessageW(dlg, WM_SYSCOMMAND, WPARAM(SC_CLOSE as usize), LPARAM(0));
+    }
+    let (was_none, owner_enabled) = res_rx
+        .recv_timeout(Duration::from_millis(500))
+        .expect("close within 500ms");
+    let _ = gui_thread.join();
+    assert!(was_none, "cancelled AddAppDialog must return None");
+    assert!(owner_enabled);
+}
+
+#[test]
+fn domain_rules_capture_start_failure_stops_timer_cleanly() {
+    let _guard = WIN32_MODAL_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let tmp = tempdir().expect("tempdir");
+    // Grab an ephemeral port and immediately close it so POST /domains/capture/start gets ConnectionRefused
+    let dead_port = {
+        let l = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("ephemeral bind");
+        l.local_addr().expect("local_addr").port()
+    };
+    let _ = std::fs::write(tmp.path().join("auth.token"), "mock-test-token");
+    let client = Arc::new(DaemonClient::new(DaemonClientConfig {
+        api_base: format!("http://127.0.0.1:{dead_port}"),
+        base_dir: tmp.path().to_path_buf(),
+        metrics_addr: "127.0.0.1:1".to_string(),
+    }));
+
+    let clicks = Arc::new(AtomicUsize::new(0));
+    let clicks_bg = Arc::clone(&clicks);
+    let (ready_tx, ready_rx) = mpsc::channel::<(usize, u32)>();
+    let (done_tx, done_rx) = mpsc::channel::<bool>();
+
+    let gui_thread = thread::spawn(move || {
+        let owner = create_test_owner(&clicks_bg);
+        let tid = unsafe { GetCurrentThreadId() };
+        let _ = ready_tx.send((owner.0 as usize, tid));
+        let _ = show_domain_rules_dialog(owner, client, &["vk.com".into()], &[]);
+        let _ = done_tx.send(unsafe { IsWindowEnabled(owner).as_bool() });
+        unsafe {
+            SetWindowLongPtrW(owner, GWLP_USERDATA, 0);
+            let _ = DestroyWindow(owner);
+        }
+    });
+
+    let (owner_raw, gui_tid) = ready_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("ready");
+    let owner = HWND(owner_raw as *mut core::ffi::c_void);
+    let dlg = wait_for_owned_dialog(gui_tid, owner, Duration::from_secs(8));
+    unsafe {
+        let _ = SendMessageW(dlg, WM_NULL, WPARAM(0), LPARAM(0));
+        let _ = UpdateWindow(dlg);
+    }
+
+    // Click Capture button: RectF(374.0, 160.0, 138.0, 26.0) -> (440.0, 173.0)
+    post_dip_click(dlg, 440.0, 173.0);
+    // Allow async StartResult { ok: false } to arrive on unreachable port
+    thread::sleep(Duration::from_millis(400));
+    unsafe {
+        let _ = SendMessageW(dlg, WM_NULL, WPARAM(0), LPARAM(0));
+    }
+    assert!(
+        unsafe { IsWindow(dlg).as_bool() },
+        "DomainRulesDialog must remain open and responsive after capture start failure"
+    );
+
+    unsafe {
+        let _ = PostMessageW(dlg, WM_SYSCOMMAND, WPARAM(SC_CLOSE as usize), LPARAM(0));
+    }
+    let owner_enabled = done_rx
+        .recv_timeout(Duration::from_millis(500))
+        .expect("dialog must close cleanly after failed capture start");
+    let _ = gui_thread.join();
+    assert!(owner_enabled);
+}
+
+#[test]
+fn subscriptions_add_failure_preserves_url_and_success_sets_profile_changed() {
+    let _guard = WIN32_MODAL_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let test_url = "https://example.invalid/sub";
+
+    // Case 1: POST /subscriptions/add fails (HTTP 500) -> URL input MUST be preserved
+    {
+        let tmp = tempdir().expect("tempdir");
+        let mock = FastMockDaemon::start_with_subs_and_add_status(MOCK_TWO_SUBS_JSON, 500);
+        let client = mock.client(tmp.path());
+
+        let clicks = Arc::new(AtomicUsize::new(0));
+        let clicks_bg = Arc::clone(&clicks);
+        let (ready_tx, ready_rx) = mpsc::channel::<(usize, u32)>();
+        let (res_tx, res_rx) =
+            mpsc::channel::<(unitymesh_gui::dialogs::SubscriptionsDialogResult, bool)>();
+
+        let gui_thread = thread::spawn(move || {
+            let owner = create_test_owner(&clicks_bg);
+            let tid = unsafe { GetCurrentThreadId() };
+            let _ = ready_tx.send((owner.0 as usize, tid));
+            let res = show_subscriptions_dialog(owner, client, "sub_eu_fi", "auto");
+            let _ = res_tx.send((res, unsafe { IsWindowEnabled(owner).as_bool() }));
+            unsafe {
+                SetWindowLongPtrW(owner, GWLP_USERDATA, 0);
+                let _ = DestroyWindow(owner);
+            }
+        });
+
+        let (owner_raw, gui_tid) = ready_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("ready");
+        let owner = HWND(owner_raw as *mut core::ffi::c_void);
+        let dlg = wait_for_owned_dialog(gui_tid, owner, Duration::from_secs(8));
+
+        let load_deadline = Instant::now() + Duration::from_secs(3);
+        while mock.subs_gets.load(Ordering::Acquire) == 0 && Instant::now() < load_deadline {
+            thread::sleep(Duration::from_millis(15));
+        }
+        thread::sleep(Duration::from_millis(80));
+        let url_edit = unsafe { GetDlgItem(dlg, 301) }.expect("url edit");
+        let url_w = to_wide_nul(test_url);
+        unsafe {
+            let _ = SetWindowTextW(url_edit, PCWSTR(url_w.as_ptr()));
+            let _ = SendMessageW(dlg, WM_NULL, WPARAM(0), LPARAM(0));
+            let _ = UpdateWindow(dlg);
+        }
+        let before_reqs = mock.subs_gets.load(Ordering::Acquire);
+        // Click "+ Добавить": RectF(522.0, 86.0, 110.0, 32.0) -> (577.0, 102.0)
+        post_dip_click(dlg, 577.0, 102.0);
+        let post_deadline = Instant::now() + Duration::from_secs(2);
+        while mock.subs_gets.load(Ordering::Acquire) == before_reqs
+            && Instant::now() < post_deadline
+        {
+            thread::sleep(Duration::from_millis(15));
+        }
+        thread::sleep(Duration::from_millis(120));
+        unsafe {
+            let _ = SendMessageW(dlg, WM_NULL, WPARAM(0), LPARAM(0));
+        }
+        assert_eq!(
+            read_hwnd_text(url_edit),
+            test_url,
+            "failed POST /subscriptions/add must preserve user URL"
+        );
+        unsafe {
+            let _ = PostMessageW(dlg, WM_SYSCOMMAND, WPARAM(SC_CLOSE as usize), LPARAM(0));
+        }
+        let (res, owner_enabled) = res_rx
+            .recv_timeout(Duration::from_millis(500))
+            .expect("close within 500ms");
+        let _ = gui_thread.join();
+        assert!(owner_enabled);
+        assert!(
+            !res.profile_changed,
+            "failed add must not set profile_changed"
+        );
+    }
+
+    // Case 2: POST /subscriptions/add succeeds (HTTP 200) -> URL cleared & profile_changed = true
+    {
+        let tmp = tempdir().expect("tempdir");
+        let mock = FastMockDaemon::start_with_subs_and_add_status(MOCK_TWO_SUBS_JSON, 200);
+        let client = mock.client(tmp.path());
+
+        let clicks = Arc::new(AtomicUsize::new(0));
+        let clicks_bg = Arc::clone(&clicks);
+        let (ready_tx, ready_rx) = mpsc::channel::<(usize, u32)>();
+        let (res_tx, res_rx) =
+            mpsc::channel::<(unitymesh_gui::dialogs::SubscriptionsDialogResult, bool)>();
+
+        let gui_thread = thread::spawn(move || {
+            let owner = create_test_owner(&clicks_bg);
+            let tid = unsafe { GetCurrentThreadId() };
+            let _ = ready_tx.send((owner.0 as usize, tid));
+            let res = show_subscriptions_dialog(owner, client, "sub_eu_fi", "auto");
+            let _ = res_tx.send((res, unsafe { IsWindowEnabled(owner).as_bool() }));
+            unsafe {
+                SetWindowLongPtrW(owner, GWLP_USERDATA, 0);
+                let _ = DestroyWindow(owner);
+            }
+        });
+
+        let (owner_raw, gui_tid) = ready_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("ready");
+        let owner = HWND(owner_raw as *mut core::ffi::c_void);
+        let dlg = wait_for_owned_dialog(gui_tid, owner, Duration::from_secs(8));
+
+        let load_deadline = Instant::now() + Duration::from_secs(3);
+        while mock.subs_gets.load(Ordering::Acquire) == 0 && Instant::now() < load_deadline {
+            thread::sleep(Duration::from_millis(15));
+        }
+        thread::sleep(Duration::from_millis(80));
+        let url_edit = unsafe { GetDlgItem(dlg, 301) }.expect("url edit");
+        let url_w = to_wide_nul(test_url);
+        unsafe {
+            let _ = SetWindowTextW(url_edit, PCWSTR(url_w.as_ptr()));
+            let _ = SendMessageW(dlg, WM_NULL, WPARAM(0), LPARAM(0));
+            let _ = UpdateWindow(dlg);
+        }
+        let before_reqs = mock.subs_gets.load(Ordering::Acquire);
+        post_dip_click(dlg, 577.0, 102.0);
+        let post_deadline = Instant::now() + Duration::from_secs(2);
+        while mock.subs_gets.load(Ordering::Acquire) == before_reqs
+            && Instant::now() < post_deadline
+        {
+            thread::sleep(Duration::from_millis(15));
+        }
+        thread::sleep(Duration::from_millis(120));
+        unsafe {
+            let _ = SendMessageW(dlg, WM_NULL, WPARAM(0), LPARAM(0));
+        }
+        assert_eq!(
+            read_hwnd_text(url_edit),
+            "",
+            "successful POST /subscriptions/add must clear URL input"
+        );
+        unsafe {
+            let _ = PostMessageW(dlg, WM_SYSCOMMAND, WPARAM(SC_CLOSE as usize), LPARAM(0));
+        }
+        let (res, owner_enabled) = res_rx
+            .recv_timeout(Duration::from_millis(500))
+            .expect("close within 500ms");
+        let _ = gui_thread.join();
+        assert!(owner_enabled);
+        assert!(
+            res.profile_changed,
+            "successful add must set profile_changed = true"
+        );
+    }
 }

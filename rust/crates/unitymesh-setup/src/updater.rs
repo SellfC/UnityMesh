@@ -649,7 +649,7 @@ async fn download_single_verified(
                 Err(_) => continue,
             };
             let attempt_bytes = Arc::new(AtomicU64::new(0));
-            let mut chunk_futs = Vec::new();
+            let mut join_set = tokio::task::JoinSet::new();
             for (start, end) in ranges {
                 let c = client.clone();
                 let u = asset_url.clone();
@@ -659,7 +659,7 @@ async fn download_single_verified(
                 }
                 let ctr = downloaded_counter.clone();
                 let actr = attempt_bytes.clone();
-                chunk_futs.push(tokio::spawn(async move {
+                join_set.spawn(async move {
                     let resp = c.get(&u).headers(h).send().await.ok()?;
                     if resp.status().as_u16() != 206 {
                         return None;
@@ -673,18 +673,20 @@ async fn download_single_verified(
                     ctr.fetch_add(len, Ordering::Relaxed);
                     actr.fetch_add(len, Ordering::Relaxed);
                     Some((start, bytes))
-                }));
+                });
             }
             let mut assembled = vec![0u8; item.size as usize];
             let mut chunks_ok = true;
-            for fut in chunk_futs {
-                match fut.await {
+            while let Some(joined) = join_set.join_next().await {
+                match joined {
                     Ok(Some((start, data))) => {
                         let s = start as usize;
                         assembled[s..s + data.len()].copy_from_slice(&data);
                     }
                     _ => {
                         chunks_ok = false;
+                        // Ensure all sibling chunk tasks have fully stopped before reading rollback.
+                        join_set.shutdown().await;
                         break;
                     }
                 }
@@ -1031,6 +1033,15 @@ fn apply_hot_ui_files(
     Ok(())
 }
 
+fn normalize_child_apply_event(ev: &mut ProgressEvent) {
+    ev.step = "apply".to_string();
+    ev.pct = 78 + ((ev.pct as f32 / 100.0) * 18.0).round() as u8;
+    // Keep the parent "apply" step Active until shortcuts and client restart finish too.
+    if ev.state == StepState::Done {
+        ev.state = StepState::Active;
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn apply_elevated_stage(
     stage_root: &Path,
@@ -1091,8 +1102,7 @@ fn apply_elevated_stage(
         let cb_clone = Arc::clone(cb_arc);
         ProgressTailer::spawn(pf.clone(), true, move |mut ev| {
             if map_to_update_step {
-                ev.step = "apply".to_string();
-                ev.pct = 78 + ((ev.pct as f32 / 100.0) * 18.0).round() as u8;
+                normalize_child_apply_event(&mut ev);
             }
             cb_clone(ev);
         })
@@ -1885,8 +1895,12 @@ pub async fn run_install_with_progress(
                         }
                     }
                     if let Some(src) = matched {
-                        let _ = fs::copy(&src, &dst);
-                        reused_count += 1;
+                        if fs::copy(&src, &dst).is_ok() {
+                            reused_count += 1;
+                        } else {
+                            dl_bytes = dl_bytes.saturating_add(item.size);
+                            missing.push(item.clone());
+                        }
                     } else {
                         dl_bytes = dl_bytes.saturating_add(item.size);
                         missing.push(item.clone());
@@ -2506,5 +2520,107 @@ mod tests {
         let root = extract_zip_safe(&zip_path, &out_dir).unwrap();
         assert!(root.join("payload").join("UnityMeshVPN.exe").is_file());
         assert!(!tmp.path().join("escape.txt").exists());
+    }
+
+    #[tokio::test]
+    async fn range_206_partial_failure_rolls_back_counter_before_single_stream_fallback() {
+        let tmp = tempfile::tempdir().unwrap();
+        let big_data = vec![0x3Cu8; 4 * 1024 * 1024 + 512];
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://{addr}");
+        let body_arc = Arc::new(big_data.clone());
+
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let body_arc = body_arc.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let Ok(n) = sock.read(&mut buf).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let range_hdr = req.lines().find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        if k.trim().eq_ignore_ascii_case("range") {
+                            Some(v.trim().to_string())
+                        } else {
+                            None
+                        }
+                    });
+                    if let Some(rv) = range_hdr.as_deref().and_then(|s| s.strip_prefix("bytes=")) {
+                        if let Some((a, b)) = rv.split_once('-') {
+                            if let (Ok(start), Ok(end)) = (a.parse::<usize>(), b.parse::<usize>()) {
+                                // Succeed for the first chunk (start == 0), fail subsequent chunks
+                                // with HTTP 500 so JoinSet shutdown + rollback path runs deterministically.
+                                if start == 0 && end < body_arc.len() {
+                                    let slice = &body_arc[start..=end];
+                                    let hdr = format!(
+                                        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                        body_arc.len(),
+                                        slice.len()
+                                    );
+                                    let _ = sock.write_all(hdr.as_bytes()).await;
+                                    let _ = sock.write_all(slice).await;
+                                } else {
+                                    let _ = sock
+                                        .write_all(
+                                            b"HTTP/1.1 500 Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                                        )
+                                        .await;
+                                }
+                                return;
+                            }
+                        }
+                    }
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body_arc.len()
+                    );
+                    let _ = sock.write_all(hdr.as_bytes()).await;
+                    let _ = sock.write_all(&body_arc).await;
+                });
+            }
+        });
+
+        let clients = build_http_clients(false, false);
+        let item = ChangedFile {
+            manifest_path: "bin/big.bin".to_string(),
+            rel_path: r"bin\big.bin".to_string(),
+            asset: "big.bin".to_string(),
+            sha256: sha256_bytes(&big_data),
+            size: big_data.len() as u64,
+        };
+        let dl = tmp.path().join("big.bin");
+        let ctr = Arc::new(AtomicU64::new(0));
+        download_single_verified(&clients, &base_url, &item, &dl, ctr.clone())
+            .await
+            .expect("single-stream fallback must succeed");
+        assert_eq!(fs::read(&dl).unwrap().len(), big_data.len());
+        assert_eq!(
+            ctr.load(Ordering::Relaxed),
+            big_data.len() as u64,
+            "rolled-back chunk counter must match exact file size without double-counting"
+        );
+        srv.abort();
+    }
+
+    #[test]
+    fn child_apply_event_normalizes_done_to_active() {
+        let mut ev = ProgressEvent::step("service", StepState::Done, 100, "Служба запущена");
+        normalize_child_apply_event(&mut ev);
+        assert_eq!(ev.step, "apply");
+        assert_eq!(ev.pct, 96);
+        assert_eq!(ev.state, StepState::Active);
+
+        let mut err_ev = ProgressEvent::step("service", StepState::Error, 50, "Ошибка");
+        normalize_child_apply_event(&mut err_ev);
+        assert_eq!(err_ev.state, StepState::Error);
     }
 }

@@ -153,7 +153,7 @@ impl ProfilePenaltyTracker {
         }
         let since = *self.stable_since_mono.get_or_insert(now_mono_sec);
         if (now_mono_sec - since) >= STABLE_PENALTY_CLEAR_SEC
-            && (0..STABLE_PENALTY_CLEAR_MAX_RTT_MS).contains(&probe_ms)
+            && (1..STABLE_PENALTY_CLEAR_MAX_RTT_MS).contains(&probe_ms)
         {
             self.clear_penalty(profile_id);
             true

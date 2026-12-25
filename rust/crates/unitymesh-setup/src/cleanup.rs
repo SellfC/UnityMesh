@@ -479,8 +479,12 @@ pub fn clean_shortcuts_in_dir(dir: &Path) -> usize {
         };
         for ent in entries.flatten() {
             let p = ent.path();
-            if p.is_dir() {
+            let ft = ent.file_type().ok();
+            if ft.is_some_and(|t| t.is_dir() && !t.is_symlink()) {
                 stack.push(p);
+                continue;
+            }
+            if ft.is_some_and(|t| t.is_symlink()) {
                 continue;
             }
             if !p
@@ -542,7 +546,10 @@ fn collect_all_desktop_dirs() -> Vec<PathBuf> {
     if let Ok(users) = fs::read_dir(r"C:\Users") {
         for ent in users.flatten() {
             let u = ent.path();
-            if !u.is_dir() {
+            if !ent
+                .file_type()
+                .is_ok_and(|ft| ft.is_dir() && !ft.is_symlink())
+            {
                 continue;
             }
             push_dir(u.join("Desktop"));
@@ -608,15 +615,22 @@ fn clear_readonly_tree(dir: &Path) {
         return;
     };
     for ent in entries.flatten() {
+        let ft = match ent.file_type() {
+            Ok(t) => t,
+            Err(_) => continue,
+        };
+        if ft.is_symlink() {
+            continue;
+        }
         let p = ent.path();
-        if let Ok(meta) = fs::metadata(&p) {
+        if let Ok(meta) = fs::symlink_metadata(&p) {
             let mut perms = meta.permissions();
             if perms.readonly() {
                 perms.set_readonly(false);
                 let _ = fs::set_permissions(&p, perms);
             }
         }
-        if p.is_dir() {
+        if ft.is_dir() {
             clear_readonly_tree(&p);
         }
     }
@@ -668,7 +682,10 @@ pub fn schedule_delete_tree_on_reboot(dir: &Path) {
     if let Ok(entries) = fs::read_dir(dir) {
         for ent in entries.flatten() {
             let p = ent.path();
-            if p.is_dir() {
+            let is_real_dir = ent
+                .file_type()
+                .is_ok_and(|ft| ft.is_dir() && !ft.is_symlink());
+            if is_real_dir {
                 schedule_delete_tree_on_reboot(&p);
             } else {
                 let _ = schedule_delete_on_reboot(&p);
@@ -676,6 +693,36 @@ pub fn schedule_delete_tree_on_reboot(dir: &Path) {
         }
     }
     let _ = schedule_delete_on_reboot(dir);
+}
+
+/// Best-effort same-volume rename of still-locked files inside `dir` to `temp_dir`
+/// (marked for deletion on reboot) so `fs::remove_dir_all(dir)` can delete `dir` immediately.
+fn relocate_locked_files_to_temp(dir: &Path, temp_dir: &Path, seq: &mut u32) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for ent in entries.flatten() {
+        let Ok(ft) = ent.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() {
+            continue;
+        }
+        let p = ent.path();
+        if ft.is_dir() {
+            relocate_locked_files_to_temp(&p, temp_dir, seq);
+        } else {
+            *seq = seq.saturating_add(1);
+            let dst = temp_dir.join(format!(
+                "UnityMeshSetup-uninstall-locked-{}-{}.tmp",
+                std::process::id(),
+                *seq
+            ));
+            if !dst.exists() && fs::rename(&p, &dst).is_ok() {
+                let _ = schedule_delete_on_reboot(&dst);
+            }
+        }
+    }
 }
 
 /// Copies `cur_exe` to `%TEMP%\UnityMeshSetup-uninstall-<pid>.exe` so `base_dir` has no locked files.
@@ -818,6 +865,9 @@ pub fn run_uninstall_with_progress(
             args.push(pf.to_string_lossy().to_string());
         }
 
+        if std::env::current_dir().is_ok_and(|cwd| is_path_inside_dir(&cwd, base_dir)) {
+            let _ = std::env::set_current_dir(&temp_dir);
+        }
         let rc = match run_elevated_and_wait(&tmp_exe, &args, Some(&temp_dir), true) {
             Ok(c) => c,
             Err(e) => {
@@ -849,6 +899,9 @@ pub fn run_uninstall_with_progress(
                     }
                     if let Some(pf) = progress_file {
                         cmd.arg("--progress-file").arg(pf);
+                    }
+                    if std::env::current_dir().is_ok_and(|cwd| is_path_inside_dir(&cwd, base_dir)) {
+                        let _ = std::env::set_current_dir(&temp_dir);
                     }
                     if let Ok(status) = cmd.status() {
                         let _ = fs::remove_file(&tmp_exe);
@@ -975,7 +1028,10 @@ pub fn run_uninstall_with_progress(
     if let Ok(users) = fs::read_dir(r"C:\Users") {
         for ent in users.flatten() {
             let u = ent.path();
-            if !u.is_dir() {
+            if !ent
+                .file_type()
+                .is_ok_and(|ft| ft.is_dir() && !ft.is_symlink())
+            {
                 continue;
             }
             sc_dirs.push(u.join(r"AppData\Roaming\Microsoft\Windows\Start Menu\Programs"));
@@ -996,7 +1052,10 @@ pub fn run_uninstall_with_progress(
     if let Ok(users) = fs::read_dir(r"C:\Users") {
         for ent in users.flatten() {
             let u = ent.path();
-            if !u.is_dir() {
+            if !ent
+                .file_type()
+                .is_ok_and(|ft| ft.is_dir() && !ft.is_symlink())
+            {
                 continue;
             }
             let mut sp_paths = vec![u.join(r"AppData\Roaming\Spotify\prefs")];
@@ -1154,6 +1213,12 @@ pub fn run_uninstall_with_progress(
                 }
                 clear_readonly_tree(base_dir);
                 thread::sleep(Duration::from_millis(300));
+            }
+            if base_dir.exists() {
+                let temp_dir = std::env::temp_dir();
+                let mut seq = 0u32;
+                relocate_locked_files_to_temp(base_dir, &temp_dir, &mut seq);
+                let _ = fs::remove_dir_all(base_dir);
             }
             if !base_dir.exists() {
                 let m = format!("Removed install directory: {}", base_dir.display());
@@ -1427,5 +1492,55 @@ mod tests {
         assert!(is_path_inside_dir(&staged, &dst_temp));
         assert!(!is_path_inside_dir(&staged, &src_dir));
         assert_eq!(fs::read(&staged).unwrap(), b"MZ_FAKE_SETUP_BINARY");
+    }
+
+    #[test]
+    #[allow(clippy::permissions_set_readonly_false)]
+    fn recursive_cleanup_skips_directory_junctions() {
+        let tmp = tempfile::tempdir().unwrap();
+        let target_dir = tmp.path().join("outside_target");
+        let scan_dir = tmp.path().join("scan_root");
+        fs::create_dir_all(&target_dir).unwrap();
+        fs::create_dir_all(&scan_dir).unwrap();
+
+        let outside_file = target_dir.join("keep_readonly.txt");
+        fs::write(&outside_file, b"keep").unwrap();
+        let mut perms = fs::metadata(&outside_file).unwrap().permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(&outside_file, perms).unwrap();
+
+        let junction = scan_dir.join("junc");
+        let mk = Command::new(system32_exe("cmd.exe"))
+            .args([
+                "/c",
+                "mklink",
+                "/J",
+                &junction.to_string_lossy(),
+                &target_dir.to_string_lossy(),
+            ])
+            .output()
+            .expect("run mklink /J");
+        assert!(
+            mk.status.success(),
+            "mklink /J failed: {}",
+            String::from_utf8_lossy(&mk.stderr)
+        );
+
+        // Must NOT traverse into the junction and clear readonly on outside_file
+        clear_readonly_tree(&scan_dir);
+        assert!(
+            fs::metadata(&outside_file)
+                .unwrap()
+                .permissions()
+                .readonly(),
+            "clear_readonly_tree must NOT follow directory junctions"
+        );
+        assert_eq!(clean_shortcuts_in_dir(&scan_dir), 0);
+
+        // Remove junction link safely before dropping tempdir
+        let _ = fs::remove_dir(&junction);
+        let mut p = fs::metadata(&outside_file).unwrap().permissions();
+        p.set_readonly(false);
+        let _ = fs::set_permissions(&outside_file, p);
     }
 }

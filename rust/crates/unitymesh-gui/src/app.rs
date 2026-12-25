@@ -1553,12 +1553,14 @@ impl AppState {
                             self.diag_text = m;
                             self.diag_color = COL_SAGE_LIGHT;
                         }
-                        // Also configure Gecko user.js for newly added gecko apps if needed
-                        for a in &status.status.apps {
-                            if a.mode == "gecko" && a.enabled && a.port > 0 {
-                                // Only touch Gecko profiles in production dir, never during sandbox tests
-                                if self.opts.base_dir.as_os_str() == DEFAULT_BASE_DIR {
-                                    try_configure_gecko_user_js(&a.exe, a.port, true);
+                        // Also configure Gecko user.js for newly added gecko apps ONLY when VPN is active
+                        if status.status.vpn_enabled {
+                            for a in &status.status.apps {
+                                if a.mode == "gecko" && a.enabled && a.port > 0 {
+                                    // Only touch Gecko profiles in production dir, never during sandbox tests
+                                    if self.opts.base_dir.as_os_str() == DEFAULT_BASE_DIR {
+                                        try_configure_gecko_user_js(&a.exe, a.port, true);
+                                    }
                                 }
                             }
                         }
@@ -1809,13 +1811,17 @@ impl AppState {
             hovered: self.hovered,
             pressed: self.pressed,
         };
+        let mut needs_recreate = false;
         if let Ok(out) = self.renderer.paint(self.hwnd, self.px_w, self.px_h, &view) {
             self.hits = out.hits;
             self.apps_max_scroll = out.apps_max_scroll;
             self.settings_max_scroll = out.settings_max_scroll;
             self.popover_max_scroll = out.popover_max_scroll;
+            self.apps_scroll_y = self.apps_scroll_y.clamp(0.0, self.apps_max_scroll);
+            self.settings_scroll_y = self.settings_scroll_y.clamp(0.0, self.settings_max_scroll);
             self.channel_btn_rect = out.channel_btn_rect;
             self.copy_proxy_btn_rect = out.copy_proxy_btn_rect;
+            needs_recreate = out.needs_recreate;
             if !self.first_frame_logged {
                 self.first_frame_logged = true;
                 let ms = self.started_at.elapsed().as_secs_f64() * 1000.0;
@@ -1826,6 +1832,10 @@ impl AppState {
         }
         unsafe {
             let _ = EndPaint(self.hwnd, &ps);
+        }
+        // Re-invalidate strictly AFTER EndPaint so D2DERR_RECREATE_TARGET triggers immediate redraw.
+        if needs_recreate {
+            self.invalidate();
         }
     }
 }

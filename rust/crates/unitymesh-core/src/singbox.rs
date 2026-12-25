@@ -372,12 +372,15 @@ pub fn build_active_tun_plan(
 
 pub fn tun_plan_signature(plan: &TunPlan) -> String {
     format!(
-        "{}|{}|{}|{}|{}|{}|{}|{}",
+        "{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
         plan.full_vpn,
         plan.discord_on,
         plan.serein_on,
         plan.spotify_on,
         plan.telegram_on,
+        plan.custom_discord_voice,
+        plan.custom_telegram_cidrs,
+        plan.custom_domains.join(","),
         plan.domains.join(","),
         plan.procs.join(","),
         plan.extra_cidrs.join(",")
@@ -388,7 +391,13 @@ fn sanitize_local_dns_for_singbox(local_dns: &str) -> String {
     let trimmed = local_dns.trim();
     if let Ok(ip) = trimmed.parse::<Ipv4Addr>() {
         let [a, b, c, _] = ip.octets();
-        if a != 0 && a != 127 && !(a == 172 && b == 20 && c == 0) {
+        if a != 0
+            && a != 127
+            && a < 224
+            && !(a == 169 && b == 254)
+            && !(a == 198 && (b == 18 || b == 19))
+            && !(a == 172 && b == 20 && c == 0)
+        {
             return ip.to_string();
         }
     }

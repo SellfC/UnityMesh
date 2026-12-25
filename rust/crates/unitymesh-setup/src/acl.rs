@@ -244,6 +244,17 @@ pub fn write_config_shas(base_dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
+pub(crate) const ADMIN_ONLY_FILES: &[&str] = &[
+    "xray-direct.json",
+    "xray.runtime.json",
+    "xray.rules.json",
+    "sing-box.json",
+    "sing-box.runtime.json",
+    "subscriptions.json",
+    "subscriptions.json.bak",
+    "hy2-relay.json",
+];
+
 /// Applies the full hardened ACL policy to an installation directory (matches `install-admin.ps1`).
 pub fn harden_install_acls(base_dir: &Path) -> Vec<String> {
     let mut warnings = Vec::new();
@@ -286,15 +297,7 @@ pub fn harden_install_acls(base_dir: &Path) -> Vec<String> {
         let _ = fs::remove_dir_all(&old_src);
     }
 
-    for sec in [
-        "xray-direct.json",
-        "xray.runtime.json",
-        "xray.rules.json",
-        "sing-box.json",
-        "sing-box.runtime.json",
-        "subscriptions.json",
-        "hy2-relay.json",
-    ] {
+    for sec in ADMIN_ONLY_FILES {
         try_apply(&base_dir.join(sec), SDDL_ADMIN_ONLY_FILE);
     }
     try_apply(&base_dir.join("probe"), SDDL_ADMIN_ONLY_DIR);
@@ -362,5 +365,13 @@ mod tests {
         let (tok2, created2) = ensure_auth_token(&tp).unwrap();
         assert!(!created2);
         assert_eq!(tok1, tok2);
+    }
+
+    #[test]
+    fn admin_only_acl_list_covers_subscriptions_backup() {
+        assert!(
+            ADMIN_ONLY_FILES.contains(&"subscriptions.json.bak"),
+            "ADMIN_ONLY_FILES must protect subscriptions.json.bak"
+        );
     }
 }

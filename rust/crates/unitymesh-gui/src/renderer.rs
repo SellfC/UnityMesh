@@ -300,6 +300,7 @@ pub struct PaintOutput {
     pub popover_max_scroll: f32,
     pub channel_btn_rect: RectF,
     pub copy_proxy_btn_rect: RectF,
+    pub needs_recreate: bool,
 }
 
 struct TextFormats {
@@ -1059,12 +1060,15 @@ impl D2dRenderer {
         }
 
         let end_res = unsafe { rt.EndDraw(None, None) };
+        let mut needs_recreate = false;
         if let Err(e) = end_res {
-            // D2DERR_RECREATE_TARGET (0x8899000C) -> recreate cleanly next paint
+            // D2DERR_RECREATE_TARGET (0x8899000C) -> recreate cleanly on immediate follow-up paint
             if e.code().0 as u32 == 0x8899_000C {
                 self.discard_device_resources();
+                needs_recreate = true;
+            } else {
+                return Err(format!("EndDraw: {e}"));
             }
-            return Err(format!("EndDraw: {e}"));
         }
 
         Ok(PaintOutput {
@@ -1074,6 +1078,7 @@ impl D2dRenderer {
             popover_max_scroll,
             channel_btn_rect,
             copy_proxy_btn_rect,
+            needs_recreate,
         })
     }
 
@@ -2278,6 +2283,11 @@ impl D2dRenderer {
         let scroll = view.settings_scroll_y.clamp(0.0, max_scroll);
         let mut y = area.y + 4.0 - scroll;
 
+        unsafe {
+            rt.PushAxisAlignedClip(&to_d2d_rect(area), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        }
+        let hits_start = hits.len();
+
         // Card 1: Settings
         let card1 = RectF::new(pad_x, y, inner_w, settings_card_h);
         fill_round_rect(rt, brush, card1, 12.0, COL_BG_CARD);
@@ -2617,6 +2627,32 @@ impl D2dRenderer {
             0xFF7E838C,
         );
 
+        // Clip every settings hit region to the visible viewport so scrolled-out controls
+        // can never intercept titlebar or footer tab clicks.
+        let mut kept = Vec::with_capacity(hits.len() - hits_start);
+        for mut h in hits.drain(hits_start..) {
+            if let Some(cr) = h.rect.intersect(area) {
+                h.rect = cr;
+                kept.push(h);
+            }
+        }
+        hits.extend(kept);
+
+        if max_scroll > 0.5 {
+            let thumb_h = ((area.h / total_h) * area.h).clamp(24.0, area.h);
+            let thumb_y = area.y + (scroll / max_scroll) * (area.h - thumb_h);
+            fill_round_rect(
+                rt,
+                brush,
+                RectF::new(area.right() - 5.0, thumb_y, 4.5, thumb_h),
+                2.25,
+                0xFF353B45,
+            );
+        }
+        unsafe {
+            rt.PopAxisAlignedClip();
+        }
+
         (max_scroll, copy_proxy_r)
     }
 
@@ -2677,10 +2713,21 @@ impl D2dRenderer {
             ColorRgba::from_argb(COL_BORDER_POPOVER).with_alpha(alpha),
             1.0,
         );
+        // Shield popover card padding/scrollbar from falling through to PopoverBackdrop.
+        hits.push(HitRegion {
+            rect: card_r,
+            action: UiAction::PopoverBackdrop,
+            enabled: false,
+        });
 
         let inner = card_r.inset(6.0, 6.0);
         let max_scroll = (content_h - inner.h).max(0.0);
         let scroll = pop.scroll_y.clamp(0.0, max_scroll);
+        let row_w = if max_scroll > 0.5 {
+            inner.w - 7.0
+        } else {
+            inner.w
+        };
 
         unsafe {
             rt.PushAxisAlignedClip(&to_d2d_rect(inner), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
@@ -2701,7 +2748,7 @@ impl D2dRenderer {
                 );
                 ry += sep_h;
             }
-            let rr = RectF::new(inner.x, ry, inner.w, row_h);
+            let rr = RectF::new(inner.x, ry, row_w, row_h);
             let is_hov = view.hovered == Some(UiAction::PopoverItem(i));
             if is_hov {
                 fill_round_rect_rgba(
@@ -2788,14 +2835,26 @@ impl D2dRenderer {
                 );
             }
 
-            if rr.bottom() > inner.y && rr.y < inner.bottom() {
+            if let Some(cr) = rr.intersect(inner) {
                 hits.push(HitRegion {
-                    rect: rr,
+                    rect: cr,
                     action: UiAction::PopoverItem(i),
                     enabled: true,
                 });
             }
             ry += row_h;
+        }
+
+        if max_scroll > 0.5 {
+            let thumb_h = ((inner.h / content_h) * inner.h).clamp(22.0, inner.h);
+            let thumb_y = inner.y + (scroll / max_scroll) * (inner.h - thumb_h);
+            fill_round_rect_rgba(
+                rt,
+                brush,
+                RectF::new(inner.right() - 4.0, thumb_y, 3.5, thumb_h),
+                1.75,
+                ColorRgba::from_argb(0xFF3A414C).with_alpha(alpha),
+            );
         }
 
         unsafe {

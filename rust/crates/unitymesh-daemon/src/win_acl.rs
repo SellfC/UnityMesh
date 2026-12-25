@@ -1,6 +1,7 @@
 use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::{ErrorKind, Write};
+use std::os::windows::io::FromRawHandle;
 use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::Duration;
@@ -9,14 +10,19 @@ use unitymesh_core::atomic_io::write_file_atomic_utf8;
 use unitymesh_core::error::CoreError;
 use uuid::Uuid;
 use windows::core::{PCWSTR, PWSTR};
-use windows::Win32::Foundation::{LocalFree, BOOL, ERROR_SUCCESS, HLOCAL};
+use windows::Win32::Foundation::{
+    LocalFree, BOOL, ERROR_SUCCESS, GENERIC_WRITE, HLOCAL, INVALID_HANDLE_VALUE,
+};
 use windows::Win32::Security::Authorization::{
     ConvertStringSecurityDescriptorToSecurityDescriptorW, SetNamedSecurityInfoW, SDDL_REVISION_1,
     SE_FILE_OBJECT,
 };
 use windows::Win32::Security::{
     GetSecurityDescriptorDacl, ACL, DACL_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION,
-    PSECURITY_DESCRIPTOR,
+    PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES,
+};
+use windows::Win32::Storage::FileSystem::{
+    CreateFileW, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_NONE,
 };
 
 /// Admin-only file ACL: SYSTEM (F) + Builtin Administrators (F), inheritance disabled.
@@ -126,6 +132,74 @@ pub fn ensure_admin_only_probe_dir(
     fallback_dir.to_path_buf()
 }
 
+fn create_file_with_sddl(path: &Path, sddl: &str) -> Result<File, CoreError> {
+    let sddl_w = to_wide_nul(sddl);
+    let path_w = to_wide_nul(&path.to_string_lossy());
+    let mut sd = PSECURITY_DESCRIPTOR::default();
+    // SAFETY: Valid NUL-terminated UTF-16 string pointer and output pointer.
+    unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            PCWSTR(sddl_w.as_ptr()),
+            SDDL_REVISION_1,
+            &mut sd,
+            None,
+        )
+        .map_err(|e| {
+            CoreError::Io(std::io::Error::new(
+                ErrorKind::PermissionDenied,
+                format!("ConvertStringSecurityDescriptorToSecurityDescriptorW: {e}"),
+            ))
+        })?;
+    }
+    let _guard = SecurityDescriptorGuard(sd);
+    let sa = SECURITY_ATTRIBUTES {
+        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: sd.0,
+        bInheritHandle: BOOL(0),
+    };
+    // SAFETY: `path_w` is NUL-terminated and `sa.lpSecurityDescriptor` lives for the call.
+    let handle = unsafe {
+        CreateFileW(
+            PCWSTR(path_w.as_ptr()),
+            GENERIC_WRITE.0,
+            FILE_SHARE_NONE,
+            Some(&sa),
+            CREATE_ALWAYS,
+            FILE_ATTRIBUTE_NORMAL,
+            None,
+        )
+    }
+    .map_err(|e| {
+        CoreError::Io(std::io::Error::new(
+            ErrorKind::PermissionDenied,
+            format!("CreateFileW with ACL failed: {e}"),
+        ))
+    })?;
+    if handle == INVALID_HANDLE_VALUE || handle.is_invalid() {
+        return Err(CoreError::Io(std::io::Error::last_os_error()));
+    }
+    // SAFETY: `handle` is a newly created valid file handle owned exclusively by this File.
+    Ok(unsafe { File::from_raw_handle(handle.0 as _) })
+}
+
+fn is_backup_worthy(path: &Path, old_bytes: &[u8]) -> bool {
+    if old_bytes.is_empty() {
+        return false;
+    }
+    let Ok(text) = std::str::from_utf8(old_bytes) else {
+        return false;
+    };
+    let trimmed = text.trim_matches(|c| c == '\u{FEFF}' || c == '\0');
+    if trimmed.trim().is_empty() {
+        return false;
+    }
+    let is_json = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("json"));
+    !is_json || serde_json::from_str::<serde_json::Value>(trimmed).is_ok()
+}
+
 fn write_bytes_with_pre_acl(
     path: &Path,
     bytes: &[u8],
@@ -137,12 +211,13 @@ fn write_bytes_with_pre_acl(
             fs::create_dir_all(parent)?;
         }
     }
-    // Create empty file first and apply Admin-only ACL BEFORE writing sensitive bytes
-    // so there is zero TOCTOU window where Builtin Users can read inherited secrets.
-    let mut f = File::create(path)?;
-    if admin_only_acl && !no_os_hooks {
-        set_admin_only_file_acl(path, false);
-    }
+    // Pass SECURITY_ATTRIBUTES directly to CreateFileW so there is ZERO TOCTOU window
+    // where Builtin Users can open an inherited read handle before ACL hardening.
+    let mut f = if admin_only_acl && !no_os_hooks {
+        create_file_with_sddl(path, SDDL_ADMIN_ONLY_FILE)?
+    } else {
+        File::create(path)?
+    };
     f.write_all(bytes)?;
     f.sync_all()?;
     Ok(())
@@ -233,16 +308,18 @@ pub fn write_file_atomic_with_acl(
     if keep_backup {
         match fs::read(path) {
             Ok(old_bytes) => {
-                let bak_path = append_suffix(path, ".bak");
-                let bak_tmp = append_suffix(
-                    path,
-                    &format!(".bak.tmp.{}", &Uuid::new_v4().simple().to_string()[..8]),
-                );
-                let mut bak_guard = TempGuard(Some(bak_tmp.clone()));
-                write_bytes_with_pre_acl(&bak_tmp, &old_bytes, true, false)?;
-                rename_replace_resilient(&bak_tmp, &bak_path)?;
-                bak_guard.0 = None;
-                set_admin_only_file_acl(&bak_path, false);
+                if is_backup_worthy(path, &old_bytes) {
+                    let bak_path = append_suffix(path, ".bak");
+                    let bak_tmp = append_suffix(
+                        path,
+                        &format!(".bak.tmp.{}", &Uuid::new_v4().simple().to_string()[..8]),
+                    );
+                    let mut bak_guard = TempGuard(Some(bak_tmp.clone()));
+                    write_bytes_with_pre_acl(&bak_tmp, &old_bytes, true, false)?;
+                    rename_replace_resilient(&bak_tmp, &bak_path)?;
+                    bak_guard.0 = None;
+                    set_admin_only_file_acl(&bak_path, false);
+                }
             }
             Err(e) if e.kind() == ErrorKind::NotFound => {}
             Err(e) => return Err(e.into()),
@@ -305,5 +382,14 @@ mod tests {
             .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
             .collect();
         assert!(leftovers.is_empty());
+
+        // Atomic create with SDDL DACL works cleanly and preserves healthy .bak on corrupt primary
+        let target_acl = dir.path().join("acl_subs.json");
+        write_file_atomic_with_acl(&target_acl, r#"{"a":1}"#, true, true, false).unwrap();
+        fs::write(&target_acl, b"{BROKEN").unwrap();
+        write_file_atomic_with_acl(&target_acl, r#"{"a":2}"#, true, true, false).unwrap();
+        assert_eq!(fs::read_to_string(&target_acl).unwrap(), r#"{"a":2}"#);
+        let bak_acl = append_suffix(&target_acl, ".bak");
+        assert!(!bak_acl.exists(), "corrupt primary must never become .bak");
     }
 }

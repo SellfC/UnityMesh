@@ -197,6 +197,10 @@ impl AddAppState {
             self.error_text = "Укажите путь к .exe файлу программы или выберите из списка.".into();
             return false;
         }
+        if !std::path::Path::new(&exe).is_file() {
+            self.error_text = "Файл .exe не найден по указанному пути.".into();
+            return false;
+        }
         self.error_text.clear();
         let mut name = get_edit_text(self.name_spec.hwnd).trim().to_string();
         if name.is_empty() {

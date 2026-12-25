@@ -667,9 +667,9 @@ fn strip_gecko_managed_block(existing: &str) -> String {
             } else if cur[end..].starts_with('\n') {
                 end += 1;
             }
-            let start = if s >= 2 && &cur[s - 2..s] == "\r\n" {
+            let start = if s >= 2 && cur.as_bytes()[s - 2..s] == *b"\r\n" {
                 s - 2
-            } else if s >= 1 && &cur[s - 1..s] == "\n" {
+            } else if s >= 1 && cur.as_bytes()[s - 1] == b'\n' {
                 s - 1
             } else {
                 s
@@ -2269,8 +2269,8 @@ pub fn query_tcp_connections_for_pids(pids: &HashSet<u32>) -> Vec<PidTcpConnecti
     if (rc == ERROR_INSUFFICIENT_BUFFER.0 || rc == NO_ERROR.0)
         && (4..=16 * 1024 * 1024).contains(&size)
     {
-        let mut buf = vec![0u8; size as usize];
-        let rc2 = unsafe {
+        let mut buf = vec![0u64; (size as usize).div_ceil(8)];
+        let mut rc2 = unsafe {
             GetExtendedTcpTable(
                 Some(buf.as_mut_ptr().cast::<c_void>()),
                 &mut size,
@@ -2280,13 +2280,34 @@ pub fn query_tcp_connections_for_pids(pids: &HashSet<u32>) -> Vec<PidTcpConnecti
                 0,
             )
         };
-        if rc2 == NO_ERROR.0 {
+        if rc2 == ERROR_INSUFFICIENT_BUFFER.0 && (4..=16 * 1024 * 1024).contains(&size) {
+            buf.resize((size as usize).div_ceil(8), 0);
+            rc2 = unsafe {
+                GetExtendedTcpTable(
+                    Some(buf.as_mut_ptr().cast::<c_void>()),
+                    &mut size,
+                    false,
+                    AF_INET.0 as u32,
+                    TCP_TABLE_OWNER_PID_ALL,
+                    0,
+                )
+            };
+        }
+        let valid_bytes = (size as usize).min(buf.len() * 8);
+        if rc2 == NO_ERROR.0 && valid_bytes >= 4 {
             unsafe {
-                let tbl = &*(buf.as_ptr().cast::<MIB_TCPTABLE_OWNER_PID>());
-                let max_rows = buf.len().saturating_sub(4) / size_of::<MIB_TCPROW_OWNER_PID>();
-                let cnt = (tbl.dwNumEntries as usize).min(max_rows);
-                let rows = std::slice::from_raw_parts(tbl.table.as_ptr(), cnt);
-                for r in rows {
+                let base = buf.as_ptr().cast::<u8>();
+                let num_entries =
+                    u32::from_ne_bytes(std::ptr::read_unaligned(base.cast::<[u8; 4]>())) as usize;
+                let table_off = std::mem::offset_of!(MIB_TCPTABLE_OWNER_PID, table);
+                let row_sz = size_of::<MIB_TCPROW_OWNER_PID>();
+                let max_rows = valid_bytes.saturating_sub(table_off) / row_sz;
+                let cnt = num_entries.min(max_rows);
+                for i in 0..cnt {
+                    let r = std::ptr::read_unaligned(
+                        base.add(table_off + i * row_sz)
+                            .cast::<MIB_TCPROW_OWNER_PID>(),
+                    );
                     if !pids.contains(&r.dwOwningPid) {
                         continue;
                     }
@@ -2317,8 +2338,8 @@ pub fn query_tcp_connections_for_pids(pids: &HashSet<u32>) -> Vec<PidTcpConnecti
     if (rc6 == ERROR_INSUFFICIENT_BUFFER.0 || rc6 == NO_ERROR.0)
         && (4..=16 * 1024 * 1024).contains(&size6)
     {
-        let mut buf6 = vec![0u8; size6 as usize];
-        let rc6_2 = unsafe {
+        let mut buf6 = vec![0u64; (size6 as usize).div_ceil(8)];
+        let mut rc6_2 = unsafe {
             GetExtendedTcpTable(
                 Some(buf6.as_mut_ptr().cast::<c_void>()),
                 &mut size6,
@@ -2328,13 +2349,34 @@ pub fn query_tcp_connections_for_pids(pids: &HashSet<u32>) -> Vec<PidTcpConnecti
                 0,
             )
         };
-        if rc6_2 == NO_ERROR.0 {
+        if rc6_2 == ERROR_INSUFFICIENT_BUFFER.0 && (4..=16 * 1024 * 1024).contains(&size6) {
+            buf6.resize((size6 as usize).div_ceil(8), 0);
+            rc6_2 = unsafe {
+                GetExtendedTcpTable(
+                    Some(buf6.as_mut_ptr().cast::<c_void>()),
+                    &mut size6,
+                    false,
+                    AF_INET6.0 as u32,
+                    TCP_TABLE_OWNER_PID_ALL,
+                    0,
+                )
+            };
+        }
+        let valid_bytes = (size6 as usize).min(buf6.len() * 8);
+        if rc6_2 == NO_ERROR.0 && valid_bytes >= 4 {
             unsafe {
-                let tbl = &*(buf6.as_ptr().cast::<MIB_TCP6TABLE_OWNER_PID>());
-                let max_rows = buf6.len().saturating_sub(4) / size_of::<MIB_TCP6ROW_OWNER_PID>();
-                let cnt = (tbl.dwNumEntries as usize).min(max_rows);
-                let rows = std::slice::from_raw_parts(tbl.table.as_ptr(), cnt);
-                for r in rows {
+                let base = buf6.as_ptr().cast::<u8>();
+                let num_entries =
+                    u32::from_ne_bytes(std::ptr::read_unaligned(base.cast::<[u8; 4]>())) as usize;
+                let table_off = std::mem::offset_of!(MIB_TCP6TABLE_OWNER_PID, table);
+                let row_sz = size_of::<MIB_TCP6ROW_OWNER_PID>();
+                let max_rows = valid_bytes.saturating_sub(table_off) / row_sz;
+                let cnt = num_entries.min(max_rows);
+                for i in 0..cnt {
+                    let r = std::ptr::read_unaligned(
+                        base.add(table_off + i * row_sz)
+                            .cast::<MIB_TCP6ROW_OWNER_PID>(),
+                    );
                     if !pids.contains(&r.dwOwningPid) {
                         continue;
                     }
@@ -2372,8 +2414,8 @@ pub fn count_udp_endpoints_for_pids(pids: &HashSet<u32>) -> usize {
     if (rc == ERROR_INSUFFICIENT_BUFFER.0 || rc == NO_ERROR.0)
         && (4..=16 * 1024 * 1024).contains(&size)
     {
-        let mut buf = vec![0u8; size as usize];
-        let rc2 = unsafe {
+        let mut buf = vec![0u64; (size as usize).div_ceil(8)];
+        let mut rc2 = unsafe {
             GetExtendedUdpTable(
                 Some(buf.as_mut_ptr().cast::<c_void>()),
                 &mut size,
@@ -2383,16 +2425,38 @@ pub fn count_udp_endpoints_for_pids(pids: &HashSet<u32>) -> usize {
                 0,
             )
         };
-        if rc2 == NO_ERROR.0 {
+        if rc2 == ERROR_INSUFFICIENT_BUFFER.0 && (4..=16 * 1024 * 1024).contains(&size) {
+            buf.resize((size as usize).div_ceil(8), 0);
+            rc2 = unsafe {
+                GetExtendedUdpTable(
+                    Some(buf.as_mut_ptr().cast::<c_void>()),
+                    &mut size,
+                    false,
+                    AF_INET.0 as u32,
+                    UDP_TABLE_OWNER_PID,
+                    0,
+                )
+            };
+        }
+        let valid_bytes = (size as usize).min(buf.len() * 8);
+        if rc2 == NO_ERROR.0 && valid_bytes >= 4 {
             unsafe {
-                let tbl = &*(buf.as_ptr().cast::<MIB_UDPTABLE_OWNER_PID>());
-                let max_rows = buf.len().saturating_sub(4) / size_of::<MIB_UDPROW_OWNER_PID>();
-                let cnt = (tbl.dwNumEntries as usize).min(max_rows);
-                let rows = std::slice::from_raw_parts(tbl.table.as_ptr(), cnt);
-                total += rows
-                    .iter()
-                    .filter(|r| pids.contains(&r.dwOwningPid))
-                    .count();
+                let base = buf.as_ptr().cast::<u8>();
+                let num_entries =
+                    u32::from_ne_bytes(std::ptr::read_unaligned(base.cast::<[u8; 4]>())) as usize;
+                let table_off = std::mem::offset_of!(MIB_UDPTABLE_OWNER_PID, table);
+                let row_sz = size_of::<MIB_UDPROW_OWNER_PID>();
+                let max_rows = valid_bytes.saturating_sub(table_off) / row_sz;
+                let cnt = num_entries.min(max_rows);
+                for i in 0..cnt {
+                    let r = std::ptr::read_unaligned(
+                        base.add(table_off + i * row_sz)
+                            .cast::<MIB_UDPROW_OWNER_PID>(),
+                    );
+                    if pids.contains(&r.dwOwningPid) {
+                        total += 1;
+                    }
+                }
             }
         }
     }
@@ -2411,8 +2475,8 @@ pub fn count_udp_endpoints_for_pids(pids: &HashSet<u32>) -> usize {
     if (rc6 == ERROR_INSUFFICIENT_BUFFER.0 || rc6 == NO_ERROR.0)
         && (4..=16 * 1024 * 1024).contains(&size6)
     {
-        let mut buf6 = vec![0u8; size6 as usize];
-        let rc6_2 = unsafe {
+        let mut buf6 = vec![0u64; (size6 as usize).div_ceil(8)];
+        let mut rc6_2 = unsafe {
             GetExtendedUdpTable(
                 Some(buf6.as_mut_ptr().cast::<c_void>()),
                 &mut size6,
@@ -2422,16 +2486,38 @@ pub fn count_udp_endpoints_for_pids(pids: &HashSet<u32>) -> usize {
                 0,
             )
         };
-        if rc6_2 == NO_ERROR.0 {
+        if rc6_2 == ERROR_INSUFFICIENT_BUFFER.0 && (4..=16 * 1024 * 1024).contains(&size6) {
+            buf6.resize((size6 as usize).div_ceil(8), 0);
+            rc6_2 = unsafe {
+                GetExtendedUdpTable(
+                    Some(buf6.as_mut_ptr().cast::<c_void>()),
+                    &mut size6,
+                    false,
+                    AF_INET6.0 as u32,
+                    UDP_TABLE_OWNER_PID,
+                    0,
+                )
+            };
+        }
+        let valid_bytes = (size6 as usize).min(buf6.len() * 8);
+        if rc6_2 == NO_ERROR.0 && valid_bytes >= 4 {
             unsafe {
-                let tbl = &*(buf6.as_ptr().cast::<MIB_UDP6TABLE_OWNER_PID>());
-                let max_rows = buf6.len().saturating_sub(4) / size_of::<MIB_UDP6ROW_OWNER_PID>();
-                let cnt = (tbl.dwNumEntries as usize).min(max_rows);
-                let rows = std::slice::from_raw_parts(tbl.table.as_ptr(), cnt);
-                total += rows
-                    .iter()
-                    .filter(|r| pids.contains(&r.dwOwningPid))
-                    .count();
+                let base = buf6.as_ptr().cast::<u8>();
+                let num_entries =
+                    u32::from_ne_bytes(std::ptr::read_unaligned(base.cast::<[u8; 4]>())) as usize;
+                let table_off = std::mem::offset_of!(MIB_UDP6TABLE_OWNER_PID, table);
+                let row_sz = size_of::<MIB_UDP6ROW_OWNER_PID>();
+                let max_rows = valid_bytes.saturating_sub(table_off) / row_sz;
+                let cnt = num_entries.min(max_rows);
+                for i in 0..cnt {
+                    let r = std::ptr::read_unaligned(
+                        base.add(table_off + i * row_sz)
+                            .cast::<MIB_UDP6ROW_OWNER_PID>(),
+                    );
+                    if pids.contains(&r.dwOwningPid) {
+                        total += 1;
+                    }
+                }
             }
         }
     }
@@ -3072,5 +3158,25 @@ mod tests {
         assert!(!has_unitymesh_nrpt_rule_at(HKEY_CURRENT_USER, &nrpt_sub));
         let ext_after = read_external_nrpt_namespaces_at(HKEY_CURRENT_USER, &nrpt_sub);
         assert!(ext_after.contains("corp.internal"));
+    }
+
+    #[test]
+    fn strip_gecko_managed_block_handles_cyrillic_before_marker() {
+        let existing = "// Комментарий кириллицей\r\n// --- UnityMeshVPN Start ---\r\nuser_pref(\"network.proxy.type\", 1);\r\n// --- UnityMeshVPN End ---\r\n// Хвост\r\n";
+        let cleaned = strip_gecko_managed_block(existing);
+        assert!(cleaned.contains("Комментарий кириллицей"));
+        assert!(cleaned.contains("Хвост"));
+        assert!(!cleaned.contains("UnityMeshVPN Start"));
+
+        // Multibyte UTF-8 char immediately before marker without newline (no byte-index panic)
+        let adjacent = format!("ф{GECKO_START_MARKER}\nuser_pref(\"a\", 1);\n{GECKO_END_MARKER}");
+        assert_eq!(strip_gecko_managed_block(&adjacent), "ф");
+    }
+
+    #[test]
+    fn ip_helper_aligned_tcp_and_udp_queries_succeed_without_ub() {
+        let pids: HashSet<u32> = [std::process::id()].into_iter().collect();
+        let _ = query_tcp_connections_for_pids(&pids);
+        let _ = count_udp_endpoints_for_pids(&pids);
     }
 }

@@ -1,6 +1,6 @@
 # UnityMesh VPN — agent rules
 
-Windows split-tunnel and optional Full-VPN client (v3.20.4) backed by user subscriptions (`VLESS`, `Trojan`, `VMess`, `Shadowsocks`, `Hysteria2`), `xray.exe`, and `sing-box.exe` (Wintun Mini-TUN). Fully native Rust (`rust/`, x86_64 MSVC `+crt-static`, zero PowerShell/`.bat`/`.cmd`/.NET/WebView2):
+Windows split-tunnel and optional Full-VPN client (v3.20.5) backed by user subscriptions (`VLESS`, `Trojan`, `VMess`, `Shadowsocks`, `Hysteria2`), `xray.exe`, and `sing-box.exe` (Wintun Mini-TUN). Fully native Rust (`rust/`, x86_64 MSVC `+crt-static`, zero PowerShell/`.bat`/`.cmd`/.NET/WebView2):
 - `rust/crates/unitymesh-core` — pure domain models, URI parser, SSRF/config validators, Xray/sing-box/PAC builders, scoring, client helpers, shared «Тихая картография» theme tokens.
 - `rust/crates/unitymesh-daemon` -> `payload/UnityMeshService.exe` — Windows Service (`LocalSystem`), 36-route loopback Control API (`127.0.0.1:10810`), proxy shields, prober, Win32 hooks/NRPT.
 - `rust/crates/unitymesh-gui` -> `payload/UnityMeshVPN.exe` — native Direct2D + DirectWrite + Win32 desktop UI («Тихая картография», strictly on-demand rendering: 0% idle/tray CPU & GPU).

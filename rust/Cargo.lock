@@ -1317,7 +1317,7 @@ dependencies = [
 
 [[package]]
 name = "unitymesh-daemon"
-version = "3.20.4"
+version = "3.20.5"
 dependencies = [
  "chrono",
  "getrandom 0.2.17",
@@ -1336,7 +1336,7 @@ dependencies = [
 
 [[package]]
 name = "unitymesh-gui"
-version = "3.20.4"
+version = "3.20.5"
 dependencies = [
  "chrono",
  "serde",
@@ -1349,7 +1349,7 @@ dependencies = [
 
 [[package]]
 name = "unitymesh-setup"
-version = "3.20.4"
+version = "3.20.5"
 dependencies = [
  "chrono",
  "getrandom 0.2.17",

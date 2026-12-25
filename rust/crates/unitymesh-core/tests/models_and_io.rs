@@ -631,3 +631,21 @@ fn domain_type_aliases_match_step4_contract_names() {
     assert_eq!(val["preferred_profile"], "auto");
     assert_eq!(val["latency_ms"], -1);
 }
+
+#[test]
+fn atomic_io_preserves_healthy_backup_when_primary_is_corrupt() {
+    use unitymesh_core::atomic_io::write_file_atomic_utf8;
+    let tmp = tempfile::tempdir().unwrap();
+    let target = tmp.path().join("state.json");
+    let bak = tmp.path().join("state.json.bak");
+
+    write_file_atomic_utf8(&target, r#"{"ok":1}"#, true).unwrap();
+    write_file_atomic_utf8(&target, r#"{"ok":2}"#, true).unwrap();
+    assert_eq!(std::fs::read_to_string(&bak).unwrap(), r#"{"ok":1}"#);
+
+    // Simulate corrupt primary JSON and verify saving recovered JSON does NOT overwrite healthy .bak
+    std::fs::write(&target, b"{TRUNCATED").unwrap();
+    write_file_atomic_utf8(&target, r#"{"ok":3}"#, true).unwrap();
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), r#"{"ok":3}"#);
+    assert_eq!(std::fs::read_to_string(&bak).unwrap(), r#"{"ok":1}"#);
+}

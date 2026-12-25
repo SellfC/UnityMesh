@@ -441,9 +441,34 @@ async fn handle_http_client(
         shutdown_requested.store(true, Ordering::Release);
     }
 
-    let (code, text, resp_body) = {
+    let (code, text, resp_body) = if is_disable_req {
         let mut eng = engine.lock().await;
         eng.handle_route(&method, &path, &body_text).await
+    } else {
+        let mut shutdown_rx = shutdown_tx.subscribe();
+        let req_res = tokio::select! {
+            biased;
+            _ = async {
+                let _ = shutdown_rx.wait_for(|&s| s).await;
+            } => None,
+            res = async {
+                let mut eng = engine.lock().await;
+                eng.handle_route(&method, &path, &body_text).await
+            } => Some(res),
+        };
+        match req_res {
+            Some(res) => res,
+            None => {
+                send_json(
+                    &mut stream,
+                    503,
+                    "Service Unavailable",
+                    r#"{"error":"shutting_down"}"#,
+                )
+                .await;
+                return;
+            }
+        }
     };
     send_json(&mut stream, code, text, &resp_body).await;
     if is_disable_req {

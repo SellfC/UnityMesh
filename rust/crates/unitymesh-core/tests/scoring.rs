@@ -285,6 +285,7 @@ fn penalty_tracker_enforces_90_180_360_cooldowns_clearing_and_auto_select_integr
     assert!(tracker.is_penalized(&n1.id, 1050.0));
     assert!(!tracker.clear_penalty_if_stable(&n1.id, 1099.9, 200));
     assert!(!tracker.clear_penalty_if_stable(&n1.id, 1105.0, 900));
+    assert!(!tracker.clear_penalty_if_stable(&n1.id, 1105.0, 0));
     assert!(!tracker.clear_penalty_if_stable(&n1.id, 1105.0, -1));
     assert!(tracker.clear_penalty_if_stable(&n1.id, 1100.0, 450));
     assert!(!tracker.is_penalized(&n1.id, 1050.0));

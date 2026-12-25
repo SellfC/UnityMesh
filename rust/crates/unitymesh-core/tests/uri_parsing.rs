@@ -124,6 +124,17 @@ fn ssrf_guard_blocks_loopback_unspecified_localhost_and_allows_public_hosts() {
         "localhost",
         "LOCALHOST.",
         "api.localhost",
+        "169.254.169.254",
+        "224.0.0.1",
+        "255.255.255.255",
+        "fe80::1",
+        "ff02::1",
+        "::ffff:0:127.0.0.1",
+        "64:ff9b::127.0.0.1",
+        "64:ff9b::169.254.169.254",
+        "example.com\r\n",
+        "evil host",
+        "fe80::1%eth0;bad",
     ] {
         assert!(is_blocked_node_host(blocked), "should block {blocked}");
     }

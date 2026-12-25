@@ -468,9 +468,10 @@ pub fn register_and_start_service(svc_exe: &Path) -> Result<(), String> {
 
     let svc = match unsafe { OpenServiceW(scm, PCWSTR(name_w.as_ptr()), SERVICE_ALL_ACCESS) } {
         Ok(existing) => {
+            let existing = ScHandleGuard(existing);
             unsafe {
                 ChangeServiceConfigW(
-                    existing,
+                    existing.0,
                     SERVICE_WIN32_OWN_PROCESS,
                     SERVICE_AUTO_START,
                     SERVICE_ERROR_NORMAL,
@@ -484,7 +485,7 @@ pub fn register_and_start_service(svc_exe: &Path) -> Result<(), String> {
                 )
             }
             .map_err(|e| format!("ChangeServiceConfigW: {e}"))?;
-            ScHandleGuard(existing)
+            existing
         }
         Err(_) => {
             let created = unsafe {

@@ -317,7 +317,7 @@ impl WizardModel {
             self.log_lines.remove(0);
         }
         self.log_lines.push(red);
-        self.log_scroll = self.log_lines.len().saturating_sub(6);
+        self.log_scroll = usize::MAX;
     }
 
     pub fn apply_progress_event(&mut self, ev: ProgressEvent) {
@@ -663,5 +663,14 @@ mod tests {
                 .with_waiting_uac(true),
         );
         assert!(m.waiting_uac);
+    }
+
+    #[test]
+    fn push_log_auto_scrolls_to_bottom_sentinel() {
+        let mut m = WizardModel::new_default(PathBuf::from(r"C:\Temp\UM"));
+        for i in 0..20 {
+            m.push_log(&format!("line {i}"));
+        }
+        assert_eq!(m.log_scroll, usize::MAX);
     }
 }

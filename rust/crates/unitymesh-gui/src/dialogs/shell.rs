@@ -168,6 +168,7 @@ pub enum DeferredShellOp {
     SetEditText(HWND, String),
     SetEditsVisible(Vec<(HWND, bool)>),
     FocusEdit(HWND),
+    FocusDialog,
     ScrollEditLines(HWND, isize),
     SetMouseCapture(bool),
     RepositionEdits {
@@ -208,8 +209,14 @@ pub unsafe fn run_deferred_shell_ops(hwnd: HWND, ops: Vec<DeferredShellOp>) {
                 }
             }
             DeferredShellOp::SetEditsVisible(items) => {
+                let focused = GetFocus();
                 for (hw, vis) in items {
                     if !hw.0.is_null() && IsWindow(hw).as_bool() {
+                        // Never leave keyboard focus at NULL when hiding the focused child EDIT
+                        // (otherwise Esc/Tab stop reaching the modal dialog message loop).
+                        if !vis && focused == hw {
+                            let _ = SetFocus(hwnd);
+                        }
                         let _ = ShowWindow(hw, if vis { SW_SHOW } else { SW_HIDE });
                     }
                 }
@@ -217,6 +224,11 @@ pub unsafe fn run_deferred_shell_ops(hwnd: HWND, ops: Vec<DeferredShellOp>) {
             DeferredShellOp::FocusEdit(hw) => {
                 if !hw.0.is_null() && IsWindow(hw).as_bool() && IsWindowVisible(hw).as_bool() {
                     let _ = SetFocus(hw);
+                }
+            }
+            DeferredShellOp::FocusDialog => {
+                if !hwnd.0.is_null() && IsWindow(hwnd).as_bool() {
+                    let _ = SetFocus(hwnd);
                 }
             }
             DeferredShellOp::ScrollEditLines(hw, delta) => {
@@ -2087,6 +2099,12 @@ where
 
     fill_round_rect(rt, brush, card_r, 10.0, COL_BG_POPOVER);
     stroke_round_rect(rt, brush, card_r, 10.0, COL_BORDER_POPOVER, 1.0);
+    // Block clicks on popup padding/scrollbar from falling through to the backdrop dismiss rect.
+    hits.push(HitRect {
+        rect: card_r,
+        action: backdrop_action,
+        enabled: false,
+    });
 
     let inner = card_r.inset(5.0, 5.0);
     let max_scroll = (content_h - inner.h).max(0.0);

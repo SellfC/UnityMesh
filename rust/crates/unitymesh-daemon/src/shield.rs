@@ -417,6 +417,7 @@ impl AppProxyShield {
 
         let mut removed_ports = Vec::new();
         let mut to_bind = Vec::new();
+        let mut rebind_aborted = Vec::new();
 
         {
             let Ok(mut map) = self.ports.lock() else {
@@ -461,6 +462,7 @@ impl AppProxyShield {
                     old.state.active.store(false, Ordering::Release);
                     let _ = old.stop_tx.send(true);
                     old.accept_task.abort();
+                    rebind_aborted.push(old.accept_task);
                 }
                 to_bind.push(*spec);
             }
@@ -468,6 +470,10 @@ impl AppProxyShield {
 
         for rp in removed_ports {
             self.close_port_sessions(rp);
+        }
+        // Await aborted accept loops before re-binding the same port to avoid WSAEADDRINUSE.
+        for h in rebind_aborted {
+            let _ = tokio::time::timeout(Duration::from_millis(150), h).await;
         }
 
         for spec in to_bind {

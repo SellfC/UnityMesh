@@ -93,6 +93,17 @@ enum ScrollDrag {
     ProxyEdit { grab_offset: f32, thumb_h: f32 },
 }
 
+enum CapAsyncMsg {
+    StartResult {
+        gen: u64,
+        ok: bool,
+    },
+    PollResult {
+        gen: u64,
+        res: Option<CaptureStatusResult>,
+    },
+}
+
 struct DomainDlgState {
     hwnd: HWND,
     d2d: DialogD2d,
@@ -114,6 +125,8 @@ struct DomainDlgState {
     capturing: bool,
     capture_remaining: i64,
     capture_poll_in_flight: bool,
+    capture_gen: u64,
+    capture_fail_streak: u8,
     cap_status: String,
     captured: Vec<CapturedDomainRow>,
     selected_cap_idx: Option<usize>,
@@ -127,8 +140,8 @@ struct DomainDlgState {
     scroll_drag: Option<ScrollDrag>,
     suppress_en_change: bool,
 
-    rx: mpsc::Receiver<Option<CaptureStatusResult>>,
-    tx: mpsc::Sender<Option<CaptureStatusResult>>,
+    rx: mpsc::Receiver<CapAsyncMsg>,
+    tx: mpsc::Sender<CapAsyncMsg>,
     result: Option<DomainRulesResult>,
 }
 
@@ -221,6 +234,9 @@ impl DomainDlgState {
     }
 
     fn stop_capture_if_running(&mut self) {
+        self.capture_gen = self.capture_gen.wrapping_add(1);
+        self.capture_fail_streak = 0;
+        self.capture_poll_in_flight = false;
         if self.capturing {
             self.capturing = false;
             unsafe {
@@ -984,13 +1000,30 @@ unsafe extern "system" fn domain_dlg_wnd_proc(
                                             st.stop_capture_if_running();
                                             st.cap_status = "Захват остановлен.".to_string();
                                         } else if let Some(c) = st.client.clone() {
+                                            st.capture_gen = st.capture_gen.wrapping_add(1);
+                                            let gen = st.capture_gen;
+                                            st.capture_fail_streak = 0;
+                                            st.capture_poll_in_flight = false;
                                             st.capturing = true;
                                             st.capture_remaining = 30;
                                             st.cap_status =
                                                 "Захват запущен — откройте сайт или программу..."
                                                     .to_string();
+                                            let tx = st.tx.clone();
+                                            let done_bg = Arc::clone(&ctx.done);
+                                            let hw_raw = hwnd.0 as usize;
                                             let _ = thread::spawn(move || {
-                                                let _ = c.capture_start();
+                                                let ok = c.capture_start();
+                                                let _ =
+                                                    tx.send(CapAsyncMsg::StartResult { gen, ok });
+                                                if !done_bg.load(Ordering::Acquire) {
+                                                    let _ = PostMessageW(
+                                                        HWND(hw_raw as *mut core::ffi::c_void),
+                                                        WM_DLG_ASYNC,
+                                                        WPARAM(0),
+                                                        LPARAM(0),
+                                                    );
+                                                }
                                             });
                                             let _ = SetTimer(hwnd, TIMER_CAPTURE, 1200, None);
                                         }
@@ -1103,12 +1136,13 @@ unsafe extern "system" fn domain_dlg_wnd_proc(
                     if st.capturing && !st.capture_poll_in_flight {
                         if let Some(c) = st.client.clone() {
                             st.capture_poll_in_flight = true;
+                            let gen = st.capture_gen;
                             let tx = st.tx.clone();
                             let done_bg = Arc::clone(&ctx.done);
                             let hw_raw = hwnd.0 as usize;
                             let _ = thread::spawn(move || {
-                                let r = c.capture_poll();
-                                let _ = tx.send(r);
+                                let res = c.capture_poll();
+                                let _ = tx.send(CapAsyncMsg::PollResult { gen, res });
                                 if !done_bg.load(Ordering::Acquire) {
                                     let _ = PostMessageW(
                                         HWND(hw_raw as *mut core::ffi::c_void),
@@ -1126,45 +1160,77 @@ unsafe extern "system" fn domain_dlg_wnd_proc(
         }
         WM_DLG_ASYNC => {
             if let Ok(mut st) = ctx.state.try_borrow_mut() {
-                while let Ok(opt_cap) = st.rx.try_recv() {
-                    st.capture_poll_in_flight = false;
-                    let Some(cap) = opt_cap else {
-                        continue;
-                    };
-                    if cap.active {
-                        st.capture_remaining = cap.remaining_sec;
-                    } else {
-                        st.capturing = false;
-                        st.capture_remaining = 0;
-                        let _ = KillTimer(hwnd, TIMER_CAPTURE);
-                    }
-                    let prev_dom = st
-                        .selected_cap_idx
-                        .and_then(|i| st.captured.get(i))
-                        .map(|r| r.domain.clone());
-                    st.captured = cap.items;
-                    st.selected_cap_idx = prev_dom
-                        .and_then(|d| st.captured.iter().position(|r| r.domain == d))
-                        .or_else(|| {
-                            if st.captured.is_empty() {
-                                None
-                            } else {
-                                Some(0)
+                while let Ok(msg_ev) = st.rx.try_recv() {
+                    match msg_ev {
+                        CapAsyncMsg::StartResult { gen, ok } => {
+                            if gen != st.capture_gen || !st.capturing {
+                                continue;
                             }
-                        });
-                    st.cap_status = if st.captured.is_empty() {
-                        if cap.active {
-                            "Слушаем обращения доменов...".to_string()
-                        } else {
-                            "Захват завершён — новых доменов нет".to_string()
+                            if !ok {
+                                st.capturing = false;
+                                st.capture_poll_in_flight = false;
+                                let _ = KillTimer(hwnd, TIMER_CAPTURE);
+                                st.cap_status =
+                                    "Не удалось запустить захват (служба недоступна)".to_string();
+                                invalidate_hwnd(hwnd);
+                            }
                         }
-                    } else {
-                        format!(
-                            "Поймано доменов: {} — выберите строку и нажмите + VPN / + Прямо",
-                            st.captured.len()
-                        )
-                    };
-                    invalidate_hwnd(hwnd);
+                        CapAsyncMsg::PollResult { gen, res } => {
+                            if gen != st.capture_gen {
+                                continue;
+                            }
+                            st.capture_poll_in_flight = false;
+                            if !st.capturing {
+                                continue;
+                            }
+                            let Some(cap) = res else {
+                                st.capture_fail_streak = st.capture_fail_streak.saturating_add(1);
+                                if st.capture_fail_streak >= 2 {
+                                    st.capturing = false;
+                                    let _ = KillTimer(hwnd, TIMER_CAPTURE);
+                                    st.cap_status =
+                                        "Потеряна связь со службой — захват остановлен".to_string();
+                                    invalidate_hwnd(hwnd);
+                                }
+                                continue;
+                            };
+                            st.capture_fail_streak = 0;
+                            if cap.active {
+                                st.capture_remaining = cap.remaining_sec;
+                            } else {
+                                st.capturing = false;
+                                st.capture_remaining = 0;
+                                let _ = KillTimer(hwnd, TIMER_CAPTURE);
+                            }
+                            let prev_dom = st
+                                .selected_cap_idx
+                                .and_then(|i| st.captured.get(i))
+                                .map(|r| r.domain.clone());
+                            st.captured = cap.items;
+                            st.selected_cap_idx = prev_dom
+                                .and_then(|d| st.captured.iter().position(|r| r.domain == d))
+                                .or_else(|| {
+                                    if st.captured.is_empty() {
+                                        None
+                                    } else {
+                                        Some(0)
+                                    }
+                                });
+                            st.cap_status = if st.captured.is_empty() {
+                                if cap.active {
+                                    "Слушаем обращения доменов...".to_string()
+                                } else {
+                                    "Захват завершён — новых доменов нет".to_string()
+                                }
+                            } else {
+                                format!(
+                                    "Поймано доменов: {} — выберите строку и нажмите + VPN / + Прямо",
+                                    st.captured.len()
+                                )
+                            };
+                            invalidate_hwnd(hwnd);
+                        }
+                    }
                 }
             }
             LRESULT(0)
@@ -1361,6 +1427,8 @@ fn show_domain_rules_inner(
         capturing: false,
         capture_remaining: 30,
         capture_poll_in_flight: false,
+        capture_gen: 0,
+        capture_fail_streak: 0,
         cap_status,
         captured: preview_captured,
         selected_cap_idx,

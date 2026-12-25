@@ -93,6 +93,24 @@ fn rename_replace_resilient(from: &Path, to: &Path) -> Result<(), CoreError> {
         .into())
 }
 
+fn is_backup_worthy(target_path: &Path, old_bytes: &[u8]) -> bool {
+    if old_bytes.is_empty() {
+        return false;
+    }
+    let Ok(text) = std::str::from_utf8(old_bytes) else {
+        return false;
+    };
+    let trimmed = text.trim_matches(|c| c == '\u{FEFF}' || c == '\0');
+    if trimmed.trim().is_empty() {
+        return false;
+    }
+    let is_json = target_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("json"));
+    !is_json || serde_json::from_str::<serde_json::Value>(trimmed).is_ok()
+}
+
 pub fn write_file_atomic_utf8(
     target_path: &Path,
     content: &str,
@@ -119,15 +137,17 @@ pub fn write_file_atomic_utf8(
     if keep_backup {
         match read_bytes_resilient(target_path) {
             Ok(old_bytes) => {
-                let bak_path = append_suffix(target_path, ".bak");
-                let bak_tmp = append_suffix(
-                    target_path,
-                    &format!(".bak.tmp.{}", &Uuid::new_v4().simple().to_string()[..8]),
-                );
-                let mut bak_guard = TempFileGuard::new(bak_tmp.clone());
-                write_and_sync(&bak_tmp, &old_bytes)?;
-                rename_replace_resilient(&bak_tmp, &bak_path)?;
-                bak_guard.disarm();
+                if is_backup_worthy(target_path, &old_bytes) {
+                    let bak_path = append_suffix(target_path, ".bak");
+                    let bak_tmp = append_suffix(
+                        target_path,
+                        &format!(".bak.tmp.{}", &Uuid::new_v4().simple().to_string()[..8]),
+                    );
+                    let mut bak_guard = TempFileGuard::new(bak_tmp.clone());
+                    write_and_sync(&bak_tmp, &old_bytes)?;
+                    rename_replace_resilient(&bak_tmp, &bak_path)?;
+                    bak_guard.disarm();
+                }
             }
             Err(e) if e.kind() == ErrorKind::NotFound => {}
             Err(e) => return Err(e.into()),

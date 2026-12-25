@@ -171,10 +171,17 @@ fn parse_ip_relaxed(clean: &str) -> Option<IpAddr> {
     if let Ok(ip) = clean.parse::<IpAddr>() {
         return Some(ip);
     }
-    if let Some((addr_part, _zone)) = clean.split_once('%') {
-        if let Ok(v6) = addr_part.parse::<Ipv6Addr>() {
-            return Some(IpAddr::V6(v6));
+    if let Some((addr_part, zone)) = clean.split_once('%') {
+        if !zone.is_empty()
+            && zone
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        {
+            if let Ok(v6) = addr_part.parse::<Ipv6Addr>() {
+                return Some(IpAddr::V6(v6));
+            }
         }
+        return None;
     }
     let parts: Vec<&str> = clean.split('.').collect();
     if parts.is_empty() || parts.len() > 4 {
@@ -209,9 +216,24 @@ fn parse_ip_relaxed(clean: &str) -> Option<IpAddr> {
     Some(IpAddr::V4(Ipv4Addr::from(packed)))
 }
 
+fn is_blocked_v4(v4: Ipv4Addr) -> bool {
+    v4.is_loopback()
+        || v4.is_unspecified()
+        || v4.octets()[0] == 0
+        || v4.is_link_local()
+        || v4.is_multicast()
+        || v4.is_broadcast()
+}
+
 pub fn is_blocked_node_host(host_name: &str) -> bool {
-    let clean = host_name
-        .trim()
+    if host_name.bytes().any(|b| b < 0x20 || b == 0x7F) {
+        return true;
+    }
+    let trimmed = host_name.trim();
+    if trimmed.bytes().any(|b| b <= 0x20 || b == 0x7F) {
+        return true;
+    }
+    let clean = trimmed
         .trim_matches(|c| c == '[' || c == ']')
         .trim()
         .trim_end_matches('.')
@@ -219,21 +241,51 @@ pub fn is_blocked_node_host(host_name: &str) -> bool {
     if clean.is_empty() || clean == "localhost" || clean.ends_with(".localhost") {
         return true;
     }
+    if let Some((addr_part, zone)) = clean.split_once('%') {
+        if zone.is_empty()
+            || !zone
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+            || addr_part.parse::<Ipv6Addr>().is_err()
+        {
+            return true;
+        }
+    }
     if let Some(ip) = parse_ip_relaxed(&clean) {
         match ip {
             IpAddr::V4(v4) => {
-                if v4.is_loopback() || v4.is_unspecified() || v4.octets()[0] == 0 {
+                if is_blocked_v4(v4) {
                     return true;
                 }
             }
             IpAddr::V6(v6) => {
-                if v6.is_loopback() || v6.is_unspecified() {
+                let b = v6.octets();
+                if v6.is_loopback()
+                    || v6.is_unspecified()
+                    || (b[0] == 0xFE && (b[1] & 0xC0) == 0x80)
+                    || b[0] == 0xFF
+                {
                     return true;
                 }
+                let segs = v6.segments();
+                let siit_v4 = if segs[0..6] == [0, 0, 0, 0, 0xFFFF, 0] {
+                    Some(Ipv4Addr::from([b[12], b[13], b[14], b[15]]))
+                } else {
+                    None
+                };
+                let nat64_v4 = if segs[0..6] == [0x0064, 0xFF9B, 0, 0, 0, 0] {
+                    Some(Ipv4Addr::from([b[12], b[13], b[14], b[15]]))
+                } else {
+                    None
+                };
                 #[allow(deprecated)]
-                let embedded_v4 = v6.to_ipv4_mapped().or_else(|| v6.to_ipv4());
+                let embedded_v4 = v6
+                    .to_ipv4_mapped()
+                    .or_else(|| v6.to_ipv4())
+                    .or(siit_v4)
+                    .or(nat64_v4);
                 if let Some(v4) = embedded_v4 {
-                    if v4.is_loopback() || v4.is_unspecified() || v4.octets()[0] == 0 {
+                    if is_blocked_v4(v4) {
                         return true;
                     }
                 }

@@ -2154,6 +2154,9 @@ impl DaemonEngine {
             self.publish_status_snapshot();
             return;
         }
+        // Recompute TunPlan AFTER select_working_profile + start_xray so vpn_server_host
+        // and cached_local_dns reflect the selected endpoint before sing-box route exclusion.
+        let plan = self.get_active_tun_plan();
         if plan.need_singbox && !self.cfg.no_os_hooks {
             if self.start_singbox(&plan).await {
                 if plan.full_vpn {
@@ -4378,7 +4381,7 @@ impl DaemonEngine {
         });
         if active_deleted {
             if !self.subscriptions[idx].nodes.is_empty() {
-                if cur_pref != format!("sub_auto_{sub_id}") {
+                if cur_pref == cur_act {
                     self.state.preferred_profile = format!("sub_auto_{sub_id}");
                 }
                 if self.vpn_enabled {
@@ -4631,6 +4634,9 @@ impl RunningDaemon {
         }
 
         let engine_arc = Arc::new(Mutex::new(engine));
+        // Hold engine lock BEFORE spawning HTTP Control Server so early requests
+        // cannot race with post-bind init / self-heal / autostart.
+        let init_guard = Arc::clone(&engine_arc).lock_owned().await;
 
         // Spawn HTTP Control Server
         let srv_engine = Arc::clone(&engine_arc);
@@ -4663,7 +4669,7 @@ impl RunningDaemon {
         let supervisor_task = tokio::spawn(async move {
             // Post-bind initialization (self-heal, browser sync, autostart VPN)
             {
-                let mut eng = sup_engine.lock().await;
+                let mut eng = init_guard;
                 if !sup_shutdown.load(Ordering::Acquire) {
                     eng.invoke_self_heal(false).await;
                 }
@@ -4746,25 +4752,40 @@ impl RunningDaemon {
         }
         self.server_task.abort();
 
-        let mut eng = self.engine.lock().await;
-        eng.logger.log("Shutting down UnityMeshVPN daemon...");
-        eng.app_shield.stop();
-        eng.http_shield.stop();
-        if let Some(h) = eng.geodata_task.take() {
-            h.abort();
+        let no_os_hooks =
+            match tokio::time::timeout(Duration::from_secs(4), self.engine.lock()).await {
+                Ok(mut eng) => {
+                    eng.logger.log("Shutting down UnityMeshVPN daemon...");
+                    eng.app_shield.stop();
+                    eng.http_shield.stop();
+                    if let Some(h) = eng.geodata_task.take() {
+                        h.abort();
+                    }
+                    suspend_all_proxy_hooks(
+                        &eng.state,
+                        &eng.cfg.base_dir,
+                        &eng.cfg.gui_exe(),
+                        eng.cfg.no_os_hooks,
+                        &eng.logger,
+                    );
+                    let _ = remove_discord_nrpt(eng.cfg.no_os_hooks, Some(&eng.logger));
+                    eng.stop_all_core_processes().await;
+                    flush_system_dns_cache(eng.cfg.no_os_hooks);
+                    // Drop Job Object explicitly last to guarantee zero surviving children
+                    eng.job = None;
+                    return;
+                }
+                Err(_) => self
+                    .engine
+                    .try_lock()
+                    .map(|e| e.cfg.no_os_hooks)
+                    .unwrap_or(true),
+            };
+        // Defensive fallback if an in-flight request stalled past the shutdown lock timeout.
+        if !no_os_hooks {
+            let _ = remove_discord_nrpt(false, None);
+            flush_system_dns_cache(false);
         }
-        suspend_all_proxy_hooks(
-            &eng.state,
-            &eng.cfg.base_dir,
-            &eng.cfg.gui_exe(),
-            eng.cfg.no_os_hooks,
-            &eng.logger,
-        );
-        let _ = remove_discord_nrpt(eng.cfg.no_os_hooks, Some(&eng.logger));
-        eng.stop_all_core_processes().await;
-        flush_system_dns_cache(eng.cfg.no_os_hooks);
-        // Drop Job Object explicitly last to guarantee zero surviving children
-        eng.job = None;
     }
 }
 

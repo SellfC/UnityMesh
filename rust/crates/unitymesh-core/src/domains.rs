@@ -199,7 +199,10 @@ pub fn parse_domain_list(items: &[String]) -> Vec<String> {
 
 fn parse_ipv4_cidr(cidr: &str) -> Option<(u32, u32)> {
     let (net_str, prefix_str) = cidr.trim().split_once('/')?;
-    if prefix_str.is_empty() || !prefix_str.bytes().all(|b| b.is_ascii_digit()) {
+    if prefix_str.is_empty()
+        || !prefix_str.bytes().all(|b| b.is_ascii_digit())
+        || (prefix_str.len() > 1 && prefix_str.starts_with('0'))
+    {
         return None;
     }
     let prefix = prefix_str.parse::<u32>().ok()?;
@@ -242,7 +245,10 @@ pub fn is_safe_extra_cidr(
     let Some((ip_str, prefix_str)) = trimmed.split_once('/') else {
         return false;
     };
-    if prefix_str.is_empty() || !prefix_str.bytes().all(|b| b.is_ascii_digit()) {
+    if prefix_str.is_empty()
+        || !prefix_str.bytes().all(|b| b.is_ascii_digit())
+        || (prefix_str.len() > 1 && prefix_str.starts_with('0'))
+    {
         return false;
     }
     let Ok(prefix) = prefix_str.parse::<u32>() else {

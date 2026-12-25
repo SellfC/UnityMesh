@@ -95,6 +95,7 @@ struct WindowState {
     worker_running: bool,
     hits: Vec<HitRegion>,
     log_area_rect: Option<RectF>,
+    log_max_visible: usize,
     hovered: Option<WizardAction>,
     pressed: Option<WizardAction>,
     mouse_tracking: bool,
@@ -435,9 +436,9 @@ impl WindowState {
         None
     }
 
-    fn paint_now(&mut self) {
+    fn paint_now(&mut self) -> bool {
         if self.minimized {
-            return;
+            return false;
         }
         if let Ok(out) = self.renderer.paint(
             self.hwnd,
@@ -451,6 +452,7 @@ impl WindowState {
         ) {
             self.hits = out.hits;
             self.log_area_rect = out.log_area_rect;
+            self.log_max_visible = out.log_max_visible.max(1);
             if !self.first_frame_logged {
                 self.first_frame_logged = true;
                 if let Some(p) = &self.perf_log {
@@ -458,7 +460,9 @@ impl WindowState {
                     let _ = fs::write(p, format!("FIRST_FRAME_MS={ms}\r\n"));
                 }
             }
+            return out.needs_recreate;
         }
+        false
     }
 }
 
@@ -553,10 +557,14 @@ unsafe extern "system" fn setup_wnd_proc(
         WM_PAINT => {
             let mut ps = PAINTSTRUCT::default();
             let _ = BeginPaint(hwnd, &mut ps);
+            let mut needs_recreate = false;
             if let Ok(mut st) = cell.try_borrow_mut() {
-                st.paint_now();
+                needs_recreate = st.paint_now();
             }
             let _ = EndPaint(hwnd, &ps);
+            if needs_recreate {
+                let _ = InvalidateRect(hwnd, None, false);
+            }
             LRESULT(0)
         }
         WM_SIZE => {
@@ -660,11 +668,16 @@ unsafe extern "system" fn setup_wnd_proc(
             if let Ok(mut st) = cell.try_borrow_mut() {
                 let delta = ((wparam.0 >> 16) as i16) as i32;
                 if st.log_area_rect.is_some() && !st.model.log_lines.is_empty() {
+                    let max_s = st
+                        .model
+                        .log_lines
+                        .len()
+                        .saturating_sub(st.log_max_visible.max(1));
+                    let cur = st.model.log_scroll.min(max_s);
                     if delta > 0 {
-                        st.model.log_scroll = st.model.log_scroll.saturating_sub(2);
+                        st.model.log_scroll = cur.saturating_sub(2);
                     } else {
-                        let max_s = st.model.log_lines.len().saturating_sub(5);
-                        st.model.log_scroll = (st.model.log_scroll + 2).min(max_s);
+                        st.model.log_scroll = (cur + 2).min(max_s);
                     }
                     st.invalidate();
                 }
@@ -678,6 +691,12 @@ unsafe extern "system" fn setup_wnd_proc(
                     match st.model.screen {
                         WizardScreen::Install | WizardScreen::Maintenance => {
                             st.handle_action(WizardAction::StartPrimary);
+                        }
+                        WizardScreen::Progress if st.model.uac_cancelled => {
+                            st.handle_action(WizardAction::RetryOperation);
+                        }
+                        WizardScreen::Error => {
+                            st.handle_action(WizardAction::RetryOperation);
                         }
                         WizardScreen::Done => {
                             let can_launch = matches!(
@@ -696,7 +715,11 @@ unsafe extern "system" fn setup_wnd_proc(
                     }
                     deferred = st.pending.take();
                 } else if vk == VK_ESCAPE.0 && (!st.worker_running || st.model.uac_cancelled) {
-                    st.handle_action(WizardAction::WinClose);
+                    if st.model.screen == WizardScreen::UninstallConfirm {
+                        st.handle_action(WizardAction::CancelUninstall);
+                    } else {
+                        st.handle_action(WizardAction::WinClose);
+                    }
                     deferred = st.pending.take();
                 }
             }
@@ -919,6 +942,7 @@ pub fn run_wizard_window(model: WizardModel, cfg: WindowLaunchConfig) -> Result<
         worker_running: false,
         hits: Vec::new(),
         log_area_rect: None,
+        log_max_visible: 6,
         hovered: None,
         pressed: None,
         mouse_tracking: false,

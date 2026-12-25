@@ -96,16 +96,33 @@ fn is_valid_reality_short_id(sid: &str) -> bool {
     (2..=16).contains(&len) && len % 2 == 0 && sid.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-fn is_vless_padding_token(tok: &str) -> bool {
+fn has_ctl_bytes(s: &str) -> bool {
+    s.bytes().any(|b| b < 0x20 || b == 0x7F)
+}
+
+fn is_vless_padding_token(tok: &str, is_first: bool) -> bool {
     let mut parts = tok.split('-');
     let (Some(a), Some(b), Some(c), None) =
         (parts.next(), parts.next(), parts.next(), parts.next())
     else {
         return false;
     };
-    [a, b, c]
+    if ![a, b, c]
         .iter()
         .all(|p| !p.is_empty() && p.bytes().all(|ch| ch.is_ascii_digit()))
+    {
+        return false;
+    }
+    let (Ok(va), Ok(vb), Ok(vc)) = (a.parse::<u32>(), b.parse::<u32>(), c.parse::<u32>()) else {
+        return false;
+    };
+    if va == 0 || vb == 0 || vc == 0 {
+        return false;
+    }
+    if is_first && vb < 35 {
+        return false;
+    }
+    true
 }
 
 fn validate_and_normalize_vless_encryption(enc_str: &str) -> Result<String, CoreError> {
@@ -129,9 +146,16 @@ fn validate_and_normalize_vless_encryption(enc_str: &str) -> Result<String, Core
         )));
     }
     let mut has_key = false;
+    let mut seen_padding = false;
     for &tok in &parts[3..] {
-        if is_vless_padding_token(tok) {
-            continue;
+        if tok.contains('-') {
+            if is_vless_padding_token(tok, !seen_padding) {
+                seen_padding = true;
+                continue;
+            }
+            return Err(CoreError::InvalidOutbound(format!(
+                "invalid mlkem768x25519plus padding token: {enc_str}"
+            )));
         }
         // X25519 public key (32 bytes = 43 rawurl chars) or ML-KEM-768 encapsulation key
         // (1184 bytes = 1579 rawurl chars). Short keys trigger a Go panic in xray.exe.
@@ -190,6 +214,24 @@ pub fn build_sub_xray_stream_settings(
         .to_string();
     if scheme == "trojan" && sec == "none" && raw_sec_param.as_deref() != Some("none") {
         sec = "tls".to_string();
+    }
+
+    if !matches!(sec.as_str(), "none" | "tls" | "reality") {
+        return Err(CoreError::InvalidOutbound(format!(
+            "unsupported stream security: {sec}"
+        )));
+    }
+    if has_ctl_bytes(default_host) {
+        return Err(CoreError::InvalidOutbound(
+            "control character in node host".to_string(),
+        ));
+    }
+    for k in ["path", "host", "sni", "servicename"] {
+        if q_map.get(k).is_some_and(|v| has_ctl_bytes(v)) {
+            return Err(CoreError::InvalidOutbound(format!(
+                "control character in stream param: {k}"
+            )));
+        }
     }
 
     const VALID_FPS: &[&str] = &[
@@ -292,6 +334,11 @@ pub fn build_sub_xray_stream_settings(
     }
 
     if sec == "reality" {
+        if !matches!(effective_net, "tcp" | "grpc" | "xhttp") {
+            return Err(CoreError::InvalidOutbound(format!(
+                "reality unsupported on network: {effective_net}"
+            )));
+        }
         let pbk_val = q_map
             .get("pbk")
             .map(|s| s.trim().trim_end_matches('='))
@@ -312,7 +359,10 @@ pub fn build_sub_xray_stream_settings(
             .filter(|s| !s.is_empty())
             .map(String::as_str)
             .unwrap_or("/");
-        let spx_val = if has_malformed_percent(spx_raw) {
+        let spx_val = if has_malformed_percent(spx_raw)
+            || has_ctl_bytes(spx_raw)
+            || !spx_raw.starts_with('/')
+        {
             "/"
         } else {
             spx_raw
@@ -392,8 +442,10 @@ pub fn build_sub_xray_outbound(node: &SubscriptionNode, tag: &str) -> Result<Val
                 return Err(CoreError::InvalidOutbound("invalid vless details".into()));
             };
             let vless_id = user.trim();
-            if vless_id.is_empty() {
-                return Err(CoreError::InvalidOutbound("empty vless id".into()));
+            if vless_id.is_empty() || has_ctl_bytes(vless_id) {
+                return Err(CoreError::InvalidOutbound(
+                    "empty or invalid vless id".into(),
+                ));
             }
             let ss_obj = build_sub_xray_stream_settings(query, &node.host, "vless")?;
             let enc_str = query
@@ -802,7 +854,13 @@ fn sanitize_local_dns_for_xray(local_dns: &str) -> String {
     let trimmed = local_dns.trim();
     if let Ok(ip) = trimmed.parse::<Ipv4Addr>() {
         let [a, b, c, _] = ip.octets();
-        if a != 0 && a != 127 && !(a == 172 && b == 20 && c == 0) {
+        if a != 0
+            && a != 127
+            && a < 224
+            && !(a == 169 && b == 254)
+            && !(a == 198 && (b == 18 || b == 19))
+            && !(a == 172 && b == 20 && c == 0)
+        {
             return ip.to_string();
         }
     }

@@ -1258,14 +1258,24 @@ pub async fn fetch_subscription_payload(url: &str) -> Option<(String, Vec<String
         }
         let mut body_buf = Vec::new();
         let mut oversized = false;
-        while let Ok(Some(chunk)) = resp.chunk().await {
-            if body_buf.len().saturating_add(chunk.len()) > MAX_SUB_BODY_BYTES {
-                oversized = true;
-                break;
+        let mut stream_err = false;
+        loop {
+            match resp.chunk().await {
+                Ok(Some(chunk)) => {
+                    if body_buf.len().saturating_add(chunk.len()) > MAX_SUB_BODY_BYTES {
+                        oversized = true;
+                        break;
+                    }
+                    body_buf.extend_from_slice(&chunk);
+                }
+                Ok(None) => break,
+                Err(_) => {
+                    stream_err = true;
+                    break;
+                }
             }
-            body_buf.extend_from_slice(&chunk);
         }
-        if !oversized {
+        if !oversized && !stream_err {
             let text = String::from_utf8_lossy(&body_buf).into_owned();
             if !text.trim().is_empty() {
                 raw_body = text;
@@ -1941,6 +1951,9 @@ mod tests {
                             MAX_SUB_BODY_BYTES + 1024
                         );
                         let _ = s.write_all(resp.as_bytes()).await;
+                    } else if req_txt.contains("GET /truncated ") {
+                        let resp = "HTTP/1.1 200 OK\r\nContent-Length: 500\r\nConnection: close\r\n\r\nvless://11111111-2222-3333-4444-555555555555@93.184.216.34:443?security=tls#Cut";
+                        let _ = s.write_all(resp.as_bytes()).await;
                     } else {
                         let body = "vless://11111111-2222-3333-4444-555555555555@93.184.216.34:443?security=tls&sni=example.com#Node1\n";
                         // "TXlTdWI=" is base64 for "MySub"
@@ -1964,6 +1977,12 @@ mod tests {
         assert!(
             big.is_none(),
             "oversized subscription response must be rejected"
+        );
+
+        let trunc = fetch_subscription_payload(&format!("http://127.0.0.1:{port}/truncated")).await;
+        assert!(
+            trunc.is_none(),
+            "truncated mid-stream subscription response must be rejected"
         );
 
         srv.abort();
