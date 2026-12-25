@@ -6,8 +6,6 @@ state.json
 auth.token
 *.runtime.json
 *.rules.json
-rust/target/
 subscriptions.json
 github.token
 release-assets/
-
