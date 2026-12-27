@@ -11,3 +11,7 @@
 
 Если нужно удалить со всеми откатами настроек:
 Открой «Удалить UnityMesh VPN» в меню Пуск, нажми «Удалить VPN» в Настройках приложения или запусти payload\UnityMeshSetup.exe uninstall.
+
+Linux (x86_64, GTK4 + systemd):
+Скачай архив UnityMeshVPN-vX.Y.Z-linux-x86_64.tar.gz, пакет unitymesh-vpn_X.Y.Z_amd64.deb (Ubuntu/Debian) или PKGBUILD + unitymesh-vpn.install (Arch/CachyOS) со страницы релизов:
+https://github.com/SellfC/UnityMesh/releases/latest

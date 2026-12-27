@@ -1,8 +1,8 @@
 # UnityMesh VPN
 
-VPN-клиент для Windows 10/11 с умным разделением трафика по вашим подпискам.
+VPN-клиент для Windows 10/11 и Linux (`x86_64`, GTK4 + `systemd`) с умным разделением трафика по вашим подпискам.
 
-**[Скачать UnityMeshSetup.exe](https://github.com/SellfC/UnityMesh/releases/latest/download/UnityMeshSetup.exe)** · [Релизы](https://github.com/SellfC/UnityMesh/releases/latest)
+**[Скачать UnityMeshSetup.exe (Windows)](https://github.com/SellfC/UnityMesh/releases/latest/download/UnityMeshSetup.exe)** · [Релизы и пакеты Linux (`.tar.gz`, `.deb`, `PKGBUILD`)](https://github.com/SellfC/UnityMesh/releases/latest)
 
 ## Возможности
 
@@ -13,4 +13,4 @@ VPN-клиент для Windows 10/11 с умным разделением тр�
 - **Автовыбор и избранное:** быстрый подбор лучшего сервера по скорости, пингу и стабильности, звёздочки «Избранное», фильтр и сортировка (`Скор` / `Пинг` / `Страна` / `Имя`), отображение скорости и джиттера, быстрый выбор избранных узлов из поповера и трея.
 - **Реклама и правила доменов:** горячий тумблер блокировки рекламы и трекеров (с приоритетом ваших исключений), свои правила «Через VPN / Напрямую», пресеты (`YouTube`, `Discord`, `AI`, `Стриминг`, `Игры`) и живой захват доменов за 30 секунд.
 - **Управление и бэкап:** карта маршрута, скорость и трафик, работа в трее, горячая клавиша `Ctrl+Alt+V`, проверка IP и утечек, экспорт и импорт настроек в JSON.
-- **Установка, обновление и удаление:** всё делается через один файл `UnityMeshSetup.exe`.
+- **Установка, обновление и удаление:** на Windows всё делается через один файл `UnityMeshSetup.exe`; на Linux (`x86_64`) доступны переносимый `.tar.gz`, `.deb` (Ubuntu/Debian) и `PKGBUILD` (Arch/CachyOS) с автонастройкой `systemd` и прозрачным `per-app TUN`.
